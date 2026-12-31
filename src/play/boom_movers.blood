@@ -1,0 +1,364 @@
+namespace play
+
+// What Boom's lines move beside what the original knows. In Boom a floor and a ceiling can move at the same time.
+
+/// How fast an elevator goes.
+priv const ELEVATOR_SPEED: i32 = 4 * UNIT
+
+/// What Boom's rules add to a door: whose light it works. A save by the original's rules has no room for it.
+pub struct DoorMore { pub light_tag: i32 = 0 }
+
+impl Kept for DoorMore {
+    fn pack(x: DoorMore, mut out: buf<u8>) { let _ = x }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> DoorMore fails { std.Malformed } { DoorMore {} }
+}
+
+/// And to a ceiling: how it looks on arrival, whether it hurts and is silent, and how fast it is when nothing is in the
+/// way.
+pub struct CeilingMore {
+    pub surface: Option<Surface> = .None
+    pub crush: bool = false
+    pub quiet: bool = false
+    pub speed: i32 = 0
+}
+
+impl Kept for CeilingMore {
+    fn pack(x: CeilingMore, mut out: buf<u8>) { let _ = x }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> CeilingMore fails { std.Malformed } { CeilingMore {} }
+}
+
+/// A sector whose floor and ceiling move together.
+@derive(play.Kept)
+pub struct Elevator {
+    pub sector: SectorId
+    pub up: bool
+    pub floor: i32
+    pub ceiling: i32
+    pub removed: bool = false
+}
+
+@derive(Copy)
+priv enum ElevatorGoal {
+    /// The next floor above or below, or that in front of the line.
+    Up
+    Down
+    Here
+}
+
+/// Whether stairs hold a sector. All steps stay locked until the last one has arrived.
+@derive(Copy, Eq, play.Kept)
+pub struct StairStep {
+    /// 1 while it moves, 2 when it has arrived.
+    pub lock: u8 = 0
+    pub before: Option<SectorId> = .None
+    pub after: Option<SectorId> = .None
+}
+
+/// Whether something moves the ceiling of a sector. In the original anything that moves counts.
+priv fn ceiling_moves(l: Level, sector: SectorId) -> bool {
+    let one: view Sector = l.sectors[sector.index.to_u64()]
+    if l.boom { one.over is .Some(_) } else { one.mover is .Some(_) }
+}
+
+priv fn hold_ceiling(mut l: Level, sector: SectorId, thinker: Option<Thinker>) {
+    let at = sector.index.to_u64()
+    if l.boom { l.sectors[at].over = thinker } else { l.sectors[at].mover = thinker }
+}
+
+/// Whether an object is above any part of a sector. Its middle or a line of the sector has to be under it. No sector knows
+/// of an object that a mod keeps out of all lists.
+priv fn stands_in(l: Level, m: Mobj, sector: u64) -> bool {
+    if m.flags.no_sector { return false }
+    if m.sector.index.to_u64() == sector { return true }
+    let box = box_around(m, m.x, m.y)
+    let near = blocks_around(box, l.blockmap, 0)
+    for column in near.left..=near.right {
+        for row in near.bottom..=near.top {
+            for id in l.blockmap.blocks[(row * l.blockmap.width + column).to_u64()] {
+                let line: view Line = l.lines[id.index.to_u64()]
+                let beside = line.front_sector.index.to_u64() == sector || line.back_sector is .Some(back) && back.index.to_u64() == sector
+                if beside && touches(l, line, box) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A door that a player opens at the door itself also turns up the lights with its tag, as far as it is open.
+@overflow(wrap)
+priv fn light_by_door(mut g: Game, index: u64) {
+    let tag = g.doors[index].more.light_tag
+    if tag == 0 { return }
+    let door: view Sector = g.level.sectors[g.doors[index].sector.index.to_u64()]
+    let whole = g.doors[index].top - door.floor
+    if whole == 0 { return }
+    let part = std.num.clamp(math.divide(door.ceiling - door.floor, whole), 0, UNIT)
+    for sector in tagged_sectors(g.level, tag) {
+        let bright: i32 = 0
+        let dark = g.level.sectors[sector.index.to_u64()].light
+        for line in g.level.sectors[sector.index.to_u64()].lines {
+            let .Some(other) = neighbour(g.level, line, sector) else { continue }
+            let light = g.level.sectors[other.index.to_u64()].light
+            bright = std.num.max(bright, light)
+            dark = std.num.min(dark, light)
+        }
+        g.level.sectors[sector.index.to_u64()].light = (part * bright + (UNIT - part) * dark) >> 16
+    }
+}
+
+/// Gives the floors with the tag of a line the look of the front of the line, or of the first neighbour of the same
+/// height.
+priv fn change_looks(mut g: Game, line: u64, by_height: bool) -> bool {
+    let changed = false
+    for sector in tagged_sectors(g.level, g.level.lines[line].tag) {
+        changed = true
+        let model: Option<SectorId> = if !by_height { .Some(g.level.lines[line].front_sector) }
+            else { neighbour_at(g.level, sector, g.level.sectors[sector.index.to_u64()].floor, false) }
+        let .Some(other) = model else { continue }
+        let look = surface(g.level, other)
+        set_surface(mut g, sector, look)
+    }
+    changed
+}
+
+/// Lowers the ceilings with a tag to the lowest ceiling or the highest floor around each.
+priv fn start_ceilings_to(mut g: Game, tag: i32, floor: bool) -> bool {
+    let started = false
+    for sector in tagged_sectors(g.level, tag) {
+        if ceiling_moves(g.level, sector) { continue }
+        started = true
+        let low = if floor { highest_floor(g.level, sector) } else { lowest_ceiling(g.level, sector) }
+        add_ceiling(mut g, Ceiling { sector, tag, kind: .Plain, low })
+    }
+    started
+}
+
+/// The height of the lowest lower or upper texture on both sides of a sector's open lines.
+@overflow(wrap)
+priv fn shortest_texture(g: Game, sector: SectorId, upper: bool) -> i32 {
+    let shortest: i32 = 32000
+    for id in g.level.sectors[sector.index.to_u64()].lines {
+        let line: view Line = g.level.lines[id.index.to_u64()]
+        let .Some(back) = line.back else { continue }
+        for side in [line.front, back] {
+            let one: view Side = g.level.sides[side.index.to_u64()]
+            let texture = (if upper { one.upper } else { one.lower }).index.to_u64()
+            if texture != 0 { shortest = std.num.min(shortest, g.texture_heights[texture]) }
+        }
+    }
+    shortest * UNIT
+}
+
+/// The next ceiling above or below that of a sector among its neighbours, or its own if there is none.
+priv fn nearest_ceiling(l: Level, sector: SectorId, up: bool) -> i32 {
+    let own = l.sectors[sector.index.to_u64()].ceiling
+    let next: Option<i32> = .None
+    for line in l.sectors[sector.index.to_u64()].lines {
+        let .Some(other) = neighbour(l, line, sector) else { continue }
+        let ceiling = l.sectors[other.index.to_u64()].ceiling
+        if up && ceiling > own { next = .Some(std.num.min(next ?? ceiling, ceiling)) }
+        if !up && ceiling < own { next = .Some(std.num.max(next ?? ceiling, ceiling)) }
+    }
+    next ?? own
+}
+
+/// The same bits as for a floor, see `general_floor`.
+@overflow(wrap)
+priv fn general_ceiling(g: Game, sector: SectorId, line: LineId, special: i32) -> Ceiling {
+    let l: view Level = g.level
+    let own: view Sector = l.sectors[sector.index.to_u64()]
+    let up = special & 0x40 != 0
+    let sign: i32 = if up { 1 } else { -1 }
+    let target = special >> 7 & 7
+    let goal = match target {
+        0 => highest_ceiling(l, sector)
+        1 => lowest_ceiling(l, sector)
+        2 => nearest_ceiling(l, sector, up)
+        3 => highest_floor(l, sector)
+        4 => own.floor
+        5 => own.ceiling + sign * shortest_texture(g, sector, true)
+        6 => own.ceiling + sign * 24 * UNIT
+        _ => own.ceiling + sign * 32 * UNIT
+    }
+    let change = special >> 10 & 3
+    let look: Option<Surface> = .None
+    if change != 0 {
+        let model: Option<SectorId> = if special & 0x20 == 0 { .Some(l.lines[line.index.to_u64()].front_sector) }
+            else { neighbour_at(l, sector, goal, !(target == 3 || target == 4)) }
+        if model is .Some(other) {
+            let one: view Sector = l.sectors[other.index.to_u64()]
+            look = .Some(Surface {
+                flat: one.ceiling_flat
+                special: match change {
+                    1 => 0
+                    2 => own.special
+                    _ => one.special
+                }
+            })
+        }
+    }
+    let speed = CEILING_SPEED << (special >> 3 & 3)
+    Ceiling {
+        sector, up, speed, kind: .Plain
+        tag: own.tag
+        low: goal
+        high: goal
+        more: CeilingMore { surface: look, crush: special & 0x1000 != 0, speed }
+    }
+}
+
+/// Bits 3 and 4 are the speed, and 6 makes it silent.
+@overflow(wrap)
+priv fn start_general_crusher(mut g: Game, sector: SectorId, line: LineId, special: i32) {
+    let speed = CEILING_SPEED << (special >> 3 & 3)
+    let one: view Sector = g.level.sectors[sector.index.to_u64()]
+    let made = Ceiling {
+        sector, speed, kind: .Crusher
+        tag: one.tag
+        low: one.floor + 8 * UNIT
+        high: one.ceiling
+        more: CeilingMore { crush: true, quiet: special & 0x40 != 0, speed }
+    }
+    let _ = line
+    add_ceiling(mut g, move made)
+}
+
+/// Bits 3 and 4 are the speed, 6 and 7 the wait and 8 and 9 where it goes.
+@overflow(wrap)
+priv fn start_general_lift(mut g: Game, sector: SectorId, line: LineId, special: i32) {
+    let own = g.level.sectors[sector.index.to_u64()].floor
+    let target = special >> 8 & 3
+    let low = match target {
+        0 | 3 => lowest_floor(g.level, sector)
+        1 => nearest_floor(g.level, sector, false)
+        _ => std.num.min(lowest_ceiling(g.level, sector), own)
+    }
+    let lift = Lift {
+        sector, tag: g.level.lines[line.index.to_u64()].tag, kind: .DownUp, motion: .Down
+        speed: 2 * UNIT << (special >> 3 & 3)
+        low: std.num.min(low, own)
+        high: own
+        wait: match special >> 6 & 3 {
+            0 => 35
+            1 => LIFT_TICS
+            2 => 5 * 35
+            _ => 10 * 35
+        }
+    }
+    if target == 3 {
+        lift.kind = .Cycle
+        lift.high = std.num.max(highest_floor(g.level, sector), own)
+        lift.motion = if random(mut g) & 1 == 0 { .Up } else { .Down }
+    }
+    start_sound(mut g, .Pstart, .Sector(sector))
+    add_lift(mut g, move lift)
+}
+
+/// Bits 3 and 4 are the speed, 6 and 7 the height of a step, 8 is set if they go up, and 9 if the look of the floors
+/// does not matter.
+@overflow(wrap)
+priv fn start_general_stairs(mut g: Game, first: SectorId, special: i32) {
+    let speed = match special >> 3 & 3 {
+        0 => FLOOR_SPEED / 4
+        1 => FLOOR_SPEED / 2
+        2 => FLOOR_SPEED * 2
+        _ => FLOOR_SPEED * 4
+    }
+    let height = match special >> 6 & 3 {
+        0 => 4 * UNIT
+        1 => 8 * UNIT
+        2 => 16 * UNIT
+        _ => 24 * UNIT
+    }
+    let up = special & 0x100 != 0
+    let step = if up { height } else { -height }
+    let sector = first
+    let goal = g.level.sectors[first.index.to_u64()].floor + step
+    let flat = g.level.sectors[first.index.to_u64()].floor_flat
+    let before: Option<SectorId> = .None
+    loop {
+        add_floor(mut g, Floor { sector, up, speed, goal })
+        let at = sector.index.to_u64()
+        g.level.sectors[at].step = StairStep { lock: 1, before }
+        let next: Option<SectorId> = .None
+        for id in g.level.sectors[at].lines {
+            let line: view Line = g.level.lines[id.index.to_u64()]
+            let .Some(behind) = line.back_sector else { continue }
+            if line.front_sector != sector { continue }
+            let back: view Sector = g.level.sectors[behind.index.to_u64()]
+            if special & 0x200 == 0 && back.floor_flat != flat { continue }
+            if back.mover is .Some(_) || back.step.lock != 0 { continue }
+            next = .Some(behind)
+            break
+        }
+        let .Some(behind) = next else { return }
+        g.level.sectors[at].step.after = next
+        before = .Some(sector)
+        sector = behind
+        goal += step
+    }
+}
+
+/// A floor has arrived. If it is a step of stairs and no other one still moves, all of them are free again.
+priv fn finish_step(mut l: Level, sector: SectorId) {
+    let at = sector.index.to_u64()
+    if l.sectors[at].step.lock != 1 { return }
+    l.sectors[at].step.lock = 2
+    let steps: Vec<SectorId> = [sector]
+    let one = l.sectors[at].step.before
+    while one is .Some(step) && steps.len() <= l.sectors.len() {
+        steps.push(step)
+        one = l.sectors[step.index.to_u64()].step.before
+    }
+    one = l.sectors[at].step.after
+    while one is .Some(step) && steps.len() <= l.sectors.len() {
+        steps.push(step)
+        one = l.sectors[step.index.to_u64()].step.after
+    }
+    if steps.any({ step => l.sectors[step.index.to_u64()].step.lock == 1 }) { return }
+    for step in steps { l.sectors[step.index.to_u64()].step = StairStep {} }
+}
+
+@overflow(wrap)
+priv fn start_elevators(mut g: Game, line: u64, way: ElevatorGoal) -> bool {
+    let started = false
+    for sector in tagged_sectors(g.level, g.level.lines[line].tag) {
+        let one: view Sector = g.level.sectors[sector.index.to_u64()]
+        if one.mover is .Some(_) || one.over is .Some(_) { continue }
+        started = true
+        let floor = match way {
+            .Up => nearest_floor(g.level, sector, true)
+            .Down => nearest_floor(g.level, sector, false)
+            .Here => g.level.sectors[g.level.lines[line].front_sector.index.to_u64()].floor
+        }
+        add_elevator(mut g, Elevator { sector, up: floor > one.floor, floor, ceiling: floor + one.ceiling - one.floor })
+    }
+    started
+}
+
+priv fn add_elevator(mut g: Game, move elevator: Elevator) {
+    let thinker = Thinker.Elevator { index: g.elevators.len().to_u32() }
+    g.level.sectors[elevator.sector.index.to_u64()].mover = .Some(thinker)
+    g.level.sectors[elevator.sector.index.to_u64()].over = .Some(thinker)
+    g.order.push(thinker)
+    g.elevators.push(elevator)
+}
+
+/// What is ahead goes first, and the other one only if nothing is in the way.
+priv fn elevator_turn(mut g: Game, index: u64) {
+    let sector = g.elevators[index].sector
+    let up = g.elevators[index].up
+    let (floor, ceiling) = (g.elevators[index].floor, g.elevators[index].ceiling)
+    let step = if up { move_ceiling(mut g, sector, true, ELEVATOR_SPEED, ceiling, .Never) }
+        else { move_floor(mut g, sector, false, ELEVATOR_SPEED, floor, .Never) }
+    if step != .Blocked {
+        let _ = if up { move_floor(mut g, sector, true, ELEVATOR_SPEED, floor, .Never) }
+            else { move_ceiling(mut g, sector, false, ELEVATOR_SPEED, ceiling, .Never) }
+    }
+    if g.level.time % 8 == 0 { start_sound(mut g, .Stnmov, .Sector(sector)) }
+    if step != .Arrived { return }
+    g.level.sectors[sector.index.to_u64()].mover = .None
+    g.level.sectors[sector.index.to_u64()].over = .None
+    g.elevators[index].removed = true
+    start_sound(mut g, .Pstop, .Sector(sector))
+}

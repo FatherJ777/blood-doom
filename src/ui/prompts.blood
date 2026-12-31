@@ -1,0 +1,147 @@
+namespace ui
+
+/// A text over the picture that waits for an answer.
+@derive(Copy, Eq)
+priv enum Prompt {
+    /// Notices, which any key closes.
+    NoGame
+    FullVersion
+    NoQuickSlot
+    /// In a game of several players.
+    NoNewGame
+    NoLoad
+    NoQuickLoad
+    NoEnd
+    /// The file of a save is damaged, or belongs to another game or version.
+    BadSave
+    /// Something longer, whose words are in `Menu.notice`.
+    Notice
+    /// Questions. The first one comes before another game of the page with all of them.
+    LeaveGame { index: u64 }
+    /// Before a race.
+    LeaveForRace
+    /// Before other mods, which need a new start.
+    UseMods
+    /// Before a replay.
+    LeaveRun { index: u64 }
+    Nightmare
+    EndGame
+    QuickSave { slot: u64 }
+    QuickLoad { slot: u64 }
+    /// The tic chooses one of the texts.
+    Quit { text: u64, doom2: bool }
+}
+
+/// What the menus show in place of the name of a free slot.
+priv const FREE: str = "FREE"
+
+priv const ANY_KEY: str = "ANY KEY GOES ON"
+priv const YES_OR_NO: str = "Y: YES   N: NO"
+
+/// All of these are Boom's own words. The tic decides which one shows, and each has as many lines as the one of
+/// v1.9 with its number.
+priv const QUIT_TEXTS: [str; 8] = [
+    "LEAVE BOOM NOW?\nTHIS GAME ENDS WITH IT."
+    "STOP PLAYING?\nTHE NEXT GAME STARTS FROM THE MENU."
+    "CLOSE BOOM?\nONLY A SAVE KEEPS YOUR PLACE."
+    "ENOUGH FOR TODAY?\nTOMORROW IS FINE TOO."
+    "TIME FOR A BREAK?\nTHE PAUSE KEY WORKS AS WELL."
+    "END THIS SESSION?\nBOOM CLOSES ITS WINDOW THEN."
+    "IS IT LATE ALREADY?\nTHEN GOOD NIGHT."
+    "SWITCH BOOM OFF?"
+]
+priv const DOOM2_QUIT_TEXTS: [str; 8] = [
+    QUIT_TEXTS[0]
+    QUIT_TEXTS[1]
+    "CLOSE BOOM?\nONLY A SAVE\nKEEPS YOUR PLACE."
+    QUIT_TEXTS[3]
+    QUIT_TEXTS[4]
+    QUIT_TEXTS[5]
+    QUIT_TEXTS[6]
+    "SWITCH BOOM OFF?\nIT WILL BE QUIET."
+]
+
+priv fn is_question(p: Prompt) -> bool {
+    match p {
+        .Notice | .NoGame | .FullVersion | .NoQuickSlot | .NoNewGame | .NoLoad | .NoQuickLoad | .NoEnd | .BadSave => false
+        .LeaveGame { .. } | .LeaveForRace | .UseMods | .LeaveRun { .. } | .Nightmare | .EndGame | .QuickSave { .. } | .QuickLoad { .. } | .Quit { .. } => true
+    }
+}
+
+/// The lines of a prompt. Their number sets its place, so it is that of v1.9.
+priv fn lines_of(p: Prompt, names: [str; 6]) -> Vec<str> {
+    let lines: Vec<str> = match p {
+        .Notice => []
+        .NoGame => ["START A GAME TO SAVE IT"]
+        .FullVersion => ["NOT IN THE SHAREWARE GAME", "", "THE FULL VERSION HAS THIS EPISODE"]
+        .NoQuickSlot => ["THERE IS NO QUICK SAVE YET"]
+        .NoNewGame => ["A NEW GAME CANNOT START HERE.", "THIS ONE IS FOR SEVERAL PLAYERS."]
+        .NoLoad => ["LOADING IS FOR ONE PLAYER ONLY"]
+        .NoQuickLoad => ["QUICK LOADING IS FOR ONE PLAYER ONLY"]
+        .NoEnd => ["ENDING A GAME IS FOR ONE PLAYER ONLY"]
+        .BadSave => ["THIS SAVE CANNOT BE LOADED.", "IT IS DAMAGED, OR FROM ANOTHER GAME OR VERSION."]
+        .Nightmare => ["MONSTERS ARE FAST HERE AND COME BACK", "PLAY ON NIGHTMARE?"]
+        .EndGame | .LeaveGame { .. } | .LeaveForRace | .UseMods | .LeaveRun { .. } => ["GIVE UP THIS GAME?"]
+        .QuickSave { slot } => ["SAVE AGAIN IN THIS SLOT:", "", "\"${names[slot]}\"?"]
+        .QuickLoad { slot } => ["LOAD THE QUICK SAVE:", "", "\"${names[slot]}\"?"]
+        .Quit { text, doom2 } => (if doom2 { DOOM2_QUIT_TEXTS[text] } else { QUIT_TEXTS[text] }).split("\n")
+    }
+    lines.push("")
+    lines.push(if is_question(p) { YES_OR_NO.clone() } else { ANY_KEY.clone() })
+    lines
+}
+
+/// The buttons that texts name: those of a PlayStation or not, or none while nobody uses a controller.
+pub fn Menu.pad(m: Menu) -> Option<bool> { if m.by_pad { .Some(m.playstation) } else { .None } }
+
+/// The notice, which ends with the key that closes it.
+pub fn Menu.notice_lines(m: Menu) -> Vec<str> {
+    let lines = m.notice.clone()
+    if m.pad() is .Some(playstation) && lines.len() > 0 { lines[lines.len() - 1] = "${button(.South, playstation)}: OK" }
+    lines
+}
+
+/// A hint with a button in place of the key that chooses.
+priv fn with_buttons(text: str, playstation: bool) -> str {
+    let south = button(.South, playstation)
+    text.replace("ENTER PLAYS", "$south PLAYS").replace("ENTER JUMPS", "$south JUMPS").replace("ENTER GOES", "$south GOES")
+}
+
+/// The same for a window, in plain words. Enter answers too, and a controller has its buttons there.
+priv fn live_lines(p: Prompt, names: [str; 6], pad: Option<bool> = .None) -> Vec<str> {
+    let lines: Vec<str> = match p {
+        .NoGame => ["START A GAME BEFORE YOU SAVE."]
+        .FullVersion => ["THIS EPISODE IS NOT IN THE SHAREWARE GAME."]
+        .NoQuickSlot => ["NO QUICK SAVE YET. F6 MAKES ONE."]
+        .Nightmare => ["PLAY ON NIGHTMARE?", "MONSTERS ARE FAST AND KEEP COMING BACK."]
+        .LeaveRun { .. } => ["LEAVE THIS RUN?", "ITS REPLAY IS KEPT."]
+        .LeaveGame { .. } | .LeaveForRace => ["LEAVE THIS GAME?", "ANYTHING NOT SAVED IS LOST."]
+        .UseMods => ["END THIS GAME TO CHANGE YOUR MODS?", "ANYTHING NOT SAVED IS LOST."]
+        .EndGame => ["END THIS GAME?", "ANYTHING NOT SAVED IS LOST."]
+        .QuickSave { slot } => ["SAVE OVER THIS ONE?", "${names[slot]}"]
+        .QuickLoad { slot } => ["LOAD THE QUICK SAVE?", "${names[slot]}"]
+        .Quit { .. } => ["QUIT THE GAME?", "ANYTHING NOT SAVED IS LOST."]
+        _ => {
+            let all = lines_of(p, names)
+            all[..all.len() - 2].to_vec()
+        }
+    }
+    lines.push("")
+    lines.push(
+        if pad is .Some(playstation) {
+            let yes = button(.South, playstation)
+            if is_question(p) { "$yes: YES    ${button(.East, playstation)}: NO" } else { "$yes: OK" }
+        } else if is_question(p) { "ENTER: YES    ESC: NO" } else { "PRESS ANY KEY" }
+    )
+    lines
+}
+
+/// Draws the lines one below the other, each in the middle, around the middle of the screen.
+priv fn draw_prompt(mut screen: Vec<u8>, w: wad.Wad, l: Letters, lines: Vec<str>) fails { Error } {
+    let height = l.height(w)?
+    let y = 100 - std.num.min(lines.len() * height / 2, 100)
+    for line in lines {
+        draw_text(l, mut screen, w, line, 160 - std.num.min(text_width(l, w, line)? / 2, 160), y)?
+        y += height
+    }
+}

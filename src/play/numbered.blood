@@ -1,0 +1,61 @@
+namespace play
+
+/// Counts the rows of a table by an enum, like `std.arena.Ordinal`, but with a last variant that stands for rows which
+/// only a mod adds. That one holds its own number, and all others are numbered in their order.
+@deriver(play.derive_numbered)
+pub trait Numbered {
+    fn index(x: Self) -> u64;
+    fn of(row: u64) -> Self from {};
+}
+
+pub fn derive_numbered(s: std.meta.Schema) -> std.meta.DerivePlan {
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Enum { variants, .. } => {
+            let last = variants.len() - 1
+            if variants[last].fields.len() != 1 { return .Refuse { field: "", reason: "Numbered expects a last variant with a row" } }
+            let b = std.meta.builder(s)
+            let row_trait = quote { play.Row }
+            let x = std.meta.param(mut b, 0)
+            let numbers: Vec<std.meta.MatchArm> = []
+            let rows: Vec<std.meta.MatchArm> = []
+            for i in 0..last {
+                let pattern = std.meta.variant_bind_pat(mut b, s.target, variants[i].name, "f_", variants[i].fields)
+                let number = std.meta.u64_lit(mut b, i)
+                numbers.push(std.meta.arm(mut b, pattern, number))
+                let one = std.meta.enum_unit(mut b, s.target, variants[i].name)
+                let tag = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: i })
+                rows.push(std.meta.arm(mut b, tag, one))
+            }
+            let pattern = std.meta.variant_bind_pat(mut b, s.target, variants[last].name, "f_", variants[last].fields)
+            let row = std.meta.local(mut b, "f_${variants[last].fields[0].name}")
+            numbers.push(std.meta.arm(mut b, pattern, quote { $row_trait.wide($row) }))
+            let target = s.target
+            let name = variants[last].name.clone()
+            let inits: Vec<std.meta.FieldInit> = [std.meta.FieldInit { name: variants[last].fields[0].name.clone(), value: quote { $row_trait.narrow($x) } }]
+            let added = quote { $target.$name { ..$inits } }
+            std.meta.emit(b, [
+                std.meta.ImplFn { name: "index", overflow: .Default, body: quote { match $x { ..$numbers } } }
+                std.meta.ImplFn { name: "of", overflow: .Default, body: quote { match $x { ..$rows, _ => $added } } }
+            ])
+        }
+        _ => .Refuse { field: "", reason: "Numbered expects an enum" }
+    }
+}
+
+/// What the last variant can hold.
+pub trait Row {
+    fn wide(x: Self) -> u64;
+    fn narrow(x: u64) -> Self from {};
+}
+impl Row for u32 {
+    @inline
+    fn wide(x: u32) -> u64 { x.to_u64() }
+    @inline
+    fn narrow(x: u64) -> u32 { x.to_u32() }
+}
+impl Row for u64 {
+    @inline
+    fn wide(x: u64) -> u64 { x }
+    @inline
+    fn narrow(x: u64) -> u64 { x }
+}

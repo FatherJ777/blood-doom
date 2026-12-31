@@ -1,0 +1,1994 @@
+namespace draw
+
+// The 3D view for a whole monitor of any shape, with as many rows as the player wants. It shows what the other
+// renderer shows, with the same order of drawing, but works with exact numbers instead of the tables of v1.9, has none
+// of its limits, and changes nothing that the game can see. The walls are found first. Then bands of rows are
+// painted at the same time by all processors.
+
+/// The size of a page with room at its sides, in the original's pixels: enough for three monitors of 16:9 beside each
+/// other. The usual page is in the middle.
+pub const PAGE_WIDTH: u64 = 1280
+pub const PAGE_LEFT: u64 = 480
+/// A pixel of a page through which the 3D view shows. No picture that lies over the view uses this colour.
+pub const CLEAR: u8 = 251
+
+/// Rows that one processor paints at a time, and those in a crowd, where the few rows with the farthest ones take as long
+/// as all others. Both are a whole number of `light_step`.
+priv const BAND: u64 = 48
+priv const THIN_BAND: u64 = 32
+priv const CROWDED: u64 = 1000
+/// The columns of a slab.
+priv const SLAB: u64 = 64
+/// Nothing nearer than this is drawn, in units.
+priv const NEAR: f64 = 0.25
+/// The tables of `COLORMAP` that count.
+priv const TABLES: u64 = 34
+/// Marks a ghost there, with its strength in the bits from 16 on.
+priv const SPIRIT: u32 = 0x80000000
+/// Where it has its full strength, and where it starts to show. Nobody wants to look at it from inside.
+priv const SPIRIT_FAR: f64 = 160.0
+priv const SPIRIT_NEAR: f64 = 40.0
+/// Marks a shadow in `Strip.colours`.
+priv const SHADE: u32 = 0xffffffff
+
+/// A column of pixels.
+@repr(C)
+@derive(Copy)
+priv struct WideStrip {
+    priv x: u32
+    /// The first row, and the one after the last.
+    priv top: i32
+    priv end: i32
+    /// The row of the texture in row 0 of the screen, and the change per row, in 1/65536.
+    priv place: u32
+    priv step: u32
+    /// The texture and its column, or the lump and where in it the pixels start.
+    priv source: u32
+    priv at: u32
+    /// Pixels of a post, or 0 for a wall, which repeats.
+    priv count: u32
+    /// Where its colours start in `Wide.colours`.
+    priv colours: u32
+}
+
+/// A row of a floor or ceiling.
+@repr(C)
+@derive(Copy)
+priv struct WideRun {
+    priv y: i32
+    priv first: u32
+    priv end: u32
+    priv across: u32
+    priv down: u32
+    priv across_step: u32
+    priv down_step: u32
+    priv lump: u32
+    priv colours: u32
+}
+
+/// The rows of a column that a wall leaves open for what is behind it: the first, and the one after the last.
+@derive(Copy)
+priv struct Open {
+    priv top: i32
+    priv end: i32
+    /// Whether the see-through wall has been drawn here.
+    priv done: bool
+}
+
+@derive(Copy)
+priv struct WideArea {
+    priv height: i32
+    priv lump: u32
+    priv light: i32
+    /// The sky that shows in it, as in `Space.sky`, but counted from 1 on.
+    priv sky: u32
+    /// How far its picture has moved.
+    priv x: i32
+    priv y: i32
+    /// The columns that it has rows in: the first, and the one after the last.
+    priv first: u64
+    priv end: u64
+}
+
+priv struct WidePiece {
+    priv seg: u64
+    priv first: u64
+    priv last: u64
+    /// One divided by the distance at column 0, and the change per column. Then the same for the place along the wall.
+    priv near: f64
+    priv near_step: f64
+    priv along: f64
+    priv along_step: f64
+    priv through: Option<Part>
+    /// `GLASS` and more if that wall lets see through all over.
+    priv glass: u32
+    priv light: i32
+    priv hides_below: Option<i32>
+    priv hides_above: Option<i32>
+    priv first_open: u64
+    /// With modern lighting that of its see-through wall.
+    priv surface: u32 = BARE
+}
+
+/// Columns of pixels of what is not a wall, and how each is lit if modern lighting is on.
+priv struct Posts {
+    priv strips: Vec<WideStrip> = []
+    priv lit: Vec<Lit> = []
+    /// How the next ones are lit.
+    priv now: Lit = Lit {}
+}
+
+/// What stands in some columns beside each other, ready to paint. The columns of the slabs are painted at the same time.
+priv struct Slab {
+    /// Sorted by the band of rows that they are in, and in each from the farthest one on. One in two bands is there twice.
+    priv posts: Posts = Posts {}
+    /// Where each band starts in them, and the end.
+    priv starts: Vec<u32> = []
+    /// The pixels of voxel models.
+    priv texels: Vec<u8> = []
+}
+
+/// Where a sprite goes on the screen, from the farthest one on.
+@derive(Copy)
+priv struct WideFigure {
+    priv sprite: u64
+    priv left: f64
+    priv first: u64
+    priv end: u64
+    /// The first row that it can reach, and the one after the last.
+    priv rows: (i32, i32)
+    priv near: f64
+}
+
+priv struct WideSprite {
+    priv x: i32
+    priv y: i32
+    priv bottom: i32
+    priv top: i32
+    priv near: f64
+    /// The middle of the view is 0.
+    priv aside: f64
+    priv turn: Turn
+    /// Its top above the eye.
+    priv place: f64
+    /// Or a shadow.
+    priv table: Option<u64>
+    priv color: u8
+    /// With modern lighting its surface, and how bright it is. A lamp's haze has the number of the lamp instead, and its size.
+    priv surface: u32 = BARE
+    priv light: f32 = 1.0
+    /// The light of its sector, and whether it shines itself.
+    priv own_light: i32 = 0
+    priv bright: bool = false
+    priv haze: f64 = 0.0
+    /// How strong a ghost shows, up to 255, or 0 for anything else.
+    priv spirit: u32 = 0
+    /// `GLASS` and more if it lets see through.
+    priv glass: u32 = 0
+    /// The rows of the picture that it can be in: the first, and the one after the last.
+    priv above: i32 = 0
+    priv below: i32 = 0x7fffffff
+    /// A voxel model in place of the picture.
+    priv pose: Option<Pose> = .None
+}
+
+/// The player of another run, who is not in the game. Only the picture has it.
+@derive(Copy)
+pub struct Phantom {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub angle: u32
+    pub state: play.StateId
+}
+
+/// A page over the view, `PAGE_WIDTH` by `HEIGHT`, which can be larger than the original's pictures.
+priv struct Layer {
+    priv page: Vec<u8> = []
+    /// Its unbroken runs of pixels: row, first column, and the one after the last.
+    priv runs: Vec<(u32, u32, u32)> = []
+    priv zoom: f64 = 1.0
+    /// How far it is moved to the right from the middle, and down from the top, in the original's pixels.
+    priv right: f64 = 0.0
+    priv lower: f64 = 0.0
+    /// Whether all that is under it is darker.
+    priv dims: bool = false
+}
+
+pub struct Wide {
+    /// A ghost to race against, if one is in the level.
+    pub phantom: Option<Phantom> = .None
+    /// In rows from the top left, as red, green and blue. Each row starts `stride` after the one before.
+    pub pixels: Vec<u32> = []
+    pub width: u64 = 0
+    pub stride: u64 = 0
+    pub height: u64 = 0
+    /// The rows of a band in this picture.
+    priv band: u64 = BAND
+    /// Pixels for each one of the original's.
+    priv across: f64 = 1.0
+    priv down: f64 = 1.0
+    /// How many columns of the original's pixels, in the middle, have room for what stands in the corners.
+    pub reach: f64 = 1.0e9
+    /// The rows of the 3D view, and its middle.
+    priv rows: i32 = 0
+    priv centre_x: f64 = 0.0
+    priv centre_y: f64 = 0.0
+    /// The size of something as wide, or as high, as it is far away.
+    priv focal_x: f64 = 1.0
+    priv focal_y: f64 = 1.0
+    /// The eye, in units, and where it looks.
+    priv x: f64 = 0.0
+    priv y: f64 = 0.0
+    priv z: f64 = 0.0
+    priv cosine: f64 = 1.0
+    priv sine: f64 = 0.0
+    /// All colours of `COLORMAP`, for each of the four colours of clothes.
+    priv colours: Vec<u32> = []
+    priv palette: Vec<u8> = []
+    /// Those of the pages over the view, which never change with the place.
+    priv plain: Vec<u32> = []
+    /// The lump whose colours the place of the eye has, 0 for `COLORMAP`, or `play.OWN_WATER`.
+    priv map: u32 = 0
+    priv zone: Zone = .Between
+    priv blends: Vec<Blend> = []
+    priv strips: Vec<WideStrip> = []
+    priv runs: Vec<WideRun> = []
+    /// Which of both are in each band.
+    priv strip_bands: Banded = Banded {}
+    priv run_bands: Banded = Banded {}
+    /// Those of the weapon.
+    priv posts: Posts = Posts {}
+    /// For each column the first one from there on that nothing solid covers.
+    priv next: Vec<u32> = []
+    priv open: Vec<Open> = []
+    priv pieces: Vec<WidePiece> = []
+    priv limits: Vec<Open> = []
+    priv sprites: Vec<WideSprite> = []
+    /// Where they are on the screen, unless they are beside it.
+    priv figures: Vec<WideFigure> = []
+    /// The objects in the parts of the level that are in view, each with the light there.
+    priv things: Vec<(u32, i32)> = []
+    /// How near the wall is that closes each column, or 0. Nothing farther away shows there.
+    priv shut: Vec<f64> = []
+    priv slabs: Vec<Slab> = []
+    priv reached: Vec<bool> = []
+    /// The light for the objects in each sector.
+    priv lights: Vec<i32> = []
+    priv areas: Vec<WideArea> = []
+    /// For each area the rows in every column, as the first in the upper half and the one after the last. 0 is none.
+    priv spans: Vec<u32> = []
+    /// The first area of each kind: for each hash the last one, and for each area the one before it. Both count from 1.
+    priv area_heads: Vec<u32> = []
+    priv area_before: Vec<u32> = []
+    priv floor_area: Option<u64> = .None
+    priv ceiling_area: Option<u64> = .None
+    /// The pages over the view, from the lowest one up. The first one is the usual page.
+    priv layers: Vec<Layer> = [Layer {}]
+    /// An old picture that still covers a part of the new one, but no menu.
+    priv melt: Melt = Melt {}
+    priv flicker: u32 = 0
+    priv lighting: Lighting = Lighting {}
+    /// What the graphics card has, if it paints, and whether it has painted this picture.
+    priv card: Option<Card> = .None
+    priv painted: bool = false
+    /// The bands of `pixels` that have something for the card to paint over its picture.
+    priv inked: Vec<bool> = []
+    /// Whether `pixels` already have the whole picture when `paint` starts, and whether they do now.
+    pub filled: bool = false
+    priv whole: bool = false
+    /// The models of the voxel packs, and which of them show.
+    pub models: Models = Models {}
+    pub voxels: Shown = .None
+    /// How large their voxels are at least, in pixels.
+    priv finest: f64 = 1.0
+    /// Where each object looks in the picture, or nothing to take that of the game.
+    pub facing: Vec<u32> = []
+}
+
+pub fn Wide.new() -> Wide { Wide {} }
+
+/// The numbers of what is in each band of rows, in their old order. `starts` tells where each band starts in them, and the end.
+priv struct Banded {
+    priv starts: Vec<u32> = []
+    priv list: Vec<u32> = []
+}
+
+/// Sorts things by the bands that they are in. `rows` gives the first row of a thing, and the one after the last.
+priv fn banded(count: u64, high: u64, bands: u64, rows: (u64) -> (i32, i32)) -> Banded {
+    let starts: Vec<u32> = Vec.filled(bands + 1, 0u32)
+    for i in 0..count {
+        let (top, end) = rows(i)
+        for band in top.to_u64() / high..=(end - 1).to_u64() / high { starts[band + 1] += 1 }
+    }
+    for band in 0..bands { starts[band + 1] += starts[band] }
+    let list: Vec<u32> = Vec.filled(starts[bands].to_u64(), 0u32)
+    let next = starts.clone()
+    for i in 0..count {
+        let (top, end) = rows(i)
+        for band in top.to_u64() / high..=(end - 1).to_u64() / high {
+            list[next[band].to_u64()] = i.to_u32()
+            next[band] += 1
+        }
+    }
+    Banded { starts, list }
+}
+
+priv fn in_band(b: Banded, band: u64) -> [u32] from { b } { b.list[b.starts[band].to_u64()..b.starts[band + 1].to_u64()] }
+
+/// An old picture that slides down, or nothing, and by how many rows it has in each column.
+priv struct Melt {
+    priv old: Vec<u32> = []
+    priv moved: Vec<u64> = []
+}
+
+/// Sets the size in pixels, and how many of them one pixel of the original covers. Whether that is new.
+pub fn Wide.resize(mut r: Wide, width: u64, height: u64, across: f64, down: f64) -> bool {
+    r.across = across
+    r.down = down
+    if r.width == width && r.height == height { return false }
+    r.width = width
+    r.height = height
+    r.stride = stride_of(width)
+    r.pixels = Vec.filled(r.stride * height, 0u32)
+    // They are cleared for the first picture.
+    r.inked = Vec.filled((height + BAND - 1) / BAND, true)
+    r.next = Vec.filled(width + 1, 0u32)
+    r.open = Vec.filled(width, Open { top: 0, end: 0, done: false })
+    r.spans = []
+    r.areas = []
+    true
+}
+
+/// The pixels from one row to the next. Rows that lie a large power of two apart, as in a picture of 5120 pixels, share
+/// the same few places in the cache of a processor, which makes painting a column slow. Some unused ones keep them apart.
+priv fn stride_of(width: u64) -> u64 { if width % 128 == 0 { width + 16 } else { width } }
+
+/// Takes the colours of the screen.
+pub fn Wide.set_palette(mut r: Wide, art: Art, palette: Vec<u8>) {
+    if r.palette == palette { return }
+    r.palette = palette.clone()
+    let darker = art.colormap(0)
+    r.plain = [std.bytes.load_u24_be(palette, byte_or_0(darker, i).to_u64() * 3) & 0xfcfcfc for i in 0u64..256]
+    mix_colours(mut r, art)
+}
+
+/// Works out all colours from the palette and those of the place of the eye.
+priv fn mix_colours(mut r: Wide, art: Art) {
+    r.colours.clear()
+    for clothes in 0u64..4 {
+        for table in 0..TABLES {
+            let darker = art.colormap(table)
+            if r.map != 0 && r.map != play.OWN_WATER {
+                let tables = lump_bytes(art, r.map.to_u64())
+                darker = tables[std.num.min(table * COLOURS, tables.len())..std.num.min((table + 1) * COLOURS, tables.len())]
+            }
+            for i in 0u64..256 {
+                let dressed = if clothes != 0 && i >> 4 == 7 { i - CLOTHES.to_u64() + CLOTHES_OF[clothes].to_u64() } else { i }
+                let colour = std.bytes.load_u24_be(r.palette, byte_or_0(darker, dressed).to_u64() * 3)
+                if r.map == play.OWN_WATER { colour = in_water(colour) }
+                r.colours.push(colour & 0xfcfcfc)
+            }
+        }
+    }
+}
+
+/// Takes the page over the view, `PAGE_WIDTH` by `HEIGHT`.
+pub fn Wide.set_page(mut r: Wide, page: Vec<u8>) { r.layers[0].fill(page) }
+
+/// Takes away all pages over the usual one from this number on.
+pub fn Wide.drop_layers(mut r: Wide, first: u64) {
+    while r.layers.len() > std.num.max(first, 1) { let _ = try r.layers.pop() }
+}
+
+/// Puts a page over the usual one, as number 1 or more. Its middle column is `right` of that of the screen, and its top row
+/// is `lower` than that of the screen, in the original's pixels. What is under a page that `dims` is darker.
+pub fn Wide.set_layer(mut r: Wide, number: u64, page: Vec<u8>, zoom: f64, right: f64, lower: f64, dims: bool = false) {
+    while r.layers.len() <= number { r.layers.push(Layer {}) }
+    r.layers[number].fill(page)
+    r.layers[number].zoom = zoom
+    r.layers[number].right = right
+    r.layers[number].lower = lower
+    r.layers[number].dims = dims
+}
+
+/// How many columns of the original's pixels the picture has room for.
+pub fn Wide.visible(r: Wide) -> f64 { r.width.to_f64() / r.across }
+
+priv fn Layer.fill(mut r: Layer, page: Vec<u8>) {
+    if r.page == page { return }
+    r.page = page.clone()
+    r.runs.clear()
+    for row in 0..HEIGHT {
+        let x: u64 = 0
+        while x < PAGE_WIDTH {
+            if page[row * PAGE_WIDTH + x] == CLEAR {
+                x += 1
+                continue
+            }
+            let first = x
+            while x < PAGE_WIDTH && page[row * PAGE_WIDTH + x] != CLEAR { x += 1 }
+            r.runs.push((row.to_u32(), first.to_u32(), x.to_u32()))
+        }
+    }
+}
+
+/// The same without the sides that `reach` keeps free.
+pub fn Wide.used_columns(r: Wide) -> f64 { std.num.min(r.visible(), r.reach) }
+
+/// The columns of a page that have room for what stands in the corners, if the page is `zoom` times as large: the first, and the one after the last.
+pub fn Wide.shown_columns(r: Wide, zoom: f64 = 1.0) -> (u64, u64) {
+    let half = std.num.min((r.used_columns() / (2.0 * zoom)).to_i32().to_u64(), PAGE_WIDTH / 2)
+    (PAGE_WIDTH / 2 - half, PAGE_WIDTH / 2 + half)
+}
+
+/// Finds what is in view from the player's eye. The status bar takes the last `bar` of 200 rows.
+pub fn Wide.look(mut r: Wide, g: play.Game, art: Art, sky: play.TextureId, bar: f64, zoom: f64) needs { std.tasks.Tasks } fails { ViewError } {
+    let eye = player_eye(g)
+    r.rows = std.num.min(std.f64.floor((200.0 - bar) * r.down + 0.5).to_i32(), r.height.to_i32())
+    r.centre_x = r.width.to_f64() / 2.0
+    r.centre_y = (200.0 - bar) / 2.0 * r.down
+    r.focal_x = 160.0 * r.across * zoom
+    r.focal_y = 160.0 * r.down * zoom
+    r.x = units(eye.x)
+    r.y = units(eye.y)
+    r.z = units(eye.z)
+    let angle = eye.angle.to_f64() * 6.283185307179586 / 4294967296.0
+    r.cosine = std.f64.cos(angle)
+    r.sine = std.f64.sin(angle)
+    r.flicker = (r.flicker + 7) % 50
+    r.forget()
+    let _ = find_blend(mut r, art, 0)
+    for i in 0..r.areas.len() {
+        let area = r.areas[i]
+        for x in area.first..area.end { r.spans[i * r.width + x] = 0 }
+    }
+    r.areas.clear()
+    r.area_heads = Vec.filled(AREA_HEADS, 0u32)
+    r.area_before.clear()
+    r.pieces.clear()
+    r.limits.clear()
+    r.sprites.clear()
+    r.figures.clear()
+    r.things.clear()
+    r.shut = Vec.filled(r.width, 0.0f64)
+    r.reached = Vec.filled(g.level.sectors.len(), false)
+    r.lights = Vec.filled(g.level.sectors.len(), 0i32)
+    for x in 0..r.width {
+        r.next[x] = x.to_u32()
+        r.open[x] = Open { top: 0, end: r.rows, done: false }
+    }
+    r.next[r.width] = r.width.to_u32()
+    enter_zone(mut r, g.level, art, eye)
+    find_lamps(mut r, g, art, eye)
+    // A shot is a lamp then.
+    if r.lighting.on { eye.glare = 0 }
+    let count = g.level.nodes.len().to_u32()
+    wide_walk(mut r, g, art, eye, if count == 0 { .Subsector(0) } else { .Node(count - 1) })?
+    for i in 0..r.areas.len() {
+        if r.areas[i].sky != 0 { wide_sky(mut r, g.level, art, eye, sky, i) } else { wide_floor(mut r, g.level, art, eye, i) }
+    }
+    wide_crowd(mut r, g, art, eye)
+    r.band = if r.figures.len() < CROWDED { BAND } else if light_step(r.height) == 16 { THIN_BAND } else { BAND / 2 }
+    if r.phantom is .Some(p) { wide_phantom(mut r, g, art, eye, p) }
+    wide_sprites(mut r, g, art, eye)
+    wide_weapon(mut r, g, art, eye)?
+}
+
+/// Leaves only the page.
+pub fn Wide.forget(mut r: Wide) {
+    r.lighting.on = false
+    r.strips.clear()
+    r.runs.clear()
+    r.posts = Posts {}
+    r.slabs.clear()
+}
+
+priv fn units(value: i32) -> f64 { value.to_f64() / 65536.0 }
+
+/// The first pixel whose middle is at or after a place.
+@inline
+priv fn pixel(at: f64, most: i32) -> i32 {
+    let limited = std.f64.min(std.f64.max(at, -1.0), most.to_f64() + 1.0)
+    let row = (limited + 1.5).to_i32() - 1
+    if row < 0 { 0 } else if row > most { most } else { row }
+}
+
+/// A place or step in a texture, which repeats after 65,536.
+@inline
+priv fn sixteenths(value: f64) -> u32 {
+    let limited = std.f64.min(std.f64.max(value, -1.0e9), 1.0e9)
+    ((limited * 65536.0).to_i64() & 0xffffffff).to_u32()
+}
+
+priv fn wide_walk(mut r: Wide, g: play.Game, art: Art, eye: Eye, part: play.Child) fails { ViewError } {
+    let l: view play.Level = g.level
+    match part {
+        .Node(index) => {
+            let node: view play.Node = l.nodes[index.to_u64()]
+            let near: u64 = if play.is_left(node, eye.x, eye.y) { 1 } else { 0 }
+            wide_walk(mut r, g, art, eye, node.children[near])?
+            if r.shows(node.bounds[1 - near]) { wide_walk(mut r, g, art, eye, node.children[1 - near])? }
+        }
+        .Subsector(index) => {
+            let s: view play.Subsector = l.subsectors[index.to_u64()]
+            let front = seen_space(r, l, art, s.sector)
+            r.floor_area = .None
+            r.ceiling_area = .None
+            if front.floor < eye.z { r.floor_area = .Some(r.find_area(art, front.floor, front.floor_flat, front.floor_light, front.drift.floor_x, front.drift.floor_y, front.sky)) }
+            if front.ceiling > eye.z || front.ceiling_flat == art.sky_floor {
+                r.ceiling_area = .Some(r.find_area(art, front.ceiling, front.ceiling_flat, front.ceiling_light, front.drift.ceiling_x, front.drift.ceiling_y, front.sky))
+            }
+            wide_objects(mut r, g, s.sector, between_light(front))?
+            for seg in s.first..s.first + s.count { wide_seg(mut r, l, art, eye, front, seg.to_u64()) }
+        }
+    }
+}
+
+/// The first column from `x` on that nothing solid covers.
+@inline
+priv fn Wide.uncovered(r: Wide, x: u64) -> u64 {
+    let at = x
+    while r.next[at].to_u64() != at { at = r.next[at].to_u64() }
+    at
+}
+
+/// Right of the eye and in front of it, in units.
+@inline
+priv fn Wide.turned(r: Wide, x: f64, y: f64) -> (f64, f64) {
+    let dx = x - r.x
+    let dy = y - r.y
+    (dx * r.sine - dy * r.cosine, dx * r.cosine + dy * r.sine)
+}
+
+/// Whether something in a box could still be seen.
+priv fn Wide.shows(r: Wide, box: play.Bounds) -> bool {
+    let least = 1.0e30
+    let most = -1.0e30
+    let behind: u64 = 0
+    for corner in [(box.left, box.top), (box.left, box.bottom), (box.right, box.top), (box.right, box.bottom)] {
+        let (aside, ahead) = r.turned(units(corner.0), units(corner.1))
+        if ahead < NEAR {
+            behind += 1
+            continue
+        }
+        let x = r.centre_x + r.focal_x * aside / ahead
+        least = std.num.min(least, x)
+        most = std.num.max(most, x)
+    }
+    if behind == 4 { return false }
+    let width = r.width.to_i32()
+    if behind > 0 { return r.uncovered(0) < r.width }
+    let first = std.num.clamp(least - 1.0, 0.0, width.to_f64()).to_i32().to_u64()
+    let end = std.num.clamp(most + 2.0, 0.0, width.to_f64()).to_i32().to_u64()
+    first < end && r.uncovered(first) < end
+}
+
+priv fn Wide.find_area(mut r: Wide, art: Art, height: i32, flat: play.FlatId, light: i32, x: i32, y: i32, line: u32) -> u64 {
+    let sky = if flat == art.sky_floor { line + 1 } else { 0 }
+    let head = area_hash(height, flat.lump, light, sky != 0)
+    let next = r.area_heads[head]
+    while next != 0 {
+        let i = next.to_u64() - 1
+        let area: view WideArea = r.areas[i]
+        if area.lump == flat.lump && area.sky == sky && (sky != 0 || area.height == height && area.light == light && area.x == x && area.y == y) { return i }
+        next = r.area_before[i]
+    }
+    let made = r.add_area(WideArea { height, lump: flat.lump, light, sky, x, y, first: r.width, end: 0 })
+    // What `area_for` adds is never the first one of its kind, and stays out of the lists.
+    while r.area_before.len() <= made { r.area_before.push(0) }
+    r.area_before[made] = r.area_heads[head]
+    r.area_heads[head] = made.to_u32() + 1
+    made
+}
+
+priv const AREA_HEADS: u64 = 1024
+
+@inline
+@overflow(wrap)
+priv fn area_hash(height: i32, lump: u32, light: i32, sky: bool) -> u64 {
+    let mixed = if sky { lump * 0x9e3779b1 } else { (lump * 31 + (height >> 16).to_u32() * 1009 + light.to_u32()) * 0x9e3779b1 }
+    (mixed >> 22).to_u64()
+}
+
+priv fn Wide.add_area(mut r: Wide, area: WideArea) -> u64 {
+    r.areas.push(WideArea { first: r.width, end: 0, ..area })
+    if r.spans.len() < r.areas.len() * r.width {
+        for _ in 0..r.width { r.spans.push(0) }
+    }
+    r.areas.len() - 1
+}
+
+/// The area that takes the rows of a piece of wall: a new one if it already has some in these columns.
+priv fn Wide.area_for(mut r: Wide, area: Option<u64>, first: u64, last: u64) -> Option<u64> {
+    let .Some(i) = area else { return .None }
+    let start = i * r.width
+    let same = i
+    for x in std.num.max(first, r.areas[i].first)..std.num.min(last + 1, r.areas[i].end) {
+        if r.spans[start + x] != 0 {
+            same = r.add_area(r.areas[i])
+            break
+        }
+    }
+    r.areas[same].first = std.num.min(r.areas[same].first, first)
+    r.areas[same].end = std.num.max(r.areas[same].end, last + 1)
+    .Some(same)
+}
+
+@inline
+priv fn Wide.give(mut r: Wide, area: Option<u64>, x: u64, top: i32, end: i32) {
+    if top >= end { return }
+    if area is .Some(i) { r.spans[i * r.width + x] = top.to_u32() << 16 | end.to_u32() }
+}
+
+@overflow(wrap)
+priv fn wide_seg(mut r: Wide, l: play.Level, art: Art, eye: Eye, front: Space, id: u64) {
+    let seg: view play.Seg = l.segs[id]
+    let from: view play.Vertex = l.vertices[seg.from.index.to_u64()]
+    let to: view play.Vertex = l.vertices[seg.to.index.to_u64()]
+    let (x1, y1, x2, y2) = (units(from.x), units(from.y), units(to.x), units(to.y))
+    // Only from its right side.
+    if (x2 - x1) * (r.y - y1) - (y2 - y1) * (r.x - x1) >= 0.0 { return }
+    let (aside, ahead) = r.turned(x1, y1)
+    let (end_aside, end_ahead) = r.turned(x2, y2)
+    if ahead < NEAR && end_ahead < NEAR { return }
+    let side: view play.Side = l.sides[seg.side.index.to_u64()]
+    let along = units(side.x + seg.offset)
+    let end_along = along + std.f64.hypot(x2 - x1, y2 - y1)
+    if ahead < NEAR {
+        let t = (NEAR - ahead) / (end_ahead - ahead)
+        aside += (end_aside - aside) * t
+        along += (end_along - along) * t
+        ahead = NEAR
+    } else if end_ahead < NEAR {
+        let t = (NEAR - ahead) / (end_ahead - ahead)
+        end_aside = aside + (end_aside - aside) * t
+        end_along = along + (end_along - along) * t
+        end_ahead = NEAR
+    }
+    let left = r.centre_x + r.focal_x * aside / ahead
+    let right = r.centre_x + r.focal_x * end_aside / end_ahead
+    let width = r.width.to_i32()
+    let first = pixel(left, width).to_u64()
+    let end = pixel(right, width).to_u64()
+    if first >= end { return }
+
+    let back: Option<Space> = if seg.back_sector is .Some(sector) {
+        .Some(seen_space(r, l, art, sector))
+    } else { .None }
+    let solid = if back is .Some(b) {
+        if b.floor == front.floor && b.ceiling == front.ceiling && b.floor_flat == front.floor_flat
+            && b.ceiling_flat == front.ceiling_flat && b.light == front.light && same_look(b, front)
+            && b.ceiling > front.floor && b.floor < front.ceiling && side.middle.index == 0 { return }
+        b.ceiling <= front.floor || b.floor >= front.ceiling
+    } else { true }
+
+    let near_step = (1.0 / end_ahead - 1.0 / ahead) / (right - left)
+    let along_step = (end_along / end_ahead - along / ahead) / (right - left)
+    let line = WideLine {
+        seg: id
+        near: 1.0 / ahead + (0.5 - left) * near_step
+        near_step
+        along: along / ahead + (0.5 - left) * along_step
+        along_step
+        direction: if from.y == to.y { -1 } else if from.x == to.x { 1 } else { 0 }
+        front
+        back
+        solid
+    }
+    let x = r.uncovered(first)
+    while x < end {
+        let start = x
+        while x < end && r.next[x].to_u64() == x { x += 1 }
+        wide_piece(mut r, l, art, eye, line, start, x - 1)
+        x = r.uncovered(x)
+    }
+    if solid {
+        for x in first..end { r.next[x] = end.to_u32() }
+    }
+}
+
+/// Whether floors and ceilings that are else the same look the same too.
+@inline
+priv fn same_look(a: Space, b: Space) -> bool {
+    a.drift == b.drift && a.floor_light == b.floor_light && a.ceiling_light == b.ceiling_light
+}
+
+/// What all pieces of a wall share.
+@derive(Copy)
+priv struct WideLine {
+    priv seg: u64
+    priv near: f64
+    priv near_step: f64
+    priv along: f64
+    priv along_step: f64
+    priv direction: i32
+    priv front: Space
+    priv back: Option<Space>
+    priv solid: bool
+}
+
+@overflow(wrap)
+priv fn wide_piece(mut r: Wide, l: play.Level, art: Art, eye: Eye, w: WideLine, first: u64, last: u64) {
+    let seg: view play.Seg = l.segs[w.seg]
+    let flags = l.lines[seg.line.index.to_u64()].flags
+    let side: view play.Side = l.sides[seg.side.index.to_u64()]
+    let own: view play.Sector = l.sectors[seg.front_sector.index.to_u64()]
+    let front = w.front
+    // The rules of `draw_piece`.
+    let top = front.ceiling - eye.z
+    let bottom = front.floor - eye.z
+    let back_top = 0
+    let back_bottom = 0
+    let upper: Option<Part> = .None
+    let middle: Option<Part> = .None
+    let lower: Option<Part> = .None
+    let through: Option<Part> = .None
+    let ceiling = true
+    let floor = true
+    let closed_below = true
+    let closed_above = true
+    let hides_below: Option<i32> = .Some(std.i32.MAX)
+    let hides_above: Option<i32> = .Some(std.i32.MIN)
+    if w.back is .Some(back) {
+        let sky = front.ceiling_flat == art.sky_floor && back.ceiling_flat == art.sky_floor
+        if sky { top = back.ceiling - eye.z }
+        back_top = back.ceiling - eye.z
+        back_bottom = back.floor - eye.z
+        if back_top < top {
+            upper = part(side, side.upper, if flags & UPPER_FROM_TOP != 0 { top } else { back_top + height(art, side.upper) })
+        }
+        if back_bottom > bottom {
+            lower = part(side, side.lower, if flags & LOWER_FROM_BOTTOM != 0 { top } else { back_bottom })
+        }
+        if side.middle.index != 0 {
+            let top = if flags & LOWER_FROM_BOTTOM != 0 {
+                std.num.max(own.floor, back.floor) + height(art, shown_wall(l, art, side.middle))
+            } else { std.num.min(own.ceiling, back.ceiling) }
+            through = part(side, side.middle, top - eye.z)
+        }
+        closed_below = back.ceiling <= front.floor
+        closed_above = back.floor >= front.ceiling
+        if !closed_below {
+            if front.floor > back.floor { hides_below = .Some(front.floor) }
+            else if back.floor <= eye.z && through.is_none() { hides_below = .None }
+        }
+        if !closed_above {
+            if front.ceiling < back.ceiling { hides_above = .Some(front.ceiling) }
+            else if back.ceiling >= eye.z && through.is_none() { hides_above = .None }
+        }
+        // Between two skies the farther one shows, so that their border is upright.
+        ceiling = w.solid || !sky && (back_top != top || back.ceiling_flat != front.ceiling_flat || back.light != front.light
+            || !same_look(back, front))
+        floor = w.solid || back_bottom != bottom || back.floor_flat != front.floor_flat || back.light != front.light || !same_look(back, front)
+    } else {
+        middle = part(side, side.middle, if flags & LOWER_FROM_BOTTOM != 0 { bottom + height(art, side.middle) } else { top })
+    }
+    if front.floor >= eye.z { floor = false }
+    if front.ceiling <= eye.z && front.ceiling_flat != art.sky_floor { ceiling = false }
+
+    let above = r.ceiling_area
+    if ceiling { r.ceiling_area = r.area_for(above, first, last) }
+    let below = r.floor_area
+    if floor {
+        r.floor_area = r.area_for(below, first, last)
+        // With a sky above and below, each needs rows of its own.
+        if ceiling && r.floor_area.is_some() && r.floor_area == r.ceiling_area {
+            r.floor_area = .Some(r.add_area(r.areas[r.floor_area ?? 0]))
+            let _ = r.area_for(r.floor_area, first, last)
+        }
+    }
+    let (ceiling_area, floor_area) = (r.ceiling_area, r.floor_area)
+
+    upper = shown_part(l, art, upper)
+    middle = shown_part(l, art, middle)
+    lower = shown_part(l, art, lower)
+    let light = ((front.light >> 4) + eye.glare + w.direction) << 4
+    let level = light_level(light)
+    let modern = r.lighting.on
+    let surface: u32 = if modern { wall_surface(mut r, l, art, seg, front) } else { BARE }
+    let glass: u32 = 0
+    if through.is_some() && !l.glass.is_empty() {
+        for one in l.glass { if one.line == seg.line { glass = GLASS | find_blend(mut r, art, one.table) << 16 } }
+    }
+    let own_light: f32 = if modern { r.lighting.surfaces[surface.to_u64()].light } else { 0.0 }
+    let (top_at, bottom_at) = (units(top) * r.focal_y, units(bottom) * r.focal_y)
+    let (high_at, low_at) = (units(back_top) * r.focal_y, units(back_bottom) * r.focal_y)
+    let first_open = r.limits.len()
+    let has_wall = upper.is_some() || middle.is_some() || lower.is_some()
+    for x in first..=last {
+        let near = w.near + w.near_step * x.to_f64()
+        let open = r.open[x]
+        let start = std.num.max(pixel(r.centre_y - top_at * near, r.rows), open.top)
+        let end = std.num.min(pixel(r.centre_y - bottom_at * near, r.rows), open.end)
+        if ceiling { r.give(ceiling_area, x, open.top, std.num.min(start, open.end)) }
+        if floor { r.give(floor_area, x, std.num.max(end, open.top), open.end) }
+        // Most lines in a cave lie between two spaces without any wall to show there.
+        if !has_wall {
+            if ceiling { open.top = start }
+            if floor { open.end = end }
+            r.open[x] = open
+            r.limits.push(Open { top: if closed_above { r.rows } else { open.top }, end: if closed_below { 0 } else { open.end }, done: false })
+            continue
+        }
+        let scale = r.focal_y * near
+        let column = std.f64.floor((w.along + w.along_step * x.to_f64()) / near).to_i64().to_i32()
+        let table = if eye.colormap != 0 { eye.colormap } else { light_table(level, brighter(near)) }
+        let strip = WideStrip {
+            x: x.to_u32(), top: start, end, place: 0, step: sixteenths(1.0 / scale), source: 0, at: 0, count: 0
+            colours: table.to_u32() << 8
+        }
+        if modern { r.lighting.now = Lit { surface, near: near.to_f32(), light: even_light(own_light, r.way(x, near)) } }
+        if middle is .Some(m) {
+            r.add_wall(art, strip, m, column, scale)
+            open.top = r.rows
+            open.end = 0
+        } else {
+            if upper is .Some(u) {
+                let end = std.num.min(pixel(r.centre_y - high_at * near, r.rows), open.end)
+                r.add_wall(art, WideStrip { end, ..strip }, u, column, scale)
+                open.top = std.num.max(end, start)
+            } else if ceiling { open.top = start }
+            if lower is .Some(m) {
+                let top = std.num.max(pixel(r.centre_y - low_at * near, r.rows), open.top)
+                r.add_wall(art, WideStrip { top, ..strip }, m, column, scale)
+                open.end = std.num.min(top, end)
+            } else if floor { open.end = end }
+        }
+        r.open[x] = open
+        r.limits.push(Open { top: if closed_above { r.rows } else { open.top }, end: if closed_below { 0 } else { open.end }, done: false })
+    }
+    if closed_above && closed_below {
+        let near = std.num.min(w.near + w.near_step * first.to_f64(), w.near + w.near_step * last.to_f64())
+        for x in first..=last { r.shut[x] = std.num.max(r.shut[x], near) }
+    }
+    r.pieces.push(WidePiece {
+        seg: w.seg, first, last, near: w.near, near_step: w.near_step, along: w.along, along_step: w.along_step
+        through: shown_part(l, art, through)
+        glass
+        light: ((front.light >> 4) + eye.glare + w.direction) << 4
+        hides_below, hides_above, first_open
+    })
+}
+
+/// How much brighter something is for its nearness, as in the widest view of v1.9.
+@inline
+priv fn brighter(near: f64) -> u64 { std.f64.min(std.f64.max(2560.0 * near, 0.0), 47.0).to_i32().to_u64() / 2 }
+
+@inline
+priv fn Wide.add_wall(mut r: Wide, art: Art, strip: WideStrip, part: Part, column: i32, scale: f64) {
+    if strip.top >= strip.end { return }
+    let texture: view Texture = art.textures[part.texture.index.to_u64()]
+    r.strips.push(WideStrip {
+        source: part.texture.index
+        at: texture.wrap(column).to_u32()
+        place: texture.start(units(part.place) + (strip.top.to_f64() + 0.5 - r.centre_y) / scale, strip.top, strip.step)
+        ..strip
+    })
+    if r.lighting.on { r.lighting.strips.push(r.lighting.now) }
+}
+
+/// How far away what a column shows is, in units over the ground.
+@inline
+priv fn Wide.way(r: Wide, x: u64, near: f64) -> f32 {
+    let aside = (x.to_f64() + 0.5 - r.centre_x) / r.focal_x
+    (std.f64.sqrt(1.0 + aside * aside) / near).to_f32()
+}
+
+/// The row of a texture in row 0 of the screen, if it is `at` in row `top`. Where a wall does not repeat after a power of
+/// two, the number may not wrap before that row.
+@inline
+@overflow(wrap)
+priv fn Texture.start(t: Texture, at: f64, top: i32, step: u32) -> u32 {
+    let rows = t.rows()
+    let place = if rows & (rows - 1) == 0 { at } else { at - std.f64.floor(at / rows.to_f64()) * rows.to_f64() }
+    sixteenths(place) - top.to_u32() * step
+}
+
+priv fn wide_sky(mut r: Wide, l: play.Level, art: Art, eye: Eye, usual: play.TextureId, index: u64) {
+    let area = r.areas[index]
+    let sky = sky_of(l, art, usual, area.sky - 1)
+    let texture: view Texture = art.textures[sky.texture.index.to_u64()]
+    for x in area.first..area.end {
+        let rows = r.spans[index * r.width + x]
+        if rows == 0 { continue }
+        let turn = std.f64.atan2(r.centre_x - x.to_f64() - 0.5, r.focal_x) * 4294967296.0 / 6.283185307179586
+        let way = eye.angle.wrapping_add((turn.to_i64() & 0xffffffff).to_u32()).wrapping_add(sky.turn)
+        if sky.straight { way = way ^ 0xffffffff }
+        r.strips.push(WideStrip {
+            x: x.to_u32(), top: (rows >> 16).to_i32(), end: (rows & 0xffff).to_i32()
+            place: texture.start(sky.middle + (0.5 - r.centre_y) / r.down, 0, sixteenths(1.0 / r.down)), step: sixteenths(1.0 / r.down)
+            source: sky.texture.index, at: texture.wrap((way >> 22).to_i32()).to_u32()
+            count: 0, colours: 0
+        })
+        if r.lighting.on { r.lighting.strips.push(Lit {}) }
+    }
+}
+
+priv fn wide_floor(mut r: Wide, l: play.Level, art: Art, eye: Eye, index: u64) {
+    let area = r.areas[index]
+    if area.first >= area.end { return }
+    let floor = WideFloor {
+        lump: shown_floor(l, art, play.FlatId { lump: area.lump }).lump
+        height: units(area.height.wrapping_sub(eye.z)).abs()
+        x: units(area.x)
+        y: units(area.y)
+        level: light_level(((area.light >> 4) + eye.glare) << 4)
+        forced: eye.colormap
+        surface: if r.lighting.on { floor_surface(mut r, l, art, eye, area.height, play.FlatId { lump: area.lump }, area.light) } else { BARE }
+    }
+    let starts: Vec<u32> = Vec.filled(r.rows.to_u64(), 0u32)
+    let old_first: u64 = 0
+    let old_end: u64 = 0
+    for x in area.first..=area.end {
+        let rows = if x < area.end { r.spans[index * r.width + x] } else { 0 }
+        // A column without rows ends all runs.
+        let (first, end) = if rows == 0 { (old_end, old_end) } else { ((rows >> 16).to_u64(), (rows & 0xffff).to_u64()) }
+        for y in old_first..std.num.min(old_end, first) { r.add_run(floor, y, starts[y], x) }
+        for y in std.num.max(old_first, end)..old_end { if y >= first { r.add_run(floor, y, starts[y], x) } }
+        for y in first..std.num.min(end, old_first) { starts[y] = x.to_u32() }
+        for y in std.num.max(first, old_end)..end { starts[y] = x.to_u32() }
+        old_first = first
+        old_end = end
+    }
+}
+
+@derive(Copy)
+priv struct WideFloor {
+    priv lump: u32
+    priv height: f64
+    priv x: f64
+    priv y: f64
+    priv level: u64
+    priv forced: u8
+    priv surface: u32
+}
+
+@inline
+priv fn Wide.add_run(mut r: Wide, floor: WideFloor, y: u64, first: u32, end: u64) {
+    let distance = floor.height * r.focal_y / (y.to_f64() + 0.5 - r.centre_y).abs()
+    let aside = (first.to_f64() + 0.5 - r.centre_x) / r.focal_x * distance
+    let step = distance / r.focal_x
+    let table = if floor.forced != 0 { floor.forced } else {
+        light_table(floor.level, 80 / (std.num.clamp(distance / 16.0, 0.0, 127.0).to_i32().to_u64() + 1))
+    }
+    r.runs.push(WideRun {
+        y: y.to_i32(), first, end: end.to_u32()
+        across: sixteenths(r.x + floor.x + distance * r.cosine + aside * r.sine)
+        down: sixteenths(floor.y - r.y - distance * r.sine + aside * r.cosine)
+        across_step: sixteenths(step * r.sine), down_step: sixteenths(step * r.cosine)
+        lump: floor.lump, colours: table.to_u32() << 8
+    })
+    if r.lighting.on { r.lighting.runs.push(Lit { surface: floor.surface, near: (1.0 / distance).to_f32() }) }
+}
+
+priv fn wide_objects(mut r: Wide, g: play.Game, sector: play.SectorId, light: i32) fails { ViewError } {
+    let at = sector.index.to_u64()
+    if r.reached[at] { return }
+    r.reached[at] = true
+    if g.mobjs.len() >= MANY_OBJECTS {
+        // To follow the list takes longer than to look at all of them on all processors, see `wide_crowd`.
+        r.lights[at] = light
+        return
+    }
+    let left = g.mobjs.len()
+    loop (next: Option<play.MobjId> = g.level.sectors[at].mobjs) {
+        let .Some(id) = next else { break }
+        if left == 0 { fail .EndlessSector }
+        left -= 1
+        r.things.push((id.index, light))
+        continue(g.mobjs[id.index.to_u64()].sector_next)
+    }
+}
+
+/// So many objects are looked at in one go.
+priv const GROUP: u64 = 128
+/// With so many in the level, `Wide.things` stays empty.
+priv const MANY_OBJECTS: u64 = 4000
+
+/// What some objects look like.
+priv struct Group {
+    priv sprites: Vec<WideSprite> = []
+    priv figures: Vec<WideFigure> = []
+    /// How many of them have models, also beside the screen.
+    priv models: u64 = 0
+    /// With modern lighting their surfaces. The sprites have their places here until all groups are together.
+    priv surfaces: Vec<Surface> = []
+}
+
+/// Finds how all objects of `things` look, on all processors.
+priv fn wide_crowd(mut r: Wide, g: play.Game, art: Art, eye: Eye) needs { std.tasks.Tasks } {
+    let many = g.mobjs.len() >= MANY_OBJECTS
+    let count = if many { g.mobjs.len() } else { r.things.len() }
+    let groups: Vec<u64> = [i for i in 0..(count + GROUP - 1) / GROUP]
+    let all: view Wide = r
+    let made = std.tasks.par_map_dynamic(groups, 1) { i =>
+        let out = Group {}
+        for at in i * GROUP..std.num.min((i + 1) * GROUP, count) {
+            if !many {
+                wide_object(all, mut out, g, art, eye, all.things[at])
+                continue
+            }
+            // The newest first, as in the lists.
+            let id = count - 1 - at
+            let m: view play.Mobj = g.mobjs[id]
+            let sector = m.sector.index.to_u64()
+            if m.removed || m.flags.no_sector || !all.reached[sector] { continue }
+            wide_object(all, mut out, g, art, eye, (id.to_u32(), all.lights[sector]))
+        }
+        if all.lighting.on { light_group(all.lighting, mut out) }
+        out
+    }
+    let models: u64 = 0
+    for group in made { models += group.models }
+    r.finest = if models < MANY_MODELS { FINE } else { FINE_IN_CROWD }
+    for group in move made {
+        let first = r.sprites.len()
+        for figure in group.figures { r.figures.push(WideFigure { sprite: first + figure.sprite, ..figure }) }
+        if r.lighting.on {
+            let first = r.lighting.surfaces.len().to_u32()
+            for sprite in mut group.sprites { if sprite.haze <= 0.0 { sprite.surface += first } }
+            r.lighting.surfaces.append_move(move group.surfaces)
+        }
+        r.sprites.append_move(move group.sprites)
+    }
+}
+
+/// Finds the surfaces of some objects. A haze has the number of its lamp instead.
+priv fn light_group(l: Lighting, mut out: Group) {
+    for i in 0..out.sprites.len() {
+        let s: view WideSprite = out.sprites[i]
+        if s.haze > 0.0 { continue }
+        let surface = figure_light(l, metres(s.x), metres(s.y), s.own_light, if s.bright { 1.0 } else { 0.0 }, s.turn.width.to_f32())
+        out.sprites[i].surface = out.surfaces.len().to_u32()
+        out.surfaces.push(surface)
+    }
+}
+
+/// Adds an object unless it is beside the screen.
+@overflow(wrap)
+priv fn wide_object(r: Wide, mut out: Group, g: play.Game, art: Art, eye: Eye, thing: (u32, i32)) {
+    let (id, light) = thing
+    let m: view play.Mobj = g.mobjs[id.to_u64()]
+    let .Some(state) = m.state else { return }
+    if r.lighting.on { wide_haze(r, mut out, id, m) }
+    let (aside, ahead) = r.turned(units(m.x), units(m.y))
+    if ahead < 4.0 { return }
+    let .Ok(frame) = try shown_frame(art, state) else { return }
+    let turned = math.angle(eye.x, eye.y, m.x, m.y) - m.angle + 0x90000000
+    let turn = frame.turns[(turned >> 29).to_u64()]
+    let near = 1.0 / ahead
+    let bright = art.tables.state(state).bright
+    let table = if eye.colormap != 0 { eye.colormap } else if bright { 0 }
+        else { light_table(light_level(((light >> 4) + eye.glare) << 4), brighter(near)) }
+    let top = m.z + (turn.top << 16)
+    let cut = cut_rows(r, g.level, m.sector, eye, near)
+    let pose: Option<Pose> = .None
+    if model_of(r.models, state, r.voxels) is .Some(number) {
+        let angle = if id.to_u64() < r.facing.len() { r.facing[id.to_u64()] } else { m.angle }
+        pose = .Some(pose_of(r, r.models.list[number], number, aside, ahead, units(m.z) - r.z, angle))
+        out.models += 1
+    }
+    out.add(r, WideSprite {
+        pose
+        x: m.x, y: m.y, bottom: m.z, top, near, aside, turn, place: units(top - eye.z)
+        table: if m.flags.shadow { .None } else { .Some(table.to_u64()) }
+        color: m.color
+        glass: if m.has(play.SEE_THROUGH) { GLASS } else { 0 }
+        above: cut.0
+        below: cut.1
+        own_light: light
+        bright
+        light: if r.lighting.on { even_light(light.to_f32(), std.f64.hypot(aside, ahead).to_f32()) } else { 1.0 }
+    })
+}
+
+/// Adds a sprite with its place on the screen, if it has one.
+priv fn Group.add(mut out: Group, r: Wide, move s: WideSprite) {
+    let width = r.width.to_i32()
+    let left = r.centre_x + r.focal_x * (s.aside - s.turn.left.to_f64()) * s.near
+    let first = pixel(left, width).to_u64()
+    let end = pixel(left + s.turn.width.to_f64() * r.focal_x * s.near, width).to_u64()
+    if s.haze > 0.0 {
+        let middle = r.centre_x + r.focal_x * s.aside * s.near
+        first = pixel(middle - s.haze * r.focal_x * s.near, width).to_u64()
+        end = pixel(middle + s.haze * r.focal_x * s.near, width).to_u64()
+    }
+    // A pixel more on both sides, for what rounding does to its posts.
+    let top = r.centre_y - r.focal_y * s.place * s.near
+    let rows = (pixel(top - 1.0, r.rows), pixel(top + s.turn.rows.to_f64() * r.focal_y * s.near + 1.0, r.rows))
+    if s.pose is .Some(pose) {
+        let bounds = model_bounds(r, r.models.list[pose.model], pose, s.aside, 1.0 / s.near)
+        first = bounds[0].to_u64()
+        end = bounds[1].to_u64()
+        rows = (bounds[2], bounds[3])
+    }
+    if s.haze > 0.0 { rows = (0, r.rows) }
+    rows = (std.num.max(rows.0, s.above), std.num.min(rows.1, s.below))
+    if first >= end || rows.0 >= rows.1 { return }
+    out.figures.push(WideFigure { sprite: out.sprites.len(), left, first, end, rows, near: s.near })
+    out.sprites.push(move s)
+}
+
+/// Adds the ghost if its part of the level is in view.
+@overflow(wrap)
+priv fn wide_phantom(mut r: Wide, g: play.Game, art: Art, eye: Eye, p: Phantom) {
+    if !r.reached[play.sector_at(g.level, p.x, p.y).index.to_u64()] { return }
+    let .Ok(frame) = try shown_frame(art, p.state) else { return }
+    let (aside, ahead) = r.turned(units(p.x), units(p.y))
+    if ahead <= SPIRIT_NEAR { return }
+    let turned = math.angle(eye.x, eye.y, p.x, p.y) - p.angle + 0x90000000
+    let turn = frame.turns[(turned >> 29).to_u64()]
+    let top = p.z + (turn.top << 16)
+    let strength = std.num.min((ahead - SPIRIT_NEAR) / (SPIRIT_FAR - SPIRIT_NEAR), 1.0)
+    let made = Group {}
+    made.add(r, WideSprite {
+        x: p.x, y: p.y, bottom: p.z, top, near: 1.0 / ahead, aside, turn, place: units(top - eye.z)
+        table: .Some(0), color: 0, spirit: std.num.max((strength * 255.0).to_i32(), 1).to_u32()
+    })
+    for figure in made.figures { r.figures.push(WideFigure { sprite: r.sprites.len(), ..figure }) }
+    r.sprites.append_move(move made.sprites)
+}
+
+/// A pixel of a ghost over what is behind it: its picture in blue light.
+@inline
+@overflow(wrap)
+priv fn spirit(old: u32, texel: u32, strength: u32) -> u32 {
+    // Green counts most for how bright something looks.
+    let light = ((texel >> 16 & 255) + (texel >> 7 & 510) + (texel & 255)) >> 2
+    let part = strength * 160 >> 8
+    let red = (old >> 16 & 255) * (256 - part) + light * part >> 8
+    let green = (old >> 8 & 255) * (256 - part) + (50 + light * 5 / 4) * part >> 8
+    let blue = (old & 255) * (256 - part) + (110 + light * 3 / 2) * part >> 8
+    std.num.min(red, 255) << 16 | std.num.min(green, 255) << 8 | std.num.min(blue, 255)
+}
+
+/// Paints a post of a ghost from one row to another.
+@overflow(wrap)
+priv fn paint_spirit(r: Wide, art: Art, mut out: [u32], top: i32, s: WideStrip, from: i32, to: i32) {
+    let texels = lump_bytes(art, s.source.to_u64())
+    let strength = s.colours >> 16 & 255
+    let place = s.place + from.to_u32() * s.step
+    let at = (from - top).to_u64() * r.stride + s.x.to_u64()
+    for _ in from..to {
+        let row = place >> 16
+        if row >= s.count { row = if row >= 0x8000 { 0 } else { s.count - 1 } }
+        out[at] = spirit(out[at], r.colours[byte_or_0(texels, (s.at + row).to_u64()).to_u64()], strength)
+        place += s.step
+        at += r.stride
+    }
+}
+
+/// Adds the haze of an object that is a lamp, a little before it.
+priv fn wide_haze(r: Wide, mut out: Group, id: u32, m: play.Mobj) {
+    let .Some(state) = m.state else { return }
+    let .Some(glow) = r.lighting.glows[state.index()] else { return }
+    if glow.haze <= 0.0 { return }
+    for i in 0..r.lighting.lamps.len() {
+        let lamp = r.lighting.lamps[i]
+        if lamp.owner != id { continue }
+        let (aside, ahead) = r.turned(units(m.x), units(m.y))
+        if ahead < 40.0 { return }
+        let z = lamp.z.to_f64()
+        // Smaller among others, and right before the eye, where it would hide the view.
+        let size = glow.haze.to_f64() * (0.5 + 0.5 * lamp.share.to_f64()) * std.num.clamp(0.4 + (ahead - 40.0) / 260.0, 0.4, 1.0)
+        out.add(r, WideSprite {
+            x: m.x, y: m.y, bottom: m.z, top: m.z + ((lamp.z - metres(m.z)) * 65536.0).to_i32() * 2, near: 1.0 / (ahead - 4.0), aside
+            turn: Turn { lump: 0, width: 0, left: 0, top: 0, mirrored: false }, place: z - r.z
+            table: .None, color: 0, surface: i.to_u32(), haze: size
+        })
+        return
+    }
+}
+
+/// Paints a round haze over what is behind it.
+priv fn wide_haze_posts(r: Wide, mut posts: Posts, s: WideSprite, first: u64, end: u64, rows: Vec<Open>, west: u64) {
+    let size = s.haze * r.focal_x * s.near
+    let high = s.haze * r.focal_y * s.near
+    let (x, y) = (r.centre_x + r.focal_x * s.aside * s.near, r.centre_y - r.focal_y * s.place * s.near)
+    for column in first..end {
+        let part = (column.to_f64() + 0.5 - x) / size
+        if part * part >= 1.0 { continue }
+        let half = std.f64.sqrt(1.0 - part * part) * high
+        let top = std.num.max(pixel(y - half, r.rows), rows[column - west].top)
+        let end = std.num.min(pixel(y + half, r.rows), rows[column - west].end)
+        if top >= end { continue }
+        posts.strips.push(WideStrip { x: column.to_u32(), top, end, place: std.num.clamp(y, -30000.0, 30000.0).to_i32().to_u32(), step: 0, source: s.surface, at: 0, count: 0, colours: SHADE })
+        posts.lit.push(Lit { surface: HAZE, near: (1.0 / high).to_f32(), light: (part * part).to_f32() })
+    }
+}
+
+priv fn wide_sprites(mut r: Wide, g: play.Game, art: Art, eye: Eye) needs { std.tasks.Tasks } {
+    if r.figures.is_empty() && !r.pieces.any({ piece => piece.through.is_some() }) { return }
+    if r.lighting.on { light_through(mut r) }
+    // Which of them reach into each slab.
+    let slabs: Vec<Vec<u32>> = [[] for _ in 0..(r.width + SLAB - 1) / SLAB]
+    for i in 0..r.figures.len() {
+        let f: view WideFigure = r.figures[i]
+        for slab in f.first / SLAB..=(f.end - 1) / SLAB { slabs[slab].push(i.to_u32()) }
+    }
+    let numbers: Vec<u64> = [i for i in 0..slabs.len()]
+    let all: view Wide = r
+    let level: view play.Level = g.level
+    let made = std.tasks.par_map_dynamic(numbers, 1) { i => wide_slab(all, level, art, eye, slabs[i], i * SLAB, std.num.min((i + 1) * SLAB, all.width)) }
+    r.slabs = move made
+}
+
+/// A piece of wall that can hide a part of a sprite, as far as that counts.
+@derive(Copy)
+priv struct Cover {
+    priv first: u64
+    priv last: u64
+    /// Its nearest and its farthest end, as one divided by the distance.
+    priv most: f64
+    priv least: f64
+    /// It hides the lower rows of what reaches below the first height, and the upper ones of what reaches above the second.
+    priv below: i32
+    priv above: i32
+    priv piece: u64
+    /// The nearest end of all from this one on.
+    priv rest: f64
+}
+
+/// Finds what stands in some columns. It goes from the nearest sprite to the farthest one, so that what is hidden costs
+/// next to nothing.
+priv fn wide_slab(r: Wide, l: play.Level, art: Art, eye: Eye, reaches: Vec<u32>, west: u64, east: u64) -> Slab {
+    // The graphics card paints all rows in one go.
+    let size = if r.card.is_some() { r.height } else { r.band }
+    let bands = (r.height + size - 1) / size
+    let through: Vec<u64> = [i for i in 0..r.pieces.len() if r.pieces[i].through.is_some() && r.pieces[i].first < east && r.pieces[i].last >= west]
+    if reaches.is_empty() && through.is_empty() { return Slab { starts: Vec.filled(bands + 1, 0u32) } }
+    let order: Vec<(f64, u32)> = [(r.figures[i.to_u64()].near, i) for i in reaches]
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { b.1.cmp(a.1) } }
+    let covers = slab_covers(r, west, east)
+    let made = Made { covered: Vec.filled(east - west, (0i32, 0i32)), grain: std.num.max(r.down.to_i32(), 1) + 1 }
+    let rows: Vec<Open> = Vec.filled(east - west, Open { top: 0, end: 0, done: false })
+    // Where those of each sprite end in `Made.kept`.
+    let ends: Vec<u32> = []
+    for (_, number) in order {
+        let f: view WideFigure = r.figures[number.to_u64()]
+        slab_figure(r, l, art, f, covers, mut made, mut rows, west, east)
+        if !through.is_empty() { ends.push(made.kept.len().to_u32()) }
+    }
+    if !through.is_empty() { made = with_through(r, l, art, eye, made, order, ends, through, west, east) }
+    let slab = sorted_slab(made.posts, made.kept, bands, size)
+    slab.texels = move made.texels
+    slab
+}
+
+/// The posts of a slab while they are found.
+priv struct Made {
+    priv posts: Posts = Posts {}
+    priv texels: Vec<u8> = []
+    /// The numbers of those that show, from the nearest one on.
+    priv kept: Vec<u32> = []
+    /// An unbroken run of rows in each column that is covered.
+    priv covered: Vec<(i32, i32)>
+    /// How far a shadow looks up and down, and a row more.
+    priv grain: i32
+    /// Only models need to know each row.
+    priv taken: Taken = Taken {}
+    priv column: Vec<u16> = []
+}
+
+/// The pieces of wall in some columns that can hide something, as they come from the eye on.
+priv fn slab_covers(r: Wide, west: u64, east: u64) -> Vec<Cover> {
+    let out: Vec<Cover> = []
+    for i in 0..r.pieces.len() {
+        let p: view WidePiece = r.pieces[i]
+        if p.first >= east || p.last < west || p.hides_below.is_none() && p.hides_above.is_none() { continue }
+        let one = p.near + p.near_step * p.first.to_f64()
+        let other = p.near + p.near_step * p.last.to_f64()
+        out.push(Cover {
+            first: p.first, last: p.last, most: std.num.max(one, other), least: std.num.min(one, other)
+            below: p.hides_below ?? std.i32.MIN, above: p.hides_above ?? std.i32.MAX, piece: i, rest: 0.0
+        })
+    }
+    let rest: f64 = 0.0
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        rest = std.num.max(rest, out[i].most)
+        out[i].rest = rest
+    }
+    out
+}
+
+/// Adds the posts of a sprite in some columns, as far as nothing nearer hides them.
+priv fn slab_figure(r: Wide, l: play.Level, art: Art, f: WideFigure, covers: Vec<Cover>, mut made: Made, mut rows: Vec<Open>, west: u64, east: u64) {
+    let from = std.num.max(f.first, west)
+    let to = std.num.min(f.end, east)
+    let s: view WideSprite = r.sprites[f.sprite]
+    // The columns in which it could show.
+    let first = to
+    let end = from
+    for x in from..to {
+        let (top, bottom) = made.covered[x - west]
+        let hidden = r.shut[x] >= f.near || f.rows.0 >= top && f.rows.1 <= bottom
+        rows[x - west] = if hidden { Open { top: 0, end: 0, done: false } } else { Open { top: s.above, end: std.num.min(s.below, r.rows), done: false } }
+        if hidden { continue }
+        first = std.num.min(first, x)
+        end = x + 1
+    }
+    if first >= end { return }
+    for c in covers {
+        if c.rest < s.near { break }
+        if c.first >= end || c.last < first || c.most < s.near { continue }
+        let below = s.bottom < c.below
+        let above = s.top > c.above
+        if !below && !above { continue }
+        let p: view WidePiece = r.pieces[c.piece]
+        if c.least < s.near && wide_behind(l, p, s) { continue }
+        for x in std.num.max(c.first, first)..std.num.min(c.last + 1, end) {
+            let open = r.limits[p.first_open + x - p.first]
+            if below { rows[x - west].end = std.num.min(rows[x - west].end, open.end) }
+            if above { rows[x - west].top = std.num.max(rows[x - west].top, open.top) }
+        }
+    }
+    let start = made.posts.strips.len()
+    if s.haze > 0.0 {
+        wide_haze_posts(r, mut made.posts, s, first, end, rows, west)
+    } else {
+        made.posts.now = Lit { surface: s.surface, near: s.near.to_f32(), light: s.light }
+        if s.pose.is_some() {
+            // The rays wait until it is known what is hidden, see `cast_model`.
+            let colours = if s.table is .Some(t) { ((s.color.to_u64() & 3) * TABLES + t << 8).to_u32() | s.glass } else { SHADE }
+            for x in first..end {
+                let top = std.num.max(rows[x - west].top, f.rows.0)
+                let end = std.num.min(rows[x - west].end, f.rows.1)
+                if top >= end { continue }
+                made.posts.strips.push(WideStrip { x: x.to_u32(), top, end, place: 0, step: 0, source: f.sprite.to_u32(), at: 0, count: CAST, colours })
+                if r.lighting.on { made.posts.lit.push(made.posts.now) }
+            }
+        } else {
+            wide_figure(r, mut made.posts, art, s.turn, f.left, r.focal_x * s.near, r.focal_y * s.near, s.place, first, end, s.table, s.color, s.spirit | s.glass, rows, west)
+        }
+    }
+    cover_from(r, mut made, start, west, east)
+}
+
+/// Puts the see-through walls between the sprites: each column of one comes before the farthest sprite that stands in
+/// front of it, and what is left before the nearest one.
+priv fn with_through(
+    r: Wide, l: play.Level, art: Art, eye: Eye, old: Made, order: Vec<(f64, u32)>, ends: Vec<u32>, through: Vec<u64>, west: u64, east: u64
+) -> Made {
+    let out = Made { covered: Vec.filled(east - west, (0i32, 0i32)), grain: old.grain, texels: old.texels.clone() }
+    let wide = east - west
+    // Whether each of these has been drawn in a column, and in how many it has not.
+    let done: Vec<bool> = Vec.filled(through.len() * wide, false)
+    let left: Vec<u64> = [std.num.min(r.pieces[i].last + 1, east) - std.num.max(r.pieces[i].first, west) for i in through]
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        let f: view WideFigure = r.figures[order[k].1.to_u64()]
+        let s: view WideSprite = r.sprites[f.sprite]
+        let at = through.len()
+        while at > 0 {
+            at -= 1
+            if left[at] == 0 { continue }
+            let p: view WidePiece = r.pieces[through[at]]
+            let from = std.num.max(std.num.max(p.first, f.first), west)
+            let to = std.num.min(std.num.min(p.last + 1, f.end), east)
+            if from >= to || !wide_behind(l, p, s) { continue }
+            for x in from..to { if !done[at * wide + x - west] { left[at] -= 1 } }
+            wide_through(r, mut out.posts, art, eye, through[at], mut done, at * wide, west, from, to)
+        }
+        // The nearest one of them comes last.
+        let i = ends[k].to_u64()
+        let start = if k == 0 { 0 } else { ends[k - 1].to_u64() }
+        while i > start {
+            i -= 1
+            let number = old.kept[i].to_u64()
+            out.posts.strips.push(old.posts.strips[number])
+            if r.lighting.on { out.posts.lit.push(old.posts.lit[number]) }
+        }
+    }
+    let at = through.len()
+    while at > 0 {
+        at -= 1
+        let p: view WidePiece = r.pieces[through[at]]
+        wide_through(r, mut out.posts, art, eye, through[at], mut done, at * wide, west, std.num.max(p.first, west), std.num.min(p.last + 1, east))
+    }
+    cover_from(r, mut out, 0, west, east)
+    out
+}
+
+/// Adds the pixels of a model in one column as strips of their own, each with as many rows as it has pixels.
+@overflow(wrap)
+priv fn cast_model(r: Wide, mut posts: Posts, mut texels: Vec<u8>, number: u64, mut column: Vec<u16>, mut taken: Taken, west: u64) {
+    let post = posts.strips[number]
+    let words = (post.x.to_u64() - west) * taken.words
+    // What is hidden at both ends needs no ray, and what is hidden in between no pixel.
+    post.top = taken.first_free(words, post.top, post.end)
+    if post.top < post.end { post.end = taken.last_free(words, post.top, post.end) }
+    if post.top >= post.end { return }
+    let s: view WideSprite = r.sprites[post.source.to_u64()]
+    let .Some(pose) = s.pose else { return }
+    if column.is_empty() { column = Vec.filled(r.rows.to_u64(), NOTHING) }
+    let free = post.end - post.top
+    let hides = !taken.is_free(words, post.top, post.end)
+    if hides {
+        for row in post.top.to_u64()..post.end.to_u64() {
+            if is_taken(taken, words, row) {
+                column[row] = HIDDEN
+                free -= 1
+            }
+        }
+    }
+    let (row, end) = cast_ray(r, r.models.list[pose.model], pose, s.near, post.x, post.top, post.end, free, mut column)
+    while row < end {
+        if column[row.to_u64()] >= HIDDEN {
+            row += 1
+            continue
+        }
+        let top = row
+        let at = texels.len().to_u32()
+        while row < end && column[row.to_u64()] < HIDDEN {
+            texels.push(column[row.to_u64()].to_u8())
+            column[row.to_u64()] = NOTHING
+            row += 1
+        }
+        if post.colours < GLASS { taken.fill(words, top, row) }
+        posts.strips.push(WideStrip {
+            x: post.x, top, end: row, place: 0x8000 - (top.to_u32() << 16), step: 0x10000
+            source: CAST, at, count: (row - top).to_u32(), colours: post.colours
+        })
+        if r.lighting.on {
+            let how = posts.lit[number]
+            posts.lit.push(how)
+        }
+    }
+    if hides { for row in post.top.to_u64()..post.end.to_u64() { column[row] = NOTHING } }
+}
+
+/// Goes through the posts from number `start` on, from the last one back, and keeps those that show. Modern lighting starts
+/// anew at the top of each, so there none gets shorter, unless the graphics card paints, where each pixel has its own light.
+priv fn cover_from(r: Wide, mut m: Made, start: u64, west: u64, east: u64) {
+    let i = m.posts.strips.len()
+    while i > start {
+        i -= 1
+        if m.posts.strips[i].count == CAST {
+            if m.taken.bits.is_empty() { m.taken = first_taken(r, m.posts, start, west, east) }
+            let post = m.posts.strips[i]
+            let (top, end) = m.covered[post.x.to_u64() - west]
+            if post.top >= top && post.end <= end { continue }
+            let first = m.posts.strips.len()
+            cast_model(r, mut m.posts, mut m.texels, i, mut m.column, mut m.taken, west)
+            if post.colours >= GLASS { m.taken.clear(post.x.to_u64() - west) }
+            for number in first..m.posts.strips.len() { cover_post(mut m.posts, number, r.lighting.on && r.card.is_none(), west, m.grain, mut m.covered, mut m.kept) }
+            continue
+        }
+        if !m.taken.bits.is_empty() {
+            let post = m.posts.strips[i]
+            let column = post.x.to_u64() - west
+            if post.colours >= GLASS { m.taken.clear(column) } else { m.taken.fill(column * m.taken.words, post.top, post.end) }
+        }
+        cover_post(mut m.posts, i, r.lighting.on && r.card.is_none(), west, m.grain, mut m.covered, mut m.kept)
+    }
+}
+
+/// The rows that are covered when the first model comes, by all posts before number `count`.
+priv fn first_taken(r: Wide, posts: Posts, count: u64, west: u64, east: u64) -> Taken {
+    let words = (r.rows.to_u64() + 63) / 64
+    let out = Taken { words, bits: Vec.filled(words * (east - west), 0u64) }
+    for i in 0..count {
+        let post = posts.strips[i]
+        let column = post.x.to_u64() - west
+        if post.colours >= GLASS { out.clear(column) } else { out.fill(column * words, post.top, post.end) }
+    }
+    out
+}
+
+/// The rows in each column of a slab that something has covered, 64 to a word.
+priv struct Taken {
+    priv words: u64 = 0
+    priv bits: Vec<u64> = []
+}
+
+/// Whether a row is covered in the column whose words start at `first`.
+@inline
+priv fn is_taken(t: Taken, first: u64, row: u64) -> bool { t.bits[first + row / 64] >> (row & 63) & 1 != 0 }
+
+/// Whether nothing covers any of these rows.
+priv fn Taken.is_free(t: Taken, first: u64, top: i32, end: i32) -> bool {
+    let row = top.to_u64()
+    while row < end.to_u64() {
+        let bits = t.bits[first + row / 64] >> (row & 63)
+        let count = std.num.min(64 - (row & 63), end.to_u64() - row)
+        if count < 64 { bits &= (1u64 << count) - 1 }
+        if bits != 0 { return false }
+        row += count
+    }
+    true
+}
+
+/// The first row that is not covered from `row` on, or `end`.
+priv fn Taken.first_free(t: Taken, first: u64, row: i32, end: i32) -> i32 {
+    let at = row.to_u64()
+    while at < end.to_u64() {
+        let free = (t.bits[first + at / 64] ^ std.u64.MAX) >> (at & 63)
+        if free != 0 { return std.num.min((at + free.trailing_zeros()).to_i32(), end) }
+        at = (at | 63) + 1
+    }
+    end
+}
+
+/// The one after the last row that is not covered, or `row` if all from there on are.
+priv fn Taken.last_free(t: Taken, first: u64, row: i32, end: i32) -> i32 {
+    let at = end.to_u64()
+    while at > row.to_u64() {
+        let free = (t.bits[first + (at - 1) / 64] ^ std.u64.MAX) << (63 - (at - 1 & 63))
+        if free != 0 { return std.num.max((at - free.leading_zeros()).to_i32(), row) }
+        at = (at - 1) / 64 * 64
+    }
+    row
+}
+
+@inline
+priv fn Taken.fill(mut t: Taken, first: u64, top: i32, end: i32) {
+    let row = top.to_u64()
+    let end = end.to_u64()
+    while row < end {
+        let bit = row & 63
+        let count = std.num.min(64 - bit, end - row)
+        t.bits[first + row / 64] |= (if count == 64 { std.u64.MAX } else { ((1u64 << count) - 1) << bit })
+        row += count
+    }
+}
+
+priv fn Taken.clear(mut t: Taken, column: u64) { for i in column * t.words..(column + 1) * t.words { t.bits[i] = 0 } }
+
+/// Keeps a post unless it is covered, and covers what is behind it.
+@inline
+priv fn cover_post(mut posts: Posts, i: u64, whole: bool, west: u64, grain: i32, mut covered: Vec<(i32, i32)>, mut kept: Vec<u32>) {
+    let post = posts.strips[i]
+    let column = post.x.to_u64() - west
+    if post.colours >= GLASS {
+        let (top, end) = covered[column]
+        if post.top >= top && post.end <= end { return }
+        // It changes what is behind it, and a shadow looks at that beside its own rows too.
+        let before = std.num.min(end, post.top - grain)
+        let after = std.num.max(top, post.end + grain)
+        covered[column] = if before - top >= end - after { (top, std.num.max(before, top)) } else { (std.num.min(after, end), end) }
+        kept.push(i.to_u32())
+        return
+    }
+    let (top, end) = covered[column]
+    if post.top >= top && post.end <= end { return }
+    if post.top <= end && post.end >= top {
+        covered[column] = (std.num.min(post.top, top), std.num.max(post.end, end))
+        if !whole {
+            if post.top >= top { posts.strips[i].top = end } else if post.end <= end { posts.strips[i].end = top }
+            if posts.strips[i].top >= posts.strips[i].end { return }
+        }
+    } else if post.end - post.top > end - top { covered[column] = (post.top, post.end) }
+    kept.push(i.to_u32())
+}
+
+/// Sorts the posts with these numbers, of which the nearest comes first, by their band, which has `size` rows.
+priv fn sorted_slab(posts: Posts, nearest: Vec<u32>, bands: u64, size: u64) -> Slab {
+    let starts: Vec<u32> = Vec.filled(bands + 1, 0u32)
+    for i in nearest {
+        let post: view WideStrip = posts.strips[i.to_u64()]
+        for band in post.top.to_u64() / size..=(post.end - 1).to_u64() / size { starts[band + 1] += 1 }
+    }
+    for band in 0..bands { starts[band + 1] += starts[band] }
+    if nearest.is_empty() { return Slab { starts } }
+    let count = starts[bands].to_u64()
+    let out = Posts { strips: Vec.filled(count, posts.strips[0]) }
+    let lit = !posts.lit.is_empty()
+    if lit { out.lit = Vec.filled(count, Lit {}) }
+    // From the end of each band back, so the farthest one gets first.
+    let next = starts.clone()
+    for i in nearest {
+        let post = posts.strips[i.to_u64()]
+        for band in post.top.to_u64() / size..=(post.end - 1).to_u64() / size {
+            next[band + 1] -= 1
+            let to = next[band + 1].to_u64()
+            out.strips[to] = post
+            if lit { out.lit[to] = posts.lit[i.to_u64()] }
+        }
+    }
+    Slab { posts: out, starts }
+}
+
+/// Finds the lamps that reach the middle of each see-through wall, with room for its ends.
+priv fn light_through(mut r: Wide) {
+    for i in 0..r.pieces.len() {
+        if r.pieces[i].through.is_none() { continue }
+        let middle = ((r.pieces[i].first + r.pieces[i].last + 1) / 2).to_f64()
+        let near = std.num.max(r.pieces[i].near + r.pieces[i].near_step * middle, 0.0001)
+        let aside = (middle + 0.5 - r.centre_x) / r.focal_x / near
+        let (x, y) = (r.x + r.cosine / near + aside * r.sine, r.y + r.sine / near - aside * r.cosine)
+        let surface = figure_surface(mut r, x.to_f32(), y.to_f32(), r.pieces[i].light, 0.0, 128.0)
+        r.pieces[i].surface = surface
+    }
+}
+
+/// Whether a piece of wall is farther away than an object.
+priv fn wide_behind(l: play.Level, p: WidePiece, s: WideSprite) -> bool {
+    let one = p.near + p.near_step * p.first.to_f64()
+    let other = p.near + p.near_step * p.last.to_f64()
+    if std.num.max(one, other) < s.near { return true }
+    if std.num.min(one, other) >= s.near { return false }
+    let seg: view play.Seg = l.segs[p.seg]
+    let from: view play.Vertex = l.vertices[seg.from.index.to_u64()]
+    let to: view play.Vertex = l.vertices[seg.to.index.to_u64()]
+    !play.is_left_of(from.x, from.y, to.x.wrapping_sub(from.x), to.y.wrapping_sub(from.y), s.x, s.y)
+}
+
+/// Draws those columns of a see-through wall that have not been drawn yet.
+priv fn wide_through(
+    r: Wide, mut posts: Posts, art: Art, eye: Eye, piece: u64, mut done: Vec<bool>, start_done: u64, west: u64, first: u64, end: u64,
+) {
+    let .Some(part) = r.pieces[piece].through else { return }
+    let texture: view Texture = art.textures[part.texture.index.to_u64()]
+    let start = r.pieces[piece].first
+    let level = light_level(r.pieces[piece].light)
+    let modern = r.lighting.on
+    for x in first..end {
+        let at = r.pieces[piece].first_open + x - start
+        if done[start_done + x - west] { continue }
+        done[start_done + x - west] = true
+        let near = r.pieces[piece].near + r.pieces[piece].near_step * x.to_f64()
+        let along = r.pieces[piece].along + r.pieces[piece].along_step * x.to_f64()
+        let column = texture.columns[texture.wrap(std.f64.floor(along / near).to_i64().to_i32())]
+        // v1.9 shows garbage where several pictures cover a column.
+        let .Some(lump) = column.picture else { continue }
+        if column.at < 3 { continue }
+        let table = if eye.colormap != 0 { eye.colormap } else { light_table(level, brighter(near)) }
+        if modern { posts.now = Lit { surface: r.pieces[piece].surface, near: near.to_f32(), light: even_light(r.pieces[piece].light.to_f32(), r.way(x, near)) } }
+        r.add_posts(mut posts, lump_bytes(art, lump), x, lump, column.at - 3, units(part.place), r.focal_y * near, table.to_u32() << 8 | r.pieces[piece].glass, r.limits[at])
+    }
+}
+
+/// Draws a sprite whose picture starts at `left`, with so many pixels for each of its own. `spirit` is the strength of a
+/// ghost, or `GLASS` and more, or 0.
+priv fn wide_figure(
+    r: Wide, mut posts: Posts, art: Art, turn: Turn, left: f64, across: f64, down: f64, place: f64, first: u64, end: u64
+    table: Option<u64>, color: u8, spirit: u32, rows: Vec<Open>, west: u64,
+) {
+    let data = lump_bytes(art, turn.lump)
+    let colours = if spirit != 0 && spirit < GLASS { SPIRIT | spirit << 16 } else if table is .Some(t) { ((color.to_u64() & 3) * TABLES + t << 8).to_u32() | spirit } else { SHADE }
+    for x in first..end {
+        if rows[x - west].top >= rows[x - west].end { continue }
+        let column = std.num.clamp(((x.to_f64() + 0.5 - left) / across).to_i32(), 0, turn.width - 1)
+        if turn.mirrored { column = turn.width - 1 - column }
+        r.add_posts(mut posts, data, x, turn.lump, column_start(data, column.to_u64()), place, down, colours, rows[x - west])
+    }
+}
+
+/// Adds the runs of pixels that start at a place in a picture's lump. `place` is the picture's top above the eye.
+priv fn Wide.add_posts(r: Wide, mut posts: Posts, data: [u8], x: u64, lump: u64, start: u64, place: f64, scale: f64, colours: u32, open: Open) {
+    if open.top >= open.end { return }
+    let step = sixteenths(1.0 / scale)
+    let from = place + (0.5 - r.centre_y) / scale
+    let at = start
+    let above: i64 = -1
+    while at + 1 < data.len() && data[at] != 255 {
+        // In a picture of more than 254 rows a run can go on from the one before.
+        above = if data[at].to_i64() <= above { above + data[at].to_i64() } else { data[at].to_i64() }
+        let row = above.to_f64()
+        let count = data[at + 1].to_u64()
+        let y = r.centre_y - (place - row) * scale
+        let top = std.num.max(pixel(y, r.rows), open.top)
+        let end = std.num.min(pixel(y + count.to_f64() * scale, r.rows), open.end)
+        if top < end {
+            posts.strips.push(WideStrip {
+                x: x.to_u32(), top, end, place: sixteenths(from - row), step
+                source: lump.to_u32(), at: (at + 3).to_u32(), count: count.to_u32(), colours
+            })
+            if r.lighting.on { posts.lit.push(posts.now) }
+        }
+        at += count + 4
+    }
+}
+
+@overflow(wrap)
+priv fn wide_weapon(mut r: Wide, g: play.Game, art: Art, eye: Eye) fails { ViewError } {
+    let p: view play.Player = g.players[g.watched]
+    let .Some(id) = p.mobj else { return }
+    let light = between_light(seen_space(r, g.level, art, g.mobjs[id.index.to_u64()].sector))
+    let rows: Vec<Open> = Vec.filled(r.width, Open { top: 0, end: r.rows, done: false })
+    let posts = std.mem.replace(mut r.posts, Posts {})
+    for slot in [play.WEAPON, play.FLASH] {
+        let sprite: view play.WeaponSprite = p.sprites[slot]
+        let .Some(state) = sprite.state else { continue }
+        if art.shown_frames[state.index()] is .None { continue }
+        let turn = shown_frame(art, state)?.turns[0]
+        let left = r.centre_x + (units(sprite.x) - 160.0 - turn.left.to_f64()) * r.across
+        let first = pixel(left, r.width.to_i32()).to_u64()
+        let end = pixel(left + turn.width.to_f64() * r.across, r.width.to_i32()).to_u64()
+        let table: Option<u64> = .None
+        // The effect blinks before it ends.
+        if p.invisible <= 128 && p.invisible & 8 == 0 {
+            table = .Some((if eye.colormap != 0 { eye.colormap }
+                else if art.tables.state(state).bright { 0 }
+                else { light_table(light_level(((light >> 4) + eye.glare) << 4), 23) }).to_u64())
+        }
+        let place = 100.5 - units(sprite.y) + turn.top.to_f64()
+        if r.lighting.on {
+            // As if it were a little before the eye, whatever its size on the screen.
+            let bright: f32 = if art.tables.state(state).bright { 1.0 } else { 0.0 }
+            posts.now = Lit { surface: weapon_surface(mut r, bright), near: 0.0, light: std.num.max(even_light(light.to_f32(), 44.0), bright) }
+        }
+        if first < end { wide_figure(r, mut posts, art, turn, left, r.across, r.down, place, first, end, table, 0, 0, rows, 0) }
+    }
+    r.posts = move posts
+}
+
+/// Paints all that was found, and the page over it.
+pub fn Wide.paint(mut r: Wide, art: Art) needs { std.tasks.Tasks } {
+    if r.width == 0 { return }
+    find_stops(mut r)
+    if r.card.is_some() {
+        r.paint_page_only()
+        return
+    }
+    prepare_light(mut r, art)
+    let bands = (r.height + r.band - 1) / r.band
+    let found: view Wide = r
+    let (strip_bands, run_bands) = all {
+        banded(found.strips.len(), found.band, bands) { i => (found.strips[i].top, found.strips[i].end) },
+        banded(found.runs.len(), found.band, bands) { i => (found.runs[i].y, found.runs[i].y + 1) },
+    }
+    r.strip_bands = move strip_bands
+    r.run_bands = move run_bands
+    let pixels = std.mem.take(mut r.pixels)
+    let all: view Wide = r
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), r.stride * r.band) { band, mut rows =>
+        let top = (band * all.band).to_i32()
+        if all.lighting.on {
+            paint_lit(all, art, mut rows, top)
+            all.paint_layers(mut rows, top)
+        } else { paint_band(all, art, mut rows, top) }
+    }
+    r.pixels = move pixels
+}
+
+/// Paints what lies over the picture that the graphics card makes.
+priv fn Wide.paint_page_only(mut r: Wide) needs { std.tasks.Tasks } {
+    let before = std.mem.take(mut r.inked)
+    let inked: Vec<bool> = Vec.filled(before.len(), r.filled || !r.melt.old.is_empty())
+    for layer in r.layers {
+        if layer.dims { inked = Vec.filled(before.len(), true) }
+        let (above, down) = (layer.lower * r.down, r.down * layer.zoom)
+        for run in layer.runs {
+            let first = pixel(above + run.0.to_f64() * down, r.height.to_i32())
+            let end = pixel(above + (run.0 + 1).to_f64() * down, r.height.to_i32())
+            if first < end { for band in first.to_u64() / BAND..=(end - 1).to_u64() / BAND { inked[band] = true } }
+        }
+    }
+    let pixels = std.mem.take(mut r.pixels)
+    let all: view Wide = r
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), r.stride * BAND) { band, mut rows =>
+        if before[band] && !all.filled { std.slice.fill(mut rows, OPEN) }
+        if inked[band] { all.paint_layers(mut rows, (band * BAND).to_i32()) }
+    }
+    r.pixels = move pixels
+    r.inked = move inked
+    r.whole = r.filled
+    r.painted = false
+}
+
+/// Paints the rows from `top` on that `out` has room for.
+@overflow(wrap)
+priv fn paint_band(r: Wide, art: Art, mut out: [u32], top: i32) {
+    let width = r.stride
+    let end = top + (out.len() / width).to_i32()
+    let band = top.to_u64() / r.band
+    for i in in_band(r.strip_bands, band) {
+        let s: view WideStrip = r.strips[i.to_u64()]
+        let from = std.num.max(s.top, top)
+        let to = std.num.min(s.end, end)
+        let texels = art.column(play.TextureId { index: s.source }, s.at.to_u64())
+        let place = s.place + from.to_u32() * s.step
+        let at = (from - top).to_u64() * width + s.x.to_u64()
+        let rows = art.textures[s.source.to_u64()].rows().to_u32()
+        if rows != 128 {
+            let mask = if rows & (rows - 1) == 0 { rows - 1 } else { 0xffff }
+            for _ in from..to {
+                out[at] = r.colours[(s.colours + byte_or_0(texels, ((place >> 16 & mask) % rows).to_u64()).to_u32()).to_u64()]
+                place += s.step
+                at += width
+            }
+            continue
+        }
+        for _ in from..to {
+            out[at] = r.colours[(s.colours + byte_or_0(texels, (place >> 16 & 127).to_u64()).to_u32()).to_u64()]
+            place += s.step
+            at += width
+        }
+    }
+    for i in in_band(r.run_bands, band) {
+        let s: view WideRun = r.runs[i.to_u64()]
+        let texels = lump_bytes(art, s.lump.to_u64())
+        let start = (s.y - top).to_u64() * width
+        let across = s.across
+        let down = s.down
+        for x in s.first..s.end {
+            out[start + x.to_u64()] = r.colours[(s.colours + byte_or_0(texels, (down >> 10 & 0xfc0 | across >> 16 & 63).to_u64()).to_u32()).to_u64()]
+            across += s.across_step
+            down += s.down_step
+        }
+    }
+    for slab in r.slabs { paint_posts(r, art, mut out, top, slab.posts.strips[slab.starts[band].to_u64()..slab.starts[band + 1].to_u64()], slab.texels) }
+    paint_posts(r, art, mut out, top, r.posts.strips, [])
+    r.paint_layers(mut out, top)
+}
+
+/// Paints the pages one over the other. An old picture that melts lies below the menu, which is the one that dims.
+priv fn Wide.paint_layers(r: Wide, mut out: [u32], top: i32) {
+    let melts = !r.melt.old.is_empty()
+    for layer in r.layers {
+        if layer.dims && melts {
+            r.paint_melt(mut out, top)
+            melts = false
+        }
+        r.paint_page(layer, mut out, top)
+    }
+    if melts { r.paint_melt(mut out, top) }
+}
+
+/// Puts what is left of the old picture over the new one.
+priv fn Wide.paint_melt(r: Wide, mut out: [u32], top: i32) {
+    let melt: view Melt = r.melt
+    // The window can have changed its size since.
+    if melt.old.len() != r.stride * r.height || melt.moved.len() != r.width { return }
+    for row in 0..out.len() / r.stride {
+        let y = top.to_u64() + row
+        for x in 0..r.width {
+            if y >= melt.moved[x] { out[row * r.stride + x] = melt.old[(y - melt.moved[x]) * r.stride + x] }
+        }
+    }
+}
+
+/// Lets a picture of this size slide down over those that `paint` makes, from the next `slide_to` on.
+pub fn Wide.start_melt(mut r: Wide, move old: Vec<u32>) { r.melt = Melt { old } }
+
+pub fn Wide.end_melt(mut r: Wide) { r.melt = Melt {} }
+
+/// How far that picture is. `places` says for 320 columns by how many of 200 rows.
+pub fn Wide.slide_to(mut r: Wide, places: Vec<f64>) requires places.len() == WIDTH { r.melt.moved = r.moved_rows(places) }
+
+/// Paints posts one over the other, as far as they are in these rows.
+@overflow(wrap)
+priv fn paint_posts(r: Wide, art: Art, mut out: [u32], top: i32, posts: [WideStrip], cast: [u8]) {
+    let width = r.stride
+    let end = top + (out.len() / width).to_i32()
+    let grain = std.num.max(r.down.to_i32(), 1)
+    for s in posts {
+        if s.top >= end || s.end <= top { continue }
+        let from = std.num.max(s.top, top)
+        let to = std.num.min(s.end, end)
+        let at = (from - top).to_u64() * width + s.x.to_u64()
+        if s.colours == SHADE {
+            for y in from..to {
+                let pattern = ((y / grain).to_u32() + s.x / grain.to_u32() * 23 + r.flicker) % 50
+                let other = if SHADOW_ROWS[pattern.to_u64()] == '+' { y + grain } else { y - grain }
+                other = std.num.clamp(other, top, end - 1)
+                let colour = out[(other - top).to_u64() * width + s.x.to_u64()]
+                out[at] = colour - (colour >> 2 & 0x3f3f3f)
+                at += width
+            }
+            continue
+        }
+        if s.colours >= SPIRIT {
+            paint_spirit(r, art, mut out, top, s, from, to)
+            continue
+        }
+        let texels = if s.source == CAST { cast } else { lump_bytes(art, s.source.to_u64()) }
+        let place = s.place + from.to_u32() * s.step
+        let glass: Option<Blend> = if s.colours >= GLASS { .Some(r.blends[(s.colours >> 16 & 255).to_u64()]) } else { .None }
+        let colours = s.colours & 0xffff
+        for _ in from..to {
+            // Rounding can ask for the row beside the first or the last.
+            let row = place >> 16
+            if row >= s.count { row = if row >= 0x8000 { 0 } else { s.count - 1 } }
+            let colour = r.colours[(colours + byte_or_0(texels, (s.at + row).to_u64()).to_u32()).to_u64()]
+            out[at] = if glass is .Some(b) { blended(out[at], colour, b) } else { colour }
+            place += s.step
+            at += width
+        }
+    }
+}
+
+priv fn darken(mut out: [u32]) {
+    // The highest byte is 0, or how much shows through.
+    for colour in mut out { colour = colour >> 2 & 0x3f3f3f3f }
+}
+
+
+/// Marks the middle of the painted 3D view, with a dot or a cross.
+pub fn Wide.mark(mut r: Wide, cross: bool) { r.mark_at(cross, r.centre_x.to_i32(), r.centre_y.to_i32()) }
+
+/// Shows the same mark, as large, on a small box around another pixel. The box grows with the menu.
+pub fn Wide.show_mark(mut r: Wide, cross: bool, x: i32, y: i32, zoom: f64) {
+    let (aside, above) = ((14.0 * zoom * r.across).to_i32(), (5.5 * zoom * r.down).to_i32())
+    let edge = std.num.max((r.down / 2.0).to_i32(), 1)
+    r.fill(x, y, [-aside, -above, aside, above], 0x202020)
+    r.fill(x, y, [edge - aside, edge - above, aside - edge, above - edge], 0x4c463e)
+    r.mark_at(cross, x, y)
+}
+
+priv fn Wide.mark_at(mut r: Wide, cross: bool, x: i32, y: i32) {
+    // Bars around a square dot, all with a dark rim.
+    let half = std.num.max(std.f64.floor(r.down / 3.0).to_i32(), 1)
+    let (gap, far) = (half * 4, half * 10)
+    let bars: Vec<[i32; 4]> = if cross {
+        [[-far, -half, -gap, half], [gap, -half, far, half], [-half, -far, half, -gap], [-half, gap, half, far]]
+    } else { [[-half, -half, half, half]] }
+    let rim = std.num.max(half / 2, 1)
+    for bar in bars { r.fill(x, y, [bar[0] - rim, bar[1] - rim, bar[2] + rim, bar[3] + rim], 0x101010) }
+    for bar in bars { r.fill(x, y, bar, 0xe8e8e8) }
+}
+
+/// Fills a rectangle around a pixel: left, top, right and bottom.
+priv fn Wide.fill(mut r: Wide, x: i32, y: i32, area: [i32; 4], colour: u32) {
+    for row in std.num.max(y + area[1], 0)..std.num.min(y + area[3], r.height.to_i32()) {
+        r.inked[row.to_u64() / BAND] = true
+        for column in std.num.max(x + area[0], 0)..std.num.min(x + area[2], r.width.to_i32()) {
+            r.pixels[row.to_u64() * r.stride + column.to_u64()] = colour
+        }
+    }
+}
+
+/// Paints the page. What is beyond its sides stays.
+priv fn Wide.paint_page(r: Wide, layer: Layer, mut out: [u32], top: i32) {
+    let end = top + (out.len() / r.stride).to_i32()
+    let across = r.across * layer.zoom
+    let down = r.down * layer.zoom
+    let left = r.width.to_f64() / 2.0 + layer.right * r.across - (PAGE_WIDTH / 2).to_f64() * across
+    let above = layer.lower * r.down
+    if layer.dims { darken(mut out) }
+    for run in layer.runs {
+        let first_row = std.num.max(pixel(above + run.0.to_f64() * down, r.height.to_i32()), top)
+        let end_row = std.num.min(pixel(above + (run.0 + 1).to_f64() * down, r.height.to_i32()), end)
+        if first_row >= end_row { continue }
+        let start = (first_row - top).to_u64() * r.stride
+        let edge = pixel(left + run.1.to_f64() * across, r.width.to_i32()).to_u64()
+        let first = edge
+        for x in run.1..run.2 {
+            let next = pixel(left + (x + 1).to_f64() * across, r.width.to_i32()).to_u64()
+            let colour = r.plain[layer.page[run.0.to_u64() * PAGE_WIDTH + x.to_u64()].to_u64()]
+            for at in edge..next { out[start + at] = colour }
+            edge = next
+        }
+        for row in 1..(end_row - first_row).to_u64() {
+            for at in first..edge { out[start + row * r.stride + at] = out[start + at] }
+        }
+    }
+}
+
+/// Shows an old picture that slides down over a new one. `places` says for 320 columns by how many of 200 rows it has.
+pub fn Wide.slide(mut r: Wide, old: Vec<u32>, new: Vec<u32>, places: Vec<f64>) needs { std.tasks.Tasks } requires places.len() == WIDTH {
+    if r.width == 0 || old.len() != r.pixels.len() || new.len() != r.pixels.len() { return }
+    let (width, stride) = (r.width, r.stride)
+    let moved = r.moved_rows(places)
+    std.tasks.par_for_chunks_mut(mut r.pixels.view_of_mut(), stride * BAND) { band, mut rows =>
+        for at in 0..rows.len() {
+            let y = band * BAND + at / stride
+            let x = at % stride
+            if x >= width { continue }
+            rows[at] = if y < moved[x] { new[y * stride + x] } else { old[(y - moved[x]) * stride + x] }
+        }
+    }
+    r.inked = Vec.filled(r.inked.len(), true)
+    r.whole = true
+    r.painted = false
+}
+
+/// By how many rows of the picture an old one has slid down in each column.
+priv fn Wide.moved_rows(r: Wide, places: Vec<f64>) -> Vec<u64> requires places.len() == WIDTH {
+    let left = r.width.to_f64() / 2.0 - 160.0 * r.across
+    let moved: Vec<u64> = Vec.with_capacity(r.width)
+    for x in 0..r.width {
+        // Beyond the edges the columns are mirrored.
+        let column = std.f64.floor((x.to_f64() + 0.5 - left) / r.across).to_i64()
+        if column < 0 { column = -1 - column }
+        if column >= 320 { column = 639 - column }
+        let place = places[std.num.clamp(column, 0, 319).to_u64()]
+        moved.push(std.num.min((place * r.down).to_i32().to_u64(), r.height))
+    }
+    moved
+}

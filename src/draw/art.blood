@@ -1,0 +1,463 @@
+namespace draw
+
+/// The rows of a wall column that can be drawn. They wrap here, whatever the texture's height.
+pub const COLUMN_HEIGHT: u64 = 128
+/// Bytes of a floor picture that can be drawn.
+pub const FLOOR_SIZE: u64 = 4096
+/// Colours in each table of `COLORMAP`.
+pub const COLOURS: u64 = 256
+/// How long an animation shows each picture.
+pub const ANIMATION_TICS: i32 = 8
+
+/// The largest block of assembled columns, as v1.9 finds a column in it by 16 bits.
+priv const BLOCK_LIMIT: u64 = 0x10000
+
+/// The first and last name of every animation, in the order v1.9 sets them up.
+priv const FLOOR_ANIMATIONS: [([u8; 8], [u8; 8]); 9] = [
+    (b"NUKAGE1\0", b"NUKAGE3\0")
+    (b"FWATER1\0", b"FWATER4\0")
+    (b"SWATER1\0", b"SWATER4\0")
+    (b"LAVA1\0\0\0", b"LAVA4\0\0\0")
+    (b"BLOOD1\0\0", b"BLOOD3\0\0")
+    (b"RROCK05\0", b"RROCK08\0")
+    (b"SLIME01\0", b"SLIME04\0")
+    (b"SLIME05\0", b"SLIME08\0")
+    (b"SLIME09\0", b"SLIME12\0")
+]
+priv const WALL_ANIMATIONS: [([u8; 8], [u8; 8]); 13] = [
+    (b"BLODGR1\0", b"BLODGR4\0")
+    (b"SLADRIP1", b"SLADRIP3")
+    (b"BLODRIP1", b"BLODRIP4")
+    (b"FIREWALA", b"FIREWALL")
+    (b"GSTFONT1", b"GSTFONT3")
+    (b"FIRELAV3", b"FIRELAVA")
+    (b"FIREMAG1", b"FIREMAG3")
+    (b"FIREBLU1", b"FIREBLU2")
+    (b"ROCKRED1", b"ROCKRED3")
+    (b"BFALL1\0\0", b"BFALL4\0\0")
+    (b"SFALL1\0\0", b"SFALL4\0\0")
+    (b"WFALL1\0\0", b"WFALL4\0\0")
+    (b"DBRAIN1\0", b"DBRAIN4\0")
+]
+
+/// Everything that drawing reads and never changes.
+pub struct Art {
+    /// What a mod changes, for each game that starts.
+    pub tables: play.Tables
+    pub wad: wad.Wad
+    /// The names of the textures.
+    pub names: Vec<[u8; 8]>
+    /// In the order that `play.TextureId` counts.
+    pub textures: Vec<Texture>
+    /// The lump of floor picture 0, and how many there are.
+    pub first_floor: u64
+    pub floors: u64
+    /// Whole tables in `COLORMAP`.
+    pub colormaps: u64
+    priv colormap_lump: u64
+    /// By number of the floor picture.
+    pub floor_animations: Vec<Animation>
+    /// By number of the texture.
+    pub wall_animations: Vec<Animation>
+    /// The floor picture that means sky. v1.9 takes any lump with the right name.
+    pub sky_floor: play.FlatId
+    /// The frames of all sprites, and the one that each state shows, by its row in `play.STATES`.
+    pub frames: Vec<Frame>
+    pub shown_frames: Vec<Option<u64>>
+}
+
+pub struct Texture {
+    pub source: wad.Texture
+    /// Those that can be drawn: a power of two. Column numbers wrap there.
+    pub columns: Vec<Column>
+    /// The columns that several pictures cover, each as long as the texture is high.
+    priv block: Vec<u8>
+    /// All columns with every row, one after the other, for walls that are not see-through. Only a relaxed WAD has it.
+    priv whole: Vec<u8> = []
+}
+
+/// Where a column starts.
+@derive(Copy)
+pub struct Column {
+    /// The lump it lies in, or none for the texture's own block.
+    pub picture: Option<u64>
+    pub at: u64
+}
+
+/// A range that takes turns.
+@derive(Copy)
+pub struct Animation {
+    pub first: u64
+    pub last: u64
+    pub tics: i32 = ANIMATION_TICS
+}
+
+/// One of the `ANIMATED` lump, with which files for Boom replace the lists above.
+@derive(Copy)
+priv struct NamedAnimation {
+    priv wall: bool
+    priv first: [u8; 8]
+    priv last: [u8; 8]
+    priv tics: i32
+}
+
+/// Each takes 23 bytes: what it is, the last name, the first name, and the tics for each picture.
+priv fn animations_of(data: [u8]) -> Vec<NamedAnimation> {
+    let found: Vec<NamedAnimation> = []
+    let at: u64 = 0
+    while at + 23 <= data.len() && data[at] != 255 {
+        let tics = std.bytes.load_u32_le(data, at + 19)
+        // From 65536 on, the pictures should swirl instead of taking turns. They stand still here.
+        if tics != 0 && tics < 65536 {
+            found.push(NamedAnimation {
+                wall: data[at] & 1 != 0, first: wad.lump_name(data[at + 10..at + 18]), last: wad.lump_name(data[at + 1..at + 9]), tics: tics.to_i32()
+            })
+        }
+        at += 23
+    }
+    found
+}
+
+/// Animations are counted over floors, then walls, in the order of their tables.
+@derive(Copy, Eq, Show)
+pub enum ArtError {
+    BadTextureLists { cause: wad.Error }
+    BadPicture { lump: u64 }
+    BadFloor { lump: u64 }
+    TextureTooLarge { texture: u64 }
+    MissingFloors
+    MissingColourMaps
+    BadAnimation { animation: u64 }
+    MissingSky
+    MissingSprites
+    BadSpriteName { lump: u64 }
+    /// Named by one of its lumps: a frame or a view is missing, or there twice.
+    BadSprite { lump: u64 }
+}
+
+/// Reads all textures, floor pictures and colour maps. v1.9 reads or writes other memory in some
+/// of the cases that fail here.
+pub fn art(move w: wad.Wad, tables: play.Tables = play.Tables {}) -> Art fails { ArtError } {
+    let sources = w.textures() catch { e => fail .BadTextureLists(e) }
+    let names: Vec<[u8; 8]> = []
+    let textures: Vec<Texture> = []
+    for source in move sources {
+        names.push(source.name)
+        textures.push(assemble(w, move source, textures.len())?)
+    }
+    if w.relaxed { for texture in mut textures { mend(mut w, mut texture) } }
+
+    let .Some(start) = w.find(b"F_START") else { fail .MissingFloors }
+    let .Some(end) = w.find(b"F_END") else { fail .MissingFloors }
+    if end < start { fail .MissingFloors }
+    let first_floor = start + 1
+    let floors = end - start - 1
+    let floor_animations: Vec<Animation> = []
+    let own: Option<u64> = if w.relaxed { w.find(b"ANIMATED") } else { .None }
+    for i in 0..FLOOR_ANIMATIONS.len() {
+        if own.is_some() { break }
+        let (first, last) = FLOOR_ANIMATIONS[i]
+        let .Some(from) = w.find_floor(first) else { continue }
+        let to = w.find_floor(last) ?? 0
+        if from < first_floor || to <= from || to >= end {
+            if w.relaxed { continue }
+            fail .BadAnimation(i)
+        }
+        floor_animations.push(Animation { first: from - first_floor, last: to - first_floor })
+    }
+    let wall_animations: Vec<Animation> = []
+    for i in 0..WALL_ANIMATIONS.len() {
+        if own.is_some() { break }
+        let (first, last) = WALL_ANIMATIONS[i]
+        let .Some(from) = play.find_texture(names, first) else { continue }
+        let number = FLOOR_ANIMATIONS.len() + i
+        let to = play.find_texture(names, last) ?? from
+        if to.index <= from.index {
+            if w.relaxed { continue }
+            fail .BadAnimation(number)
+        }
+        wall_animations.push(Animation { first: from.index.to_u64(), last: to.index.to_u64() })
+    }
+    if own is .Some(list) {
+        for a in animations_of(w.bytes(list) catch { _ => w.files[0][0..0] }) {
+            if a.wall {
+                let .Some(from) = play.find_texture(names, a.first) else { continue }
+                let .Some(to) = play.find_texture(names, a.last) else { continue }
+                if to.index <= from.index { continue }
+                wall_animations.push(Animation { first: from.index.to_u64(), last: to.index.to_u64(), tics: a.tics })
+            } else {
+                let .Some(from) = w.find_floor(a.first) else { continue }
+                let .Some(to) = w.find_floor(a.last) else { continue }
+                if from < first_floor || to <= from || to >= end { continue }
+                floor_animations.push(Animation { first: from - first_floor, last: to - first_floor, tics: a.tics })
+            }
+        }
+    }
+
+    let .Some(colormap_lump) = w.find(b"COLORMAP") else { fail .MissingColourMaps }
+    let data = w.bytes(colormap_lump) catch { _ => fail .MissingColourMaps }
+    let colormaps = data.len() / COLOURS
+    let .Some(sky_floor) = w.find_floor(b"F_SKY1") else { fail .MissingSky }
+    let sprites = find_frames(w, tables)?
+    Art {
+        tables: tables.clone()
+        wad: move w
+        names
+        textures
+        first_floor
+        floors
+        colormaps
+        colormap_lump
+        floor_animations
+        wall_animations
+        sky_floor: play.FlatId { lump: sky_floor.to_u32() }
+        frames: sprites.frames
+        shown_frames: sprites.shown
+    }
+}
+
+/// The column that is drawn for any number.
+@inline
+pub fn Texture.wrap(t: Texture, column: i32) -> u64 {
+    let count = t.columns.len()
+    if count & (count - 1) == 0 { return column.to_u64() & (count - 1) }
+    let count = count.to_i64()
+    let rest = column.to_i64() % count
+    (if rest < 0 { rest + count } else { rest }).to_u64()
+}
+
+/// After how many rows a wall repeats.
+@inline
+pub fn Texture.rows(t: Texture) -> u64 { if t.whole.is_empty() { COLUMN_HEIGHT } else { t.source.height.to_u64() } }
+
+/// The bytes of a texture's column from its first row, up to 128. Any that are missing count as 0,
+/// where v1.9 reads unrelated memory.
+pub fn Art.column(a: Art, id: play.TextureId, x: u64) -> [u8] from { a } {
+    let texture: view Texture = a.textures[id.index.to_u64()]
+    if !texture.whole.is_empty() {
+        let rows = texture.source.height.to_u64()
+        return texture.whole[x * rows..(x + 1) * rows]
+    }
+    let column: view Column = texture.columns[x]
+    let data = if column.picture is .Some(lump) { lump_bytes(a, lump) } else { texture.block[0..] }
+    let start = std.num.min(column.at, data.len())
+    data[start..std.num.min(start + COLUMN_HEIGHT, data.len())]
+}
+
+/// The bytes of a floor picture, which has no header. As in a texture, missing bytes count as 0.
+pub fn Art.floor(a: Art, id: play.FlatId) -> [u8] from { a } fails { ViewError } {
+    a.wad.bytes(id.lump.to_u64()) catch { _ => fail .BadFloor(id.lump) }
+}
+
+/// One of the tables that turn a colour into a darker one. As in a texture, missing bytes count as 0.
+pub fn Art.colormap(a: Art, table: u64) -> [u8] from { a } {
+    let data = lump_bytes(a, a.colormap_lump)
+    let start = std.num.min(table * COLOURS, data.len())
+    data[start..std.num.min(start + COLOURS, data.len())]
+}
+
+/// The wall texture that is the sky of a game that starts on this map. v1.9 looks it up only then,
+/// so a WAD without the sky of a later episode plays.
+pub fn Art.sky(a: Art, map: str) -> play.TextureId fails { ArtError } {
+    let name = if !map.starts_with("MAP") { "SKY${map[1..2]}" }
+        else if map < "MAP12" { "SKY1" } else if map < "MAP21" { "SKY2" } else { "SKY3" }
+    if play.find_texture(a.names, std.bytes.of_str(name)) is .Some(sky) { return sky }
+    if !a.wad.relaxed { fail .MissingSky }
+    play.find_texture(a.names, b"SKY4") ?? play.find_texture(a.names, b"SKY1") ?? fail .MissingSky
+}
+
+/// What a floor picture or texture shows at a level time. If ranges overlap, the last one counts.
+pub fn shown(animations: [Animation], number: u64, time: i32) -> u64 {
+    let result = number
+    for a in animations {
+        if number < a.first || number > a.last { continue }
+        result = a.first + ((time / a.tics).to_u64() + number) % (a.last - a.first + 1)
+    }
+    result
+}
+
+/// A lump that `art` has read before.
+priv fn lump_bytes(a: Art, lump: u64) -> [u8] from { a } {
+    a.wad.bytes(lump) catch { _ => a.wad.files[0][0..0] }
+}
+
+/// Finds a texture's columns and draws those that several pictures cover. The first column without
+/// a picture stops the counting: from there on, a column shows only the last picture that covers
+/// it, or the start of the block if there is none.
+priv fn assemble(w: wad.Wad, move source: wad.Texture, number: u64) -> Texture fails { ArtError } {
+    let width = source.width.to_u64()
+    // v1.9 reads unrelated memory for a column of a texture without height, or without width, which
+    // still has one column. Here all of it is 0.
+    let height = std.num.max(source.height, 0).to_u64()
+    let columns: Vec<Column> = []
+    // v1.9 counts the pictures of a column in 8 bits.
+    let covers: Vec<u8> = []
+    for _ in 0..std.num.max(width, 1) {
+        columns.push(Column { picture: .None, at: 0 })
+        covers.push(0)
+    }
+    for p in source.pictures {
+        let data = picture_bytes(w, p.lump)?
+        let (from, to) = covered(data, p, width)
+        for x in from..to {
+            // v1.9 keeps 16 bits of the place of the first post's pixels.
+            let at = (column_start(data, column_of(p, x)) + 3) & 0xffff
+            columns[x] = Column { picture: .Some(p.lump), at }
+            covers[x] = covers[x].wrapping_add(1)
+        }
+    }
+    let size: u64 = 0
+    for x in 0..width {
+        if covers[x] == 0 { break }
+        if covers[x] == 1 { continue }
+        columns[x] = Column { picture: .None, at: size }
+        size += height
+        if size > BLOCK_LIMIT && !w.relaxed { fail .TextureTooLarge(number) }
+    }
+    let block: Vec<u8> = Vec.with_capacity(size)
+    for _ in 0..size { block.push(0) }
+    for p in source.pictures {
+        let data = picture_bytes(w, p.lump)?
+        let (from, to) = covered(data, p, width)
+        for x in from..to {
+            if columns[x].picture.is_some() { continue }
+            let at = columns[x].at
+            compose(mut block.items.slice_mut(at, at + height), data, column_of(p, x), p.y)
+        }
+    }
+    let drawable: u64 = 1
+    while drawable * 2 <= width { drawable *= 2 }
+    // Newer engines repeat a wall of any width as a whole.
+    if w.relaxed { drawable = std.num.max(width, 1) }
+    columns.truncate(drawable)
+    Texture { source, columns, block }
+}
+
+priv fn picture_bytes(w: wad.Wad, lump: u64) -> [u8] from { w } fails { ArtError } {
+    w.bytes(lump) catch { _ => if w.relaxed { w.files[0][0..0] } else { fail .BadPicture(lump) } }
+}
+
+/// The columns of a texture that a picture covers: the first, and the one after the last. A width of
+/// 0 or less covers none.
+priv fn covered(data: [u8], p: wad.Placed, width: u64) -> (u64, u64) {
+    let count: i64 = if data.len() < 2 { 0 } else { std.bytes.load_i16_le(data, 0).to_i64() }
+    let left = p.x.to_i64()
+    let limit = width.to_i64()
+    let from = std.num.clamp(left, 0, limit)
+    (from.to_u64(), std.num.clamp(left + count, from, limit).to_u64())
+}
+
+/// The picture's own number for a column of the texture that it covers.
+priv fn column_of(p: wad.Placed, x: u64) -> u64 { (x.to_i64() - p.x.to_i64()).to_u64() }
+
+/// Where a column's first post is in the lump. As for all of a picture, bytes past the lump's end
+/// count as 0, where v1.9 reads unrelated memory.
+priv fn column_start(data: [u8], column: u64) -> u64 {
+    let at = 8 + column * 4
+    if at + 4 > data.len() { 0 } else { std.bytes.load_u32_le(data, at).to_u64() }
+}
+
+/// Draws a picture's column into a texture's. A post that starts above the top moves down to it
+/// and loses as many pixels at its end.
+priv fn compose(mut to: [u8], data: [u8], column: u64, y: i32) {
+    let at = column_start(data, column)
+    // A post: first row, count, an unused byte, the pixels, an unused byte.
+    while at + 1 < data.len() && data[at] != 255 {
+        let count = data[at + 1].to_u64()
+        let top = y.to_i64() + data[at].to_i64()
+        let row = std.num.max(top, 0)
+        let end = std.num.min(top + count.to_i64(), to.len().to_i64())
+        for i in row..end {
+            let from = at + 3 + (i - row).to_u64()
+            to[i.to_u64()] = if from < data.len() { data[from] } else { 0 }
+        }
+        at += count + 4
+    }
+}
+
+/// Puts together what v1.9 can only draw from the first run of a picture's pixels: walls of any height, and see-through
+/// walls of several pictures, whose columns then come from a picture made of them.
+priv fn mend(mut w: wad.Wad, mut t: Texture) {
+    let width = t.columns.len()
+    let height = std.num.clamp(t.source.height, 0, 4096).to_u64()
+    if height == 0 || t.source.width == 0 { return }
+    let whole: Vec<u8> = Vec.filled(width * height, 0u8)
+    let filled: Vec<bool> = Vec.filled(width * height, false)
+    for p in t.source.pictures {
+        let .Ok(data) = try w.bytes(p.lump) else { continue }
+        let (from, to) = covered(data, p, width)
+        for x in from..to {
+            for (row, at) in pixels_of(data, column_of(p, x)) {
+                let y = p.y.to_i64() + row
+                if y < 0 || y >= height.to_i64() { continue }
+                whole[x * height + y.to_u64()] = data[at]
+                filled[x * height + y.to_u64()] = true
+            }
+        }
+    }
+    t.whole = whole.clone()
+    let mended = false
+    for x in 0..width { if t.columns[x].picture is .None { mended = true } }
+    if !mended && height <= 254 { return }
+    // One picture with all of it.
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(width.to_u16())
+    out.push_u16_le(height.to_u16())
+    out.push_u32_le(0)
+    let runs = std.bytes.Bytes.new()
+    let start = 8 + width * 4
+    let places: Vec<u64> = []
+    for x in 0..width {
+        places.push(start + runs.len())
+        out.push_u32_le((start + runs.len()).to_u32())
+        push_runs(mut runs, whole[x * height..(x + 1) * height], filled[x * height..(x + 1) * height])
+    }
+    out.push_bytes(runs.view_of())
+    let lump = w.add_made(out.into_vec())
+    for x in 0..width { t.columns[x] = Column { picture: .Some(lump), at: places[x] + 3 } }
+}
+
+/// The rows of a column that a picture has, and where their pixels are. A run that does not start below the one before is
+/// that much further down, which lets a picture be higher than 254 rows.
+priv fn pixels_of(data: [u8], column: u64) -> Vec<(i64, u64)> {
+    let out: Vec<(i64, u64)> = []
+    let at = column_start(data, column)
+    let top: i64 = -1
+    while at > 0 && at + 1 < data.len() && data[at] != 255 {
+        let row = data[at].to_i64()
+        top = if row <= top { top + row } else { row }
+        let count = data[at + 1].to_u64()
+        for i in 0..count { if at + 3 + i < data.len() { out.push((top + i.to_i64(), at + 3 + i)) } }
+        at += count + 4
+    }
+    out
+}
+
+/// Writes the runs of a column, none longer than 128 rows.
+priv fn push_runs(mut out: std.bytes.Bytes, pixels: [u8], covered: [bool]) {
+    let y: u64 = 0
+    let last: u64 = 0
+    while y < pixels.len() {
+        if !covered[y] {
+            y += 1
+            continue
+        }
+        let first = y
+        while y < pixels.len() && covered[y] && y - first < 128 { y += 1 }
+        // Empty runs lead to one that begins after row 254.
+        while first > 254 && first - last > 254 {
+            let step: u64 = if last < 254 { 254 - last } else { 254 }
+            out.push_byte(254)
+            out.push_byte(0)
+            out.push_u16_le(0)
+            last += step
+        }
+        out.push_byte((if first <= 254 { first } else { first - last }).to_u8())
+        out.push_byte((y - first).to_u8())
+        out.push_byte(0)
+        for i in first..y { out.push_byte(pixels[i]) }
+        out.push_byte(0)
+        last = first
+    }
+    out.push_byte(255)
+}

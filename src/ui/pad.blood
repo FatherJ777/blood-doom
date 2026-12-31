@@ -1,0 +1,37 @@
+namespace ui
+
+// The page of the menus that lists the buttons of a controller. It changes nothing: src/gamepad.blood has what they do.
+
+priv const PAD_LABEL: str = "Controller buttons"
+
+/// What the player can do, and with which button: the words before it, the button, and its name if the picture alone
+/// does not tell, on an Xbox and on a PlayStation controller.
+priv const PAD_BUTTONS: [(str, str, Button, str, str); 14] = [
+    ("Move", "", .LeftStick, "", "")
+    ("Turn", "", .RightStick, "", "")
+    ("Fire", "", .RightTrigger, "", "")
+    ("Sprint, or walk", "Hold ", .LeftTrigger, "", "")
+    ("Always sprint", "Press ", .PressRight, "", "")
+    ("Use, open doors", "", .South, "", "")
+    ("Weapon wheel", "Hold ", .RightBumper, "", "")
+    ("Next weapon", "", .RightBumper, "", "")
+    ("Previous weapon", "", .LeftBumper, "", "")
+    ("Last weapon", "", .North, "", "")
+    ("Rewind", "Hold ", .East, "", "")
+    ("Lighting", "", .Up, "", "")
+    ("Map", "", .Map, " View", " Touchpad")
+    ("Menu", "", .Menu, " Menu", " Options")
+]
+
+/// The rows of the page. Each of them leads back.
+priv fn pad_items(playstation: bool) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for (action, before, which, xbox, theirs) in PAD_BUTTONS {
+        // Two buttons use things, and two open the wheel.
+        let other = if which == .South {
+            " or ${button(.West, playstation)}"
+        } else if which == .RightBumper && before != "" { " or ${button(.North, playstation)}" } else { "" }
+        out.push(text_row(action, "$before${button(which, playstation)}$other${if playstation { theirs } else { xbox }}", .Go(.Controls)))
+    }
+    out
+}

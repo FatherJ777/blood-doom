@@ -1,0 +1,119 @@
+namespace play
+
+// What a mod says about its levels in a `UMAPINFO` lump: names, skies, music, what comes next and how it ends. By the
+// public description of that format. The lump is read in src/patch/levels.blood.
+
+/// What follows the last text.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    /// That of the original game.
+    Usual
+    Picture
+    Bunny
+    Cast
+}
+
+/// What the death of the last monster of a kind sets off, as if a player had used a line.
+@derive(Copy, Eq)
+pub struct BossRule {
+    pub kind: Kind
+    pub special: i32
+    pub tag: i32
+}
+
+/// An empty text means that the mod says nothing.
+pub struct LevelInfo {
+    /// The lump of the map.
+    pub name: str
+    pub title: str = ""
+    /// What stands before the title on the map, or nothing if the mod wants none.
+    pub label: str = ""
+    pub author: str = ""
+    /// The picture with the title.
+    pub picture: str = ""
+    pub sky: str = ""
+    pub music: str = ""
+    /// Behind the results, and behind the name of this level before it starts.
+    pub exit_picture: str = ""
+    pub enter_picture: str = ""
+    /// The texts after the level and after its secret exit. An empty one takes the place of the original's.
+    pub text: Option<str> = .None
+    pub secret_text: Option<str> = .None
+    /// The floor or picture behind these texts, and their music.
+    pub text_floor: str = ""
+    pub text_music: str = ""
+    pub next: str = ""
+    pub secret_next: str = ""
+    pub ending: Option<Ending> = .None
+    /// The picture of `Ending.Picture`.
+    pub end_picture: str = ""
+    /// Whether the game goes on where the original's ends.
+    pub goes_on: bool = false
+    /// Whether the game ends without showing the results first.
+    pub skips_results: bool = false
+    pub par: Option<i32> = .None
+    /// Takes the place of what bosses do in the original, also if it is empty.
+    pub bosses: Option<Vec<BossRule>> = .None
+}
+
+/// An entry of the menu for episodes.
+pub struct Episode {
+    pub map: str
+    pub picture: str
+    pub title: str
+    pub key: u8
+}
+
+pub fn Tables.level_info(t: Tables, name: str) -> Option<LevelInfo> {
+    for one in t.levels { if one.name == name { return .Some(one.clone()) } }
+    .None
+}
+
+/// The name of a level that a mod gives, with its label.
+pub fn Tables.level_title(t: Tables, name: str) -> Option<str> {
+    let info = t.level_info(name) ?? return .None
+    if info.title == "" { .None } else { .Some("${info.label}${info.title}") }
+}
+
+/// Whether a line of a mod's rules for bosses is one of Boom.
+fn Tables.has_boom_bosses(t: Tables, name: str) -> bool {
+    let info = t.level_info(name) ?? return false
+    if info.bosses is .Some(rules) { rules.any({ rule => knows_line(rule.special) }) } else { false }
+}
+
+/// Follows the rules of a mod after a death. Returns whether it has some for this level.
+priv fn follow_boss_rules(mut g: Game, id: MobjId) -> bool {
+    let info = g.tables.level_info(g.level.name) ?? return false
+    let .Some(rules) = info.bosses else { return false }
+    let kind = g.mobjs[id.index.to_u64()].kind
+    if !rules.any({ rule => rule.kind == kind }) { return true }
+    let player: Option<MobjId> = .None
+    for i in 0u64..4 {
+        if player is .None && g.playing[i] && g.players[i].health > 0 { player = g.players[i].mobj }
+    }
+    let .Some(user) = player else { return true }
+    if g.mobjs.any({ m => m.kind == kind && m.health > 0 && !m.removed }) { return true }
+    for rule in rules { if rule.kind == kind { act_as_line(mut g, user, rule.special, rule.tag) } }
+    true
+}
+
+/// Does what a line would do that a player uses or crosses. The first line of the map stands in for it.
+priv fn act_as_line(mut g: Game, user: MobjId, special: i32, tag: i32) {
+    if g.level.lines.is_empty() { return }
+    let line = LineId { index: 0 }
+    let (old_special, old_tag, old_flags) = (g.level.lines[0].special, g.level.lines[0].tag, g.level.lines[0].flags)
+    let front = g.level.lines[0].front.index.to_u64()
+    let old_side = g.level.sides[front]
+    let waiting = g.level.waiting
+    g.level.lines[0].special = special
+    g.level.lines[0].tag = tag
+    g.level.lines[0].flags = 0
+    use_line(mut g, user, line)
+    if g.level.lines[0].special == special { let _ = cross_line(mut g, user, line, false) }
+    g.level.lines[0].special = old_special
+    g.level.lines[0].tag = old_tag
+    g.level.lines[0].flags = old_flags
+    // A switch on it stays as it is.
+    g.level.sides[front] = old_side
+    g.level.waiting = waiting
+}

@@ -1,0 +1,283 @@
+namespace boom
+
+// What the hands feel: how each shot, blow, wound and blast shakes the controller, and how the triggers of a PlayStation 5
+// controller push back. All strengths are here, to try and change them. The simulation knows nothing of this.
+
+/// A shake: the strengths of the slow and heavy motor and of the quick and light one, up to 65535, and how long it lasts.
+@derive(Copy, Eq, Show)
+priv struct Shake {
+    priv heavy: i32
+    priv light: i32
+    priv milliseconds: i32
+}
+
+/// What a trigger does, in tenths of its way. The controller does it by itself until something else is asked for.
+@derive(Copy, Eq, Show)
+priv enum Pull {
+    Loose
+    /// Pushes back evenly from there on, with a strength of 1 to 8.
+    Push { from: i32, strength: i32 }
+    /// A wall that gives way at the second place.
+    Click { from: i32, to: i32, strength: i32 }
+    /// Shudders from there on, so many times per second.
+    Shudder { from: i32, strength: i32, rate: i32 }
+}
+
+/// How a shot of each weapon shakes. The fist and the chainsaw have their own below.
+priv fn kick(weapon: play.Weapon) -> Shake {
+    match weapon {
+        .Fist | .Chainsaw => Shake { heavy: 0, light: 0, milliseconds: 0 }
+        .Pistol => Shake { heavy: 10000, light: 18000, milliseconds: 70 }
+        .Shotgun => Shake { heavy: 38000, light: 30000, milliseconds: 130 }
+        .Supershotgun => Shake { heavy: 56000, light: 44000, milliseconds: 190 }
+        .Chaingun => Shake { heavy: 12000, light: 20000, milliseconds: 70 }
+        .Missile => Shake { heavy: 46000, light: 18000, milliseconds: 220 }
+        .Plasma => Shake { heavy: 6000, light: 16000, milliseconds: 90 }
+        .Bfg => Shake { heavy: 65535, light: 50000, milliseconds: 420 }
+    }
+}
+
+/// How the right trigger feels with each weapon. The wall begins where the gun fires, see `TRIGGER_POINT`, and guns that go on
+/// shooting shudder about as often as they shoot.
+priv fn pull(weapon: play.Weapon) -> Pull {
+    match weapon {
+        .Fist => .Loose
+        .Chainsaw => .Shudder { from: 2, strength: 3, rate: 40 }
+        .Pistol => .Click { from: 2, to: 3, strength: 3 }
+        .Shotgun => .Click { from: 2, to: 4, strength: 6 }
+        .Supershotgun => .Click { from: 2, to: 4, strength: 8 }
+        .Chaingun => .Shudder { from: 2, strength: 4, rate: 9 }
+        .Missile => .Click { from: 2, to: 6, strength: 7 }
+        .Plasma => .Shudder { from: 2, strength: 3, rate: 24 }
+        .Bfg => .Push { from: 2, strength: 7 }
+    }
+}
+
+/// The left trigger is held for long, so it only has the lightest bump where the sprint begins, and nothing after it.
+priv const SPRINT: Pull = .Click { from: 2, to: 3, strength: 1 }
+
+priv const PUNCH: Shake = Shake { heavy: 26000, light: 16000, milliseconds: 100 }
+/// The chainsaw asks again after 4 tics, so it never stops in between.
+priv const SAW: Shake = Shake { heavy: 6000, light: 14000, milliseconds: 130 }
+priv const SAW_CUTS: Shake = Shake { heavy: 24000, light: 24000, milliseconds: 130 }
+
+/// Wounds of 1 and of 100 points, and what lies between.
+priv const SCRATCH: Shake = Shake { heavy: 14000, light: 12000, milliseconds: 90 }
+priv const WORST: Shake = Shake { heavy: 65535, light: 50000, milliseconds: 380 }
+
+/// A blast right beside the player. It gets weaker up to this distance.
+priv const BLAST: Shake = Shake { heavy: 52000, light: 24000, milliseconds: 300 }
+priv const BLAST_REACH: i32 = 640
+
+/// For how many tics the last shake fades after a death, and the BFG gathers its power.
+priv const DEATH: i32 = 42
+priv const CHARGE: i32 = 30
+
+/// Light, normal and strong, in percent.
+priv const LEVELS: [i32; 4] = [0, 50, 100, 150]
+
+/// What the simulation did in a tic that a hand can feel but the state of the player does not tell.
+@derive(Copy)
+priv struct Touch {
+    /// The sound of the fist, the chainsaw or the BFG of the player.
+    priv blow: Option<play.Sound> = .None
+    /// How close the closest blast was, from 0 to 100.
+    priv blast: i32 = 0
+}
+
+/// Finds it among the sounds that the simulation asked for.
+priv fn touch_of(g: play.Game) -> Touch {
+    let out = Touch {}
+    let .Some(body) = g.players[g.viewpoint].mobj else { return out }
+    let me: view play.Mobj = g.mobjs[body.index.to_u64()]
+    for event in g.sounds {
+        let .Start { sound, source: .Mobj(id), .. } = event else { continue }
+        if id == body && (sound is .Punch | .Sawful | .Sawhit | .Bfg) { out.blow = .Some(sound) }
+        if id != body && (sound is .Barexp | .Rxplod) {
+            let there: view play.Mobj = g.mobjs[id.index.to_u64()]
+            let far = math.distance(there.x.wrapping_sub(me.x), there.y.wrapping_sub(me.y)) >> 16
+            if far >= 0 && far < BLAST_REACH { out.blast = std.num.max(out.blast, 100 - far * 100 / BLAST_REACH) }
+        }
+    }
+    out
+}
+
+/// What the hands felt until the last tic, to tell what is new.
+priv struct Feel {
+    /// The last tic of the level, and in it the red flash, the weapon with its ammunition and whether that flashed.
+    priv time: i32 = 0
+    priv hurt: i32 = 0
+    priv weapon: play.Weapon = .Fist
+    priv ammo: i32 = 0
+    priv flashed: bool = false
+    priv alive: bool = false
+    /// The shake that still runs, and for how many tics. Nothing weaker comes between.
+    priv force: i32 = 0
+    priv left: i32 = 0
+    /// How many tics are left of a death, and of the gathering of the BFG.
+    priv dying: i32 = 0
+    priv gathers: i32 = 0
+    /// What the triggers were told last.
+    priv pulls: Option<(Pull, Pull)> = .None
+}
+
+priv fn Shake.scaled(s: Shake, part: i32, whole: i32) -> Shake {
+    Shake { heavy: s.heavy * part / whole, light: s.light * part / whole, milliseconds: s.milliseconds }
+}
+
+priv fn between(a: i32, b: i32, part: i32) -> i32 { a + (b - a) * part / 99 }
+
+/// The shake for a wound of so many points.
+priv fn wound(points: i32) -> Shake {
+    let part = std.num.clamp(points, 1, 100) - 1
+    Shake {
+        heavy: between(SCRATCH.heavy, WORST.heavy, part)
+        light: between(SCRATCH.light, WORST.light, part)
+        milliseconds: between(SCRATCH.milliseconds, WORST.milliseconds, part)
+    }
+}
+
+priv fn take_stronger(mut best: Shake, s: Shake) { if s.heavy + s.light > best.heavy + best.light { best = s } }
+
+/// What starts to shake the controller in this tic, if anything does: the strongest of all that happened.
+priv fn shake(mut f: Feel, g: play.Game, touch: Touch) -> Option<Shake> {
+    let player: view play.Player = g.players[g.viewpoint]
+    // Not after a new level, a saved game or a rewind.
+    let goes_on = g.level.time - f.time == 1
+    let flashes = player.sprites[play.FLASH].state is .Some(_)
+    let uses = g.tables.weapon(player.weapon).ammo
+    let ammo = if uses is .Some(kind) { player.ammo[kind.index()] } else { 0 }
+    let alive = player.state is .Alive
+    // The red fades by 1 in each tic.
+    let points = player.damage_count - std.num.max(f.hurt - 1, 0)
+    // The flash of a gun that goes on shooting never ends, so its ammunition tells. A gun of a mod can need none.
+    let shot = player.weapon == f.weapon && if uses is .Some(_) { ammo < f.ammo } else { flashes && !f.flashed }
+    let died = f.alive && !alive
+    let hurt = player.damage_count > f.hurt
+    if g.level.time != f.time && f.left > 0 { f.left -= 1 }
+    let same = g.level.time == f.time
+    f.time = g.level.time
+    f.hurt = player.damage_count
+    f.weapon = player.weapon
+    f.ammo = ammo
+    f.flashed = flashes
+    f.alive = alive
+    if same { return .None }
+    if !goes_on {
+        f.dying = 0
+        f.gathers = 0
+        f.left = 0
+        return .None
+    }
+    if died { f.dying = DEATH }
+    if shot || !alive || player.weapon != .Bfg { f.gathers = 0 } else if touch.blow is .Some(.Bfg) { f.gathers = CHARGE }
+    let best = Shake { heavy: 0, light: 0, milliseconds: 0 }
+    if f.dying > 0 {
+        // In steps of 6 tics, each a little longer than that.
+        if f.dying % 6 == 0 { take_stronger(mut best, Shake { milliseconds: 190, ..WORST }.scaled(f.dying, DEATH)) }
+        f.dying -= 1
+        f.left = 0
+    } else {
+        if hurt { take_stronger(mut best, wound(points)) }
+        if shot { take_stronger(mut best, kick(player.weapon)) }
+        if touch.blast > 0 { take_stronger(mut best, BLAST.scaled(touch.blast, 100)) }
+        if f.gathers > 0 {
+            if f.gathers % 5 == 0 { take_stronger(mut best, Shake { heavy: 26000, light: 36000, milliseconds: 160 }.scaled(CHARGE + 5 - f.gathers, CHARGE)) }
+            f.gathers -= 1
+        }
+        match touch.blow {
+            .Some(.Punch) => take_stronger(mut best, PUNCH)
+            .Some(.Sawful) => take_stronger(mut best, SAW)
+            .Some(.Sawhit) => take_stronger(mut best, SAW_CUTS)
+            _ => {}
+        }
+    }
+    let force = best.heavy + best.light
+    if force == 0 || f.left > 0 && force < f.force { return .None }
+    f.force = force
+    f.left = best.milliseconds * 35 / 1000
+    .Some(best)
+}
+
+/// What the triggers shall do now, the left one first. `level` is the option: 0 off, 1 light, 2 full. `plays` tells whether
+/// somebody plays in a level, as they are loose in the menus.
+priv fn wanted_pulls(g: play.Game, level: i32, plays: bool) -> (Pull, Pull) {
+    let player: view play.Player = g.players[g.viewpoint]
+    if level == 0 || !plays || !(player.state is .Alive) { return (.Loose, .Loose) }
+    let empty = if g.tables.weapon(player.weapon).ammo is .Some(kind) { player.ammo[kind.index()] < g.tables.shot_ammo(player.weapon) } else { false }
+    (softer(SPRINT, level), if empty { .Loose } else { softer(pull(player.weapon), level) })
+}
+
+/// About half as strong if the option says light.
+priv fn softer(p: Pull, level: i32) -> Pull {
+    if level != 1 { return p }
+    match p {
+        .Loose => .Loose
+        .Push { from, strength } => .Push { from, strength: (strength + 1) / 2 }
+        .Click { from, to, strength } => .Click { from, to, strength: (strength + 1) / 2 }
+        .Shudder { from, strength, rate } => .Shudder { from, strength: (strength + 1) / 2, rate }
+    }
+}
+
+/// The 11 bytes that a PlayStation 5 controller takes for one trigger. It has ten zones, and 3 bits for the strength in each.
+/// These are the modes of Sony's own library, which keep the trigger from harm: 5 is loose, 33 pushes back, 37 is a wall and 38
+/// shudders.
+priv fn trigger_bytes(p: Pull) -> [u8; 11] {
+    let out: [u8; 11] = [0; 11]
+    match p {
+        .Loose => out[0] = 5
+        .Click { from, to, strength } => {
+            out[0] = 37
+            let zones = 1u32 << from.to_u32() | 1u32 << to.to_u32()
+            out[1] = (zones & 255).to_u8()
+            out[2] = (zones >> 8).to_u8()
+            out[3] = (strength - 1).to_u8()
+        }
+        .Push { from, strength } => {
+            out[0] = 33
+            fill_zones(mut out, from, strength)
+        }
+        .Shudder { from, strength, rate } => {
+            out[0] = 38
+            fill_zones(mut out, from, strength)
+            out[9] = rate.to_u8()
+        }
+    }
+    out
+}
+
+priv fn fill_zones(mut out: [u8; 11], from: i32, strength: i32) {
+    let zones: u32 = 0
+    let strengths: u32 = 0
+    for i in from.to_u32()..10 {
+        zones = zones | 1u32 << i
+        strengths = strengths | (strength - 1).to_u32() << (3 * i)
+    }
+    out[1] = (zones & 255).to_u8()
+    out[2] = (zones >> 8).to_u8()
+    for i in 0u64..4 { out[3 + i] = (strengths >> (8 * i).to_u32() & 255).to_u8() }
+}
+
+/// Tells the triggers what to do, if that has changed.
+priv fn Feel.set_pulls(mut f: Feel, pad: sdl.Pad, left: Pull, right: Pull) needs { sdl.Sdl } {
+    if f.pulls == .Some((left, right)) { return }
+    // Without the option another program can have them.
+    f.pulls = .Some((left, right))
+    pad.set_triggers(trigger_bytes(left), trigger_bytes(right))
+}
+
+/// Shakes the controller after a tic, and sets its triggers.
+priv fn feel_tic(mut f: Feel, a: App, g: play.Game, pad: sdl.Pad, counts: bool) needs { sdl.Sdl } {
+    let plays = counts && shows_level(a) && !a.title.on && !a.rewind.on
+    let level = a.menu.extra(.TriggerFeel)
+    if a.menu.adaptive && (level != 0 || f.pulls is .Some(_)) {
+        // Before the shake, which these bytes would end.
+        let (left, right) = wanted_pulls(g, level, plays && !a.menu.open && !g.paused)
+        f.set_pulls(pad, left, right)
+    }
+    let felt = shake(mut f, g, a.touch)
+    if felt is .Some(s) && plays && a.menu.has(.Vibration) {
+        let now = s.scaled(LEVELS[a.menu.extra(.Vibration).to_u64()], 100)
+        pad.rumble(std.num.min(now.heavy, 65535).to_u16(), std.num.min(now.light, 65535).to_u16(), now.milliseconds.to_u32())
+    }
+}

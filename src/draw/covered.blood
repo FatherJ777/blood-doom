@@ -1,0 +1,127 @@
+namespace draw
+
+// What lies behind something nearer in a band. The posts are painted from the farthest one on, so in a crowd most of what
+// is painted would be painted over again. Before a band is painted, this goes over its posts from the nearest one back and
+// notes which pixels nobody will see. The painters leave those out, and the picture stays the same.
+
+/// The pixels of a band that something nearer covers. A band has at most 64 rows.
+priv struct Covered {
+    /// For each column its rows, the first one in the lowest bit.
+    priv columns: Vec<u64>
+    /// For each row its columns, 64 to a word.
+    priv rows: Vec<u64> = []
+    priv words: u64
+    /// For the posts of each slab, one slab after the other, and then for those of the weapon, the rows that show.
+    priv shows: Vec<u64> = []
+    /// Where the posts of each slab start there, and at the end those of the weapon.
+    priv starts: Vec<u64> = []
+}
+
+/// The bits from `from` to before `to`.
+@inline
+priv fn bits(from: u64, to: u64) -> u64 {
+    if from >= to { return 0 }
+    (if to >= 64 { std.u64.MAX } else { (1u64 << to) - 1 }) & (std.u64.MAX << from)
+}
+
+/// Finds them for the band from the row `top` on.
+priv fn covered_in(r: Wide, top: i32, end: i32) -> Covered {
+    let band = top.to_u64() / r.band
+    let words = (r.width + 63) / 64
+    let out = Covered { columns: Vec.filled(r.width, 0u64), words }
+    let count: u64 = 0
+    for slab in r.slabs {
+        out.starts.push(count)
+        count += (slab.starts[band + 1] - slab.starts[band]).to_u64()
+    }
+    out.starts.push(count)
+    out.shows = Vec.filled(count + r.posts.strips.len(), 0u64)
+    let grain = std.num.max(r.down.to_i32(), 1)
+    cover_all(mut out, r.posts.strips, r.posts.lit, count, top, end, grain)
+    for i in 0..r.slabs.len() {
+        let slab: view Slab = r.slabs[i]
+        let (from, to) = (slab.starts[band].to_u64(), slab.starts[band + 1].to_u64())
+        if from == to { continue }
+        let start = out.starts[i]
+        if slab.posts.lit.is_empty() { cover_all(mut out, slab.posts.strips[from..to], [], start, top, end, grain) }
+        else { cover_all(mut out, slab.posts.strips[from..to], slab.posts.lit[from..to], start, top, end, grain) }
+    }
+    out.rows = Vec.filled(words * r.band, 0u64)
+    for word in 0..words { turn_square(mut out, word, r.band) }
+    out
+}
+
+/// Goes over some posts from the last one back, which is the nearest.
+priv fn cover_all(mut c: Covered, posts: [WideStrip], lit_so: [Lit], start: u64, top: i32, end: i32, grain: i32) {
+    let i = posts.len()
+    while i > 0 {
+        i -= 1
+        let s: view WideStrip = posts[i]
+        if s.top >= end || s.end <= top { continue }
+        let (from, to) = ((std.num.max(s.top, top) - top).to_u64(), (std.num.min(s.end, end) - top).to_u64())
+        let x = s.x.to_u64()
+        let own = bits(from, to)
+        let shows = own & (c.columns[x] ^ std.u64.MAX)
+        c.shows[start + i] = shows
+        if shows == 0 { continue }
+        if s.colours < GLASS {
+            c.columns[x] |= own
+            continue
+        }
+        if i < lit_so.len() && lit_so[i].surface == HAZE { continue }
+        if s.colours == SHADE {
+            // It takes what is behind it from the rows beside its own.
+            let near = grain.to_u64()
+            c.columns[x] &= bits(if from > near { from - near } else { 0 }, to + near) ^ std.u64.MAX
+        }
+    }
+}
+
+/// Fills in `rows` for 64 columns from what `columns` has, by turning a square of bits around.
+priv fn turn_square(mut c: Covered, word: u64, high: u64) {
+    let square: [u64; 64] = [0; 64]
+    let some: u64 = 0
+    let first = word * 64
+    for i in 0..std.num.min(64, c.columns.len() - first) {
+        square[i] = c.columns[first + i]
+        some |= square[i]
+    }
+    if some == 0 { return }
+    let half: u64 = 32
+    let mask: u64 = 0xffffffff
+    while half > 0 {
+        let k: u64 = 0
+        while k < 64 {
+            let swapped = (square[k] >> half ^ square[k + half]) & mask
+            square[k + half] ^= swapped
+            square[k] ^= swapped << half
+            k = (k + half + 1) & (half ^ std.u64.MAX)
+        }
+        half /= 2
+        mask ^= mask << half
+    }
+    for row in 0..high { c.rows[row * c.words + word] = square[row] }
+}
+
+/// The first column from `x` on that shows in a row, or `end`.
+@inline
+priv fn first_shown(c: Covered, row: u64, x: u64, end: u64) -> u64 {
+    let at = x
+    while at < end {
+        let free = (c.rows[row * c.words + at / 64] ^ std.u64.MAX) >> (at & 63)
+        if free != 0 { return std.num.min(at + free.trailing_zeros(), end) }
+        at = (at | 63) + 1
+    }
+    end
+}
+
+/// The rows of a strip that have to be painted, out of those from `from` to `to`: all that show, and a few more, so that
+/// they start and end where they did or at a whole number of `step`. Without any, the first is the last.
+@inline
+priv fn shown_rows(c: Covered, x: u64, from: i32, to: i32, top: i32, step: i32) -> (i32, i32) {
+    let shows = bits((from - top).to_u64(), (to - top).to_u64()) & (c.columns[x] ^ std.u64.MAX)
+    if shows == 0 { return (from, from) }
+    let first = shows.trailing_zeros().to_i32() / step * step
+    let last = (63 - shows.leading_zeros().to_i32()) / step * step + step
+    (std.num.max(from, top + first), std.num.min(to, top + last))
+}

@@ -1,0 +1,126 @@
+namespace boom
+
+// What a window can show over the 3D view that v1.9 did not have.
+
+/// How much larger everything looks than with a field of view of 90 degrees. The angle is that of a 4:3 picture, and
+/// wider ones show more at the sides.
+priv fn zoom(degrees: i32) -> f64 {
+    let half = degrees.to_f64() * 3.141592653589793 / 360.0
+    std.f64.cos(half) / std.f64.sin(half)
+}
+
+/// In a picture wider than 16:9, what stands in the corners can stay where they would be in one of that shape.
+priv const NEAR_CORNERS: f64 = 240.0 * 16.0 / 9.0
+
+/// Counts the pictures of each half second.
+priv struct PictureCount {
+    priv since: u64 = 0
+    priv count: u64 = 0
+    /// Pictures per second in the last half.
+    priv rate: u64 = 0
+}
+
+/// Notes that a picture was shown at a time in microseconds.
+priv fn count_picture(mut c: PictureCount, now: u64) {
+    c.count += 1
+    let took = now - std.num.min(c.since, now)
+    if took < SECOND / 2 { return }
+    // The first half second starts with the first picture.
+    if c.since != 0 { c.rate = (c.count * SECOND + took / 2) / took }
+    c.since = now
+    c.count = 0
+}
+
+/// Writes the pictures per second at the top right.
+priv fn add_rate(mut page: Vec<u8>, wide: draw.Wide, a: App, s: Screen, w: wad.Wad, counter: PictureCount) {
+    if !a.menu.has(if a.menu.horde { .Counter } else { .ShowRate }) || counter.rate == 0 { return }
+    let text = "${counter.rate} FPS"
+    let (_, right) = wide.shown_columns()
+    // Without the letters there is nothing to show, and nothing else depends on it.
+    let _ = try {
+        let width = ui.text_width(s.letters, w, text)?
+        s.letters.draw_stats(mut page, w, [(text, false)], right - width - 3, s.letters.height(w)? + 4)?
+    }
+}
+
+/// Writes what a mode has to say.
+priv fn add_run(mut page: Vec<u8>, wide: draw.Wide, a: App, s: Screen, w: wad.Wad) {
+    if a.menu.open || a.title.on && !watches(a) { return }
+    let (_, right) = wide.shown_columns()
+    let _ = try {
+        let height = s.letters.height(w)? + 1
+        // Below the messages, which are at the top.
+        let row = 2 * height + 3
+        if watches(a) {
+            let text = if a.watched.strays { "THIS REPLAY IS FROM ANOTHER VERSION AND NO LONGER FITS" } else if a.watched.fast { "REPLAY X$FAST   RIGHT: SLOWER   ESC: MENU" } else { "REPLAY   RIGHT: FASTER   ESC: MENU" }
+            // No button of a controller changes the speed.
+            if a.rewind.by_pad && !a.watched.strays { text = "REPLAY   ${ui.button(.Menu, a.menu.playstation)}: MENU" }
+            s.letters.draw_stats(mut page, w, [(text.clone(), true)], draw.PAGE_WIDTH / 2 - ui.text_width(s.letters, w, text)? / 2, row)?
+            row += height
+        }
+        for text in a.run.top {
+            s.letters.draw_stats(mut page, w, [(text.clone(), false)], draw.PAGE_WIDTH / 2 - ui.text_width(s.letters, w, text)? / 2, row)?
+            row += height
+        }
+        // The words of the rewind stand there.
+        if a.rewind.on { return }
+        row = 60
+        for text in a.run.middle {
+            ui.draw_large(mut page, w, s.letters, text, row)?
+            row += 18
+        }
+        if a.run.hint != "" { s.letters.draw_stats(mut page, w, [(a.run.hint.clone(), true)], draw.PAGE_WIDTH / 2 - ui.text_width(s.letters, w, a.run.hint)? / 2, row + 4)? }
+        if !a.menu.has(.Counter) || a.run.counter.is_empty() { return }
+        row = 3 * height
+        for text in a.run.counter {
+            s.letters.draw_stats(mut page, w, [(text.clone(), true)], right - ui.text_width(s.letters, w, text)? - 3, row)?
+            row += height
+        }
+    }
+}
+
+/// Marks where shots go, while somebody plays.
+priv fn add_crosshair(mut wide: draw.Wide, a: App, g: play.Game) {
+    let shape = a.menu.extra(.Crosshair)
+    if shape == 0 || a.title.on || a.menu.open || g.paused || a.rewind.on || !(g.players[g.watched].state is .Alive) { return }
+    wide.mark(shape == 2)
+}
+
+/// Shows the chosen crosshair beside its option, painted by the same code as in the game and as large.
+priv fn add_sample(mut wide: draw.Wide, a: App, s: Screen, g: play.Game) {
+    // An old picture that melts is painted without the menu.
+    let .Some(area) = used(s.menus) else { return }
+    let .Some((column, row)) = a.menu.sample_place(g.doom2) else { return }
+    let (zoom, lower) = menu_place(wide, a, s, g, area)
+    let x = wide.width.to_f64() / 2.0 + (column.to_f64() - 160.0) * zoom * wide.across
+    // The letters are 7 rows high.
+    let y = (lower + (row.to_f64() + 3.5) * zoom) * wide.down
+    wide.show_mark(a.menu.extra(.Crosshair) == 2, x.to_i32(), y.to_i32(), zoom)
+}
+
+/// Writes the counts of the level at the left edge, above the status bar if it shows. The page is
+/// larger with a large HUD, and smaller with a small one.
+priv fn add_stats(mut page: Vec<u8>, wide: draw.Wide, a: App, s: Screen, g: play.Game, w: wad.Wad) {
+    if !a.menu.has(.Stats) || a.title.on || a.menu.open { return }
+    let p: view play.Player = g.players[g.viewpoint]
+    let l: view play.Level = g.level
+    let seconds = l.time / RATE.to_i32()
+    let rest = seconds % 60
+    let lines: Vec<(str, bool)> = [
+        ("K ${p.kills}/${l.kills}", p.kills >= l.kills)
+        ("I ${p.items}/${l.items}", p.items >= l.items)
+        ("S ${p.secrets}/${l.secrets}", p.secrets >= l.secrets)
+        ("${seconds / 60}:${if rest < 10 { "0" } else { "" }}$rest", false)
+    ]
+    if !is_clean_level(a) { lines.push(("REWOUND ${a.rewind.level}", false)) }
+    let bottom = 200.0 - bar_rows(wide, a, s)
+    // The numbers of the largest view stand in the corner.
+    if s.size > 10 && !a.map.open { bottom -= ui.HUD_ROWS.to_f64() * corner_zoom(wide, s) }
+    // The name of the level is at the bottom of the map.
+    if a.map.open { bottom -= 10.0 }
+    let zoom = stats_zoom(s)
+    let (left, _) = wide.shown_columns(zoom)
+    let row = std.f64.floor(200.0 - (200.0 - bottom) / zoom).to_i32().to_u64()
+    // Letters that the WAD files lack are left out, as nothing else depends on this.
+    let _ = try s.letters.draw_stats(mut page, w, lines, left + 3, row)
+}

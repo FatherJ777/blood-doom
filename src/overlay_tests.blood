@@ -1,0 +1,15 @@
+namespace boom
+
+test "a field of view of 90 degrees changes nothing, and a wider one makes everything smaller" {
+    assert (zoom(90) - 1.0).abs() < 0.000001
+    assert zoom(120) < zoom(90) && zoom(90) < zoom(70)
+}
+
+test "the pictures of half a second tell how many a second has" {
+    let c = PictureCount {}
+    for i in 1u64..=121 { count_picture(mut c, i * 4167) }
+    assert c.rate == 0
+    // The first one starts the count, and the 120 after it take half a second.
+    for i in 122u64..=250 { count_picture(mut c, i * 4167) }
+    assert c.rate == 240
+}

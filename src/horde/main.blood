@@ -1,0 +1,18 @@
+namespace boom.horde
+
+// Horde mode: the same game with one arena, in which ever larger waves come. See `docs/horde.md`.
+
+/// What it says without a game that it can play.
+pub const NEEDS: str = "Horde mode needs your own copy of DOOM II. Put doom2.wad in the folder wads beside this program, and start it again"
+
+/// Changes the game data before anything reads it. Returns why it cannot play with that, or nothing.
+pub fn prepare(mut w: wad.Wad, mut r: boom.Run) -> str {
+    // The waves need the monsters of DOOM II. Also id Software asked for no new levels for the shareware game.
+    if !w.iwad_has(b"MAP01\0\0\0") { return NEEDS }
+    // A broken WAD file tells so itself when the level starts.
+    let _ = try add_arena(mut w)
+    for lump in w.lumps {
+        if lump.size > 0 { r.pictures.insert(std.bytes.load_u32_le(lump.name, 0)) }
+    }
+    ""
+}

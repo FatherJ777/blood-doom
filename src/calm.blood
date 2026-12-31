@@ -1,0 +1,111 @@
+namespace boom
+
+// Options for players who see colours in another way, or whom flashes hurt. They change only what a window shows, and
+// nothing that the game can see.
+
+/// How much a light nears its sector's in a tic: one part in this many. Fast blinking then hardly shows, and a room whose
+/// light goes on or off fades in about two seconds.
+priv const LIGHT_STEPS: i32 = 32
+/// Of a flash of the whole screen this part is left, in percent.
+priv const LESS_FLASH: i32 = 25
+
+/// What an eye with one weak kind of cone sees of red, green and blue, by Machado, Oliveira and Fernandes, 2009. In the
+/// order of the option: red, green and blue.
+priv const SEEN: [[f64; 9]; 3] = [
+    [0.152286, 1.052583, -0.204868, 0.114503, 0.786281, 0.099216, -0.003882, -0.048116, 1.051998]
+    [0.367322, 0.860646, -0.227968, 0.280085, 0.672501, 0.047413, -0.011820, 0.042940, 0.968881]
+    [1.255528, -0.076749, -0.178779, -0.078411, 0.930809, 0.147602, 0.004733, 0.691367, 0.303900]
+]
+
+/// The colours of the window: with fewer flashes and with help for weak colours, if the options say so.
+priv fn shown_palette(c: ui.Colours, m: ui.Menu) -> Vec<u8> {
+    let out = match m.extra(.Flashes) {
+        0 => c.palette.clone()
+        1 => [less_flash(c.palette[i], c.steady[i]) for i in 0..c.palette.len()]
+        _ => c.steady.clone()
+    }
+    let kind = m.extra(.ColourHelp)
+    if kind == 0 { out } else { helped(out, SEEN[kind.to_u64() - 1], kind == 3) }
+}
+
+/// The same without any flash, which is what lamps take their colours from.
+priv fn steady_palette(c: ui.Colours, m: ui.Menu) -> Vec<u8> {
+    let kind = m.extra(.ColourHelp)
+    if kind == 0 { c.steady.clone() } else { helped(c.steady, SEEN[kind.to_u64() - 1], kind == 3) }
+}
+
+priv fn less_flash(flash: u8, steady: u8) -> u8 {
+    (steady.to_i32() + (flash.to_i32() - steady.to_i32()) * LESS_FLASH / 100).to_u8()
+}
+
+/// Moves what the eye misses of each colour to the parts that it sees well. Greys stay as they are.
+priv fn helped(palette: Vec<u8>, seen: [f64; 9], blue: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(palette.len())
+    for at in 0..palette.len() / 3 {
+        let colour: [f64; 3] = [0.0; 3]
+        let missed: [f64; 3] = [0.0; 3]
+        for i in 0u64..3 { colour[i] = palette[at * 3 + i].to_f64() }
+        for i in 0u64..3 {
+            missed[i] = colour[i] - seen[i * 3] * colour[0] - seen[i * 3 + 1] * colour[1] - seen[i * 3 + 2] * colour[2]
+        }
+        let added = if blue {
+            [missed[0] + 0.7 * missed[2], missed[1] + 0.7 * missed[2], 0.0]
+        } else {
+            [0.0f64, missed[1] + 0.7 * missed[0], missed[2] + 0.7 * missed[0]]
+        }
+        for i in 0u64..3 { out.push(std.num.clamp(colour[i] + added[i] + 0.5, 0.0, 255.0).to_i32().to_u8()) }
+    }
+    out
+}
+
+/// The lights of a level without their blinking.
+priv struct Calm {
+    priv level: str = ""
+    priv time: i32 = 0
+    /// Of each sector, in 1/256.
+    priv lights: Vec<i32> = []
+}
+
+/// What makes the view brighter or darker at once, as the game has it.
+priv struct Flashes {
+    priv lights: Vec<i32>
+    priv glare: i32
+    priv colormap: i32
+}
+
+/// Follows the lights up to the current tic.
+priv fn follow_lights(mut c: Calm, g: play.Game) {
+    let sectors: view Vec<play.Sector> = g.level.sectors
+    let passed = g.level.time.wrapping_sub(c.time)
+    if c.level != g.level.name || c.lights.len() != sectors.len() || passed < 0 || passed > 35 {
+        c.level = g.level.name.clone()
+        c.lights = [sector.light * 256 for sector in sectors]
+    } else {
+        for _ in 0..passed {
+            for i in 0..sectors.len() { c.lights[i] += (sectors[i].light * 256 - c.lights[i]) / LIGHT_STEPS }
+        }
+    }
+    c.time = g.level.time
+}
+
+/// Gives the game calm lights for a picture: no blinking, no glare of shots, and no blinking colours before a power ends.
+/// `put_flashes` takes them back with the result.
+priv fn calm_flashes(mut c: Calm, mut g: play.Game) -> Flashes {
+    follow_lights(mut c, g)
+    let p: view play.Player = g.players[g.watched]
+    let colormap = if p.invulnerable != 0 { play.INVERTED } else if p.goggles != 0 { play.BRIGHTEST } else { 0 }
+    let before = Flashes {
+        lights: [sector.light for sector in g.level.sectors], glare: p.extra_light, colormap: p.fixed_colormap
+    }
+    // Half a step more, because a light nears its goal only up to a part of one.
+    let lights = [(light + 128) / 256 for light in c.lights]
+    put_flashes(mut g, Flashes { lights, glare: 0, colormap })
+    before
+}
+
+priv fn put_flashes(mut g: play.Game, f: Flashes) {
+    for i in 0..f.lights.len() { g.level.sectors[i].light = f.lights[i] }
+    let watched = g.watched
+    g.players[watched].extra_light = f.glare
+    g.players[watched].fixed_colormap = f.colormap
+}

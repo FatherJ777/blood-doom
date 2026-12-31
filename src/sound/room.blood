@@ -1,0 +1,164 @@
+namespace sound
+
+// The echo of a room, after Jezar's Freeverb, which is in the public domain, a heavier one, and a chorus.
+
+/// The delays of the left side in pairs. The right side has `SPREAD` more.
+priv const COMBS: [u64; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+priv const PASSES: [u64; 4] = [556, 441, 341, 225]
+priv const SPREAD: u64 = 23
+/// Keeps the filters away from numbers so small that processors are slow with them.
+priv const TINY: f64 = 1.0e-15
+
+/// A line that delays what goes in, and gives a part of it back.
+priv struct Delay {
+    priv line: Vec<f64>
+    priv at: u64 = 0
+    priv kept: f64 = 0.0
+}
+
+pub struct Room {
+    priv combs: Vec<Delay>
+    priv passes: Vec<Delay>
+    /// How long it sounds, 0 to 1, and how fast it gets dull.
+    pub size: f64 = 0.6
+    pub damp: f64 = 0.4
+}
+
+pub fn Room.new() -> Room {
+    let combs: Vec<Delay> = []
+    let passes: Vec<Delay> = []
+    for side in 0u64..2 {
+        for length in COMBS { combs.push(Delay { line: Vec.filled(length + side * SPREAD, 0.0f64) }) }
+        for length in PASSES { passes.push(Delay { line: Vec.filled(length + side * SPREAD, 0.0f64) }) }
+    }
+    Room { combs, passes }
+}
+
+/// Adds the echo of `sent` to `out`, which has left and right in turn.
+pub fn Room.play(mut r: Room, sent: [f64], mut out: [f64], level: f64) {
+    let back = 0.7 + 0.28 * r.size
+    let damp = r.damp
+    let wet: Vec<f64> = Vec.filled(sent.len(), 0.0f64)
+    for side in 0u64..2 {
+        for i in 0..wet.len() { wet[i] = 0.0 }
+        for number in 0..COMBS.len() { r.combs[side * COMBS.len() + number].comb(sent, mut wet, back, damp) }
+        for number in 0..PASSES.len() { r.passes[side * PASSES.len() + number].pass(mut wet) }
+        for i in 0..wet.len() { out[2 * i + side] += wet[i] * level }
+    }
+}
+
+/// Adds what comes back again and again, duller each time.
+priv fn Delay.comb(mut d: Delay, sent: [f64], mut wet: [f64], back: f64, damp: f64) {
+    for i in 0..sent.len() {
+        let old = d.line[d.at]
+        d.kept = old * (1.0 - damp) + d.kept * damp + TINY
+        d.line[d.at] = sent[i] + d.kept * back
+        wet[i] += old
+        d.at = if d.at + 1 == d.line.len() { 0 } else { d.at + 1 }
+    }
+}
+
+/// Smears it, with all pitches as loud as before.
+priv fn Delay.pass(mut d: Delay, mut wet: [f64]) {
+    for i in 0..wet.len() {
+        let old = d.line[d.at]
+        d.line[d.at] = wet[i] + old * 0.5
+        wet[i] = old - wet[i]
+        d.at = if d.at + 1 == d.line.len() { 0 } else { d.at + 1 }
+    }
+}
+
+priv const HALL_LINE: u64 = 32768
+/// Pairs until the first two walls answer, on the left and on the right, and until the hall itself does.
+priv const NEAR_WALLS: [[u64; 2]; 2] = [[1330, 2710], [1790, 3370]]
+priv const HALL_DELAY: u64 = 1500
+/// Under the sky something far away answers: after 0.3 seconds on the left, and 0.41 on the right.
+priv const FAR_OFF: [u64; 2] = [13230, 18080]
+/// A sound this loud halves the echo while it lasts.
+priv const LOUD: f64 = 6000.0
+
+/// The heavy echo. It is large and long, but starts late, leaves out the deep bass and steps back while something is
+/// loud, so that shots stay clear.
+pub struct Hall {
+    priv room: Room
+    priv line: Vec<f64>
+    priv at: u64 = 0
+    priv bass: f64 = 0.0
+    /// What comes back from far away, without its high pitches.
+    priv far: [f64; 2] = [0.0; 2]
+    priv loud: f64 = 0.0
+    priv factor: f64 = 1.0
+}
+
+pub fn Hall.new() -> Hall { Hall { room: Room.new(), line: Vec.filled(HALL_LINE, 0.0f64) } }
+
+/// Adds the echo of `sent` to `out`. `size` is that of a `Room`, and `open` is 1 under the sky and 0 inside.
+pub fn Hall.play(mut h: Hall, sent: [f64], mut out: [f64], size: f64, open: f64, level: f64) {
+    let peak = 0.0
+    for x in sent { peak = std.num.max(peak, x.abs()) }
+    // Forgotten in about a quarter of a second.
+    h.loud = std.num.max(peak, h.loud * 0.995)
+    let goal = 1.0 - 0.5 * std.num.min(h.loud / LOUD, 1.0)
+    let change = (goal - h.factor) * 0.2 / sent.len().to_f64()
+    let inside = 1.0 - open
+    let late: Vec<f64> = Vec.filled(sent.len(), 0.0f64)
+    let wet: Vec<f64> = Vec.filled(2 * sent.len(), 0.0f64)
+    for i in 0..sent.len() {
+        h.bass += (sent[i] - h.bass) * 0.02 + TINY
+        for side in 0u64..2 {
+            h.far[side] += (h.back(FAR_OFF[side]) - h.far[side]) * 0.25 + TINY
+            let near = h.back(NEAR_WALLS[side][0]) * 0.3 + h.back(NEAR_WALLS[side][1]) * 0.2
+            wet[2 * i + side] = near * inside + h.far[side] * 0.4 * open
+        }
+        late[i] = h.back(HALL_DELAY)
+        // Far away it goes to and fro a few times.
+        h.line[h.at] = sent[i] - h.bass + (h.far[0] + h.far[1]) * 0.2 * open
+        h.at = (h.at + 1) % HALL_LINE
+    }
+    h.room.size = 0.45 + 0.5 * size
+    h.room.damp = 0.45
+    h.room.play(late, mut wet, 0.05 * (0.25 + 0.75 * inside))
+    for i in 0..sent.len() {
+        h.factor += change
+        for side in 0u64..2 { out[2 * i + side] += wet[2 * i + side] * h.factor * level }
+    }
+}
+
+priv fn Hall.back(h: Hall, pairs: u64) -> f64 { h.line[(h.at + HALL_LINE - pairs) % HALL_LINE] }
+
+priv const CHORUS_LINE: u64 = 4096
+/// In pairs: the delay in the middle, and how far it moves.
+priv const CHORUS_DELAY: f64 = 620.0
+priv const CHORUS_DEPTH: f64 = 130.0
+
+/// Copies that go a little out of tune and back.
+pub struct Chorus {
+    priv line: Vec<f64> = Vec.filled(CHORUS_LINE, 0.0f64)
+    priv at: u64 = 0
+    priv phase: f64 = 0.0
+}
+
+/// Adds the copies of `sent` to `out`. It sweeps once in three seconds.
+pub fn Chorus.play(mut c: Chorus, sent: [f64], mut out: [f64], level: f64) {
+    let turn = 2.0 * std.f64.PI
+    // From the start of these pairs to their end each copy moves evenly.
+    let next = c.phase + sent.len().to_f64() / 132300.0
+    for copy in 0u64..4 {
+        let shift = copy.to_f64() / 4.0
+        let from = CHORUS_DELAY + CHORUS_DEPTH * std.f64.sin(turn * (c.phase + shift))
+        let to = CHORUS_DELAY + CHORUS_DEPTH * std.f64.sin(turn * (next + shift))
+        let step = (to - from) / sent.len().to_f64()
+        for i in 0..sent.len() {
+            // The line gets these pairs with the first copy.
+            if copy == 0 { c.line[(c.at + i) % CHORUS_LINE] = sent[i] }
+            let delay = from + step * i.to_f64()
+            let whole = delay.to_u64()
+            let part = delay - whole.to_f64()
+            let place = c.at + i + CHORUS_LINE - whole
+            let value = c.line[place % CHORUS_LINE] * (1.0 - part) + c.line[(place - 1) % CHORUS_LINE] * part
+            out[2 * i + copy % 2] += value * level
+        }
+    }
+    c.at = (c.at + sent.len()) % CHORUS_LINE
+    c.phase = next - std.f64.floor(next)
+}

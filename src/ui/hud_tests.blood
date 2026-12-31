@@ -1,0 +1,41 @@
+namespace ui
+
+test "the corners show armour right of health from the left edge on, and ammo up to the right edge" {
+    let page: Vec<u8> = Vec.filled(draw.PAGE_WIDTH * draw.HEIGHT, draw.CLEAR)
+    let g = play.Game {}
+    g.players[0].health = 75
+    g.players[0].armor = 30
+    g.players[0].weapon = .Shotgun
+    g.players[0].ammo[1] = 42
+    bar().draw_hud(mut page, digits(), g, 100, 540)?
+    let row = (draw.HEIGHT - HUD_MARGIN - 1) * draw.PAGE_WIDTH
+    // The percent sign of this bar is a 0.
+    assert page[row + 106..row + 110].to_vec() == [17, 15, 10, draw.CLEAR]
+    // Three digits and a percent sign of one pixel each are left free for the health.
+    let armour = row + 106 + 4 + HUD_SPACE
+    assert page[armour - 1..armour + 4].to_vec() == [draw.CLEAR, 13, 10, 10, draw.CLEAR]
+    assert page[row + 531..row + 535].to_vec() == [draw.CLEAR, 14, 12, draw.CLEAR]
+}
+
+test "a weapon without ammo leaves the right corner empty" {
+    let page: Vec<u8> = Vec.filled(draw.PAGE_WIDTH * draw.HEIGHT, draw.CLEAR)
+    let g = play.Game {}
+    g.players[0].weapon = .Fist
+    bar().draw_hud(mut page, digits(), g, 100, 540)?
+    let row = (draw.HEIGHT - HUD_MARGIN - 1) * draw.PAGE_WIDTH
+    assert page[row + 320..row + 640].to_vec().all({ colour => colour == draw.CLEAR })
+}
+
+test "only the keys that the player has stand right of the armour, and a skull hides its card" {
+    let page: Vec<u8> = Vec.filled(draw.PAGE_WIDTH * draw.HEIGHT, draw.CLEAR)
+    let g = play.Game {}
+    g.players[0].health = 100
+    g.players[0].keys = [true, false, true, false, false, true]
+    bar().draw_hud(mut page, digits(), g, 100, 540)?
+    let row = (draw.HEIGHT - HUD_MARGIN - 1) * draw.PAGE_WIDTH
+    let clear = draw.CLEAR
+    assert page[row + 106..row + 111].to_vec() == [11, 10, 10, 10, clear]
+    // The blue card and the red skull of this bar, after the room for the armour.
+    let keys = row + 106 + 4 + HUD_SPACE + 4 + HUD_GAP
+    assert page[keys - 1..keys + 5].to_vec() == [clear, 11, clear, clear, 16, clear]
+}

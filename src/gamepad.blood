@@ -1,0 +1,167 @@
+namespace boom
+
+// A game controller: the left stick moves, the right one turns, the right trigger shoots, and `A` and `X` use things.
+// Holding the left trigger sprints, or walks while always-sprint is on, which pressing the right stick switches. The
+// shoulder buttons and the cross change weapons. Holding the right shoulder button or `Y` opens the weapon wheel, which
+// the left stick points at and `B` cancels, and a short press of `Y` goes back to the last weapon. The cross upwards changes the lighting, Back or the
+// touchpad shows the map and Start opens the menu. In the menus the cross and the left stick move the pointer, `A`
+// chooses and `B` goes back. src/ui/pad.blood lists the buttons for the player.
+
+/// The buttons and axes by their numbers in SDL.
+priv const PAD_A: u8 = 0
+priv const PAD_B: u8 = 1
+priv const PAD_X: u8 = 2
+priv const PAD_Y: u8 = 3
+priv const PAD_BACK: u8 = 4
+/// The one with the sign of Xbox or PlayStation. It belongs to the system.
+priv const PAD_SYSTEM: u8 = 5
+priv const PAD_START: u8 = 6
+priv const PAD_RIGHT_STICK: u8 = 8
+priv const PAD_LEFT_SHOULDER: u8 = 9
+priv const PAD_RIGHT_SHOULDER: u8 = 10
+priv const PAD_UP: u8 = 11
+priv const PAD_DOWN: u8 = 12
+priv const PAD_LEFT: u8 = 13
+priv const PAD_RIGHT: u8 = 14
+priv const PAD_TOUCHPAD: u8 = 20
+priv const LEFT_X: i32 = 0
+priv const LEFT_Y: i32 = 1
+priv const RIGHT_X: i32 = 2
+priv const LEFT_TRIGGER: i32 = 4
+priv const RIGHT_TRIGGER: i32 = 5
+
+/// A stick that is let go does not come back to 0 exactly.
+priv const DEAD_ZONE: i32 = 8000
+priv const FULL: i32 = 32767
+priv const TRIGGER_POINT: i32 = 8000
+/// How fast the player turns for each step of the option, at the end of the stick.
+priv const PAD_TURN: i32 = 256
+/// After how many tics a held direction moves the pointer again.
+priv const FIRST_REPEAT: u64 = 12
+/// From which tic on it does so again, and after how many each time. Only a long bar gets past the first line.
+priv const REPEATS: [(u64, u64); 4] = [(FIRST_REPEAT, 4), (36, 3), (54, 2), (78, 1)]
+
+/// How far a stick goes before the menus follow it, and how close to its middle it counts as let go.
+priv const MENU_POINT: i32 = FULL / 2
+priv const MENU_REST: i32 = FULL / 3
+
+/// What the controller adds to the next command. Its movements are those of a sprint, and walking makes them slower.
+@derive(Copy)
+priv struct PadState {
+    priv forward: i32 = 0
+    priv side: i32 = 0
+    priv turn: i32 = 0
+    priv fires: bool = false
+    priv uses: bool = false
+    /// Whether it holds what the speed key does.
+    priv speeds: bool = false
+}
+
+/// The direction that somebody holds in the menus, and since how many tics.
+priv struct Repeat {
+    priv arrow: Option<Key> = .None
+    priv tics: u64 = 0
+}
+
+/// What a person does with the controller.
+priv struct PadPlayer {
+    priv held: [bool; 32] = [false; 32]
+    /// The last direction in the menus until everything is let go.
+    priv last: Option<Key> = .None
+    /// Whether the stick still walks from before a menu opened. It has to come back to its middle first.
+    priv walks: bool = false
+    priv repeat: Repeat = Repeat {}
+    /// What the hands felt last.
+    priv feel: Feel = Feel {}
+    /// Whether the player has read how to open the weapon wheel.
+    priv told: bool = false
+}
+
+/// How far a stick is from its middle, from -`most` to `most`.
+priv fn stick(value: i32, most: i32) -> i32 {
+    let far = value.abs() - DEAD_ZONE
+    if far <= 0 { return 0 }
+    let part = std.num.min(far, FULL - DEAD_ZONE) * most / (FULL - DEAD_ZONE)
+    if value < 0 { -part } else { part }
+}
+
+/// The turn for a place of the right stick. It is finer near the middle.
+priv fn stick_turn(value: i32, speed: i32) -> i32 {
+    let part = stick(value, 1000)
+    -(part * part.abs() / 1000 * speed * PAD_TURN / 1000)
+}
+
+/// The key that a button stands for, in the menus, the title sequence or a level. None if it is no key there.
+priv fn pad_key(number: u8, a: App) -> Option<Key> {
+    if number == PAD_START { return .Some(.Escape) }
+    if a.menu.open {
+        // Back never leads out of the menus, and a question wants a letter.
+        let asks = a.menu.asks()
+        return match number {
+            PAD_A => .Some(if asks { .Letter('y') } else { .Enter })
+            PAD_B => .Some(if asks { .Letter('n') } else if a.menu.is_busy() { .Escape } else { .Backspace })
+            _ => .None
+        }
+    }
+    if a.title.on { return .Some(.Escape) }
+    if number == PAD_BACK || number == PAD_TOUCHPAD { .Some(.Tab) } else { .None }
+}
+
+/// The weapon that a button leads to, or none. The right shoulder button only gets here while the wheel is open,
+/// because src/selector.blood takes its short press.
+priv fn pad_step(number: u8) -> Option<bool> {
+    match number {
+        PAD_LEFT_SHOULDER | PAD_LEFT => .Some(false)
+        PAD_RIGHT_SHOULDER | PAD_RIGHT => .Some(true)
+        _ => .None
+    }
+}
+
+/// The arrow key for the cross or the left stick. Left and right change values, so the stick has to go clearly
+/// sideways for them, and a push up or down never turns into one on its way back: until everything is let go, only the
+/// two directions of `last` count.
+priv fn pad_arrow(held: [bool; 32], x: i32, y: i32, last: Option<Key>) -> Option<Key> {
+    let level = last == .Some(.Left) || last == .Some(.Right)
+    let upright = last == .Some(.Up) || last == .Some(.Down)
+    if !level {
+        if held[PAD_UP.to_u64()] || y < -MENU_POINT && (upright || y.abs() > x.abs()) { return .Some(.Up) }
+        if held[PAD_DOWN.to_u64()] || y > MENU_POINT && (upright || y.abs() > x.abs()) { return .Some(.Down) }
+    }
+    if !upright {
+        if held[PAD_LEFT.to_u64()] || x < -MENU_POINT && (level || x.abs() > y.abs() * 2) { return .Some(.Left) }
+        if held[PAD_RIGHT.to_u64()] || x > MENU_POINT && (level || x.abs() > y.abs() * 2) { return .Some(.Right) }
+    }
+    .None
+}
+
+/// Whether the cross and the left stick are let go, so that the next push can go anywhere.
+priv fn is_let_go(held: [bool; 32], x: i32, y: i32) -> bool {
+    x.abs() < MENU_REST && y.abs() < MENU_REST && !held[PAD_UP.to_u64()..=PAD_RIGHT.to_u64()].any({ down => down })
+}
+
+/// The arrow that the menus get in this tic, as from a key that repeats, unless it is one for a value that only `once`
+/// changes with each push. On a `long` bar it gets faster after a second to the side.
+priv fn menu_arrow(mut r: Repeat, now: Option<Key>, once: bool = false, long: bool = false) -> Option<Key> {
+    r.tics = if now == r.arrow { r.tics + 1 } else { 0 }
+    r.arrow = now
+    let sideways = now == .Some(.Left) || now == .Some(.Right)
+    if once && r.tics != 0 && sideways { return .None }
+    if r.tics == 0 { return now }
+    if r.tics < FIRST_REPEAT { return .None }
+    let step: u64 = 0
+    if long && sideways { while step + 1 < REPEATS.len() && r.tics >= REPEATS[step + 1].0 { step += 1 } }
+    let (since, wait) = REPEATS[step]
+    if (r.tics - since) % wait == 0 { now } else { .None }
+}
+
+/// What the controller adds to the command, with the sticks as they are now.
+priv fn pad_state(held: [bool; 32], x: i32, y: i32, right: i32, speed_trigger: i32, trigger: i32, speed: i32) -> PadState {
+    PadState {
+        forward: -stick(y, FASTEST)
+        side: stick(x, FASTEST_SIDE)
+        turn: stick_turn(right, speed)
+        fires: trigger > TRIGGER_POINT
+        uses: held[PAD_A.to_u64()] || held[PAD_X.to_u64()]
+        speeds: speed_trigger > TRIGGER_POINT
+    }
+}

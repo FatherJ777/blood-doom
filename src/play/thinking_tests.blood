@@ -1,0 +1,15 @@
+namespace play
+
+test "the way on foot goes around what is too high, and up a ramp" {
+    // A block in the middle of five by five cells, with a ramp on its east side.
+    let floors: Vec<i32> = Vec.filled(25, 0i32)
+    floors[12] = 192
+    floors[13] = 40
+    let field = walking_field(floors, 5, 0)
+    assert field[4] == 4 * STRAIGHT_WAY
+    assert field[6] == SLANT_WAY
+    assert field[13] < NOWHERE
+    assert field[12] == NOWHERE
+    floors[12] = 80
+    assert walking_field(floors, 5, 0)[12] == field[13] + STRAIGHT_WAY
+}

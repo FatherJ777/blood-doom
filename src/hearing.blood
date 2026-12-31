@@ -1,0 +1,86 @@
+namespace boom
+
+// What a window adds to the original sound: sampled instruments, and effects that go through `sound.Scene`.
+
+/// The bank of instruments that a window looks for.
+priv const INSTRUMENTS: str = "instruments.sf2"
+
+/// Reads a bank of instruments, or gives an empty one. A missing file is an error only if somebody has asked for it.
+priv fn read_bank(path: str, folders: Vec<str>) -> sound.Bank needs { std.sys.Fs } fails { Error } {
+    let wanted = path != ""
+    let file = if wanted { path.clone() } else { INSTRUMENTS }
+    if !wanted { for folder in folders { if exists("$folder$INSTRUMENTS") { file = "$folder$INSTRUMENTS"; break } } }
+    let data = std.sys.Fs.read(file) catch {
+        std.sys.IoError { .. } => {
+            if wanted { fail Error { message: "$file: cannot be read" } }
+            return sound.Bank.new()
+        }
+    }
+    sound.Bank.from_file(move data) catch { _ => fail Error { message: "$file: not a SoundFont 2 bank" } }
+}
+
+/// Gives a window its sound: the instruments, if there are any, and what the menu says.
+priv fn set_up_sound(mut a: App, g: play.Game, options: Options, folders: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let bank = read_bank(options.soundfont, folders) catch {
+        Error { message } => {
+            if options.soundfont != "" { fail Error { message } }
+            std.sys.Stdio.eprintln("boom: $message, so the music has its original sound")
+            sound.Bank.new()
+        }
+    }
+    a.menu.instruments = !bank.is_empty()
+    a.mixer.modern = true
+    a.mixer.music.synth = sound.Synth.new(move bank, number_of(a.settings, .MusicVolume).to_u8())
+    tune_sound(mut a, g)
+}
+
+/// Follows the options of the menu, and the place where the player is.
+priv fn tune_sound(mut a: App, g: play.Game) {
+    if !a.mixer.modern { return }
+    a.mixer.music.choose(a.menu.instruments && a.menu.has(.MusicStyle))
+    a.mixer.scene.taste = sound.Taste {
+        clean: a.menu.has(.EffectsStyle)
+        echo: [0.0f64, 0.4, 1.0][a.menu.extra(.Echo).to_u64()]
+        heavy: a.menu.extra(.Echo) == 2
+        headphones: a.menu.has(.Headphones)
+        varied: a.menu.has(.VariedPitch)
+    }
+    let count = [3u64, 8, 16, 32][a.menu.extra(.Together).to_u64()]
+    if a.sounds.count() != count {
+        a.mixer.widen(count)
+        a.sounds.resize(count)
+    }
+    if g.players[g.viewpoint].mobj is .Some(id) && !g.level.sectors.is_empty() {
+        let sector: view play.Sector = g.level.sectors[g.mobjs[id.index.to_u64()].sector.index.to_u64()]
+        a.mixer.scene.enter(sector.ceiling - sector.floor >> 16, sector.ceiling_flat == g.level.sky)
+    }
+}
+
+/// The longest track that `render` plays, in tics.
+priv const LONGEST_RENDER: u64 = 35 * 600
+
+/// Plays a track once, and two seconds for its end. With `-soundfont` it has sampled instruments.
+priv fn render(w: wad.Wad, options: Options) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let settings = load_settings(options.config)?
+    let m = sound.Mixer.new(0, number_of(settings, .MusicVolume).to_u8())
+    if options.soundfont != "" {
+        m.modern = true
+        m.music.synth = sound.Synth.new(read_bank(options.soundfont, [])?, number_of(settings, .MusicVolume).to_u8())
+        m.music.choose(true)
+    }
+    let name: [u8; 8] = [0; 8]
+    let letters = std.bytes.of_str(options.music)
+    for i in 0..std.num.min(letters.len(), 8) { name[i] = letters[i] }
+    m.music.follow(w, .Start { name, loops: false }) catch { e => fail Error { message: "$e" } }
+    let out = std.bytes.Bytes.new()
+    let rest: u64 = 70
+    for _ in 0..LONGEST_RENDER {
+        if !m.music.plays() {
+            if rest == 0 { break }
+            rest -= 1
+        }
+        let sums = Vec.filled(2 * sound.PAIRS_PER_TIC, 0i32)
+        out.push_bytes(m.mix(mut sums))
+    }
+    out
+}

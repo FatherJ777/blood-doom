@@ -1,0 +1,59 @@
+namespace boom
+
+/// A tic of a slow wave, which goes on from the one before.
+priv fn wave_part(tic: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4 * PAIRS)
+    for i in 0..PAIRS {
+        let value = (std.f64.sin((tic * PAIRS + i).to_f64() / 20.0) * 8000.0).to_i32()
+        out.push_u16_le(value.to_u16())
+        out.push_u16_le((-value).to_u16())
+    }
+    out
+}
+
+test "at full speed the sound stays as it is" {
+    let (d, a, clock) = (Drag {}, new_app(default_settings()), new_flow(0))
+    let out = drag_sound(mut d, mut a, mut clock, [wave_part(0), wave_part(1)])
+    assert out.len() == 2 && out[1].len() == 4 * PAIRS
+    let same = wave_part(1)
+    for i in 0..2 * PAIRS { assert std.bytes.load_i16_le(out[1], 2 * i) == std.bytes.load_i16_le(same, 2 * i) }
+}
+
+test "slow motion plays every tic once, without a gap or a jump, and lasts as long as the real time" {
+    let (d, a, clock) = (Drag {}, new_app(default_settings()), new_flow(0))
+    let heard: Vec<i32> = []
+    let tics: u64 = 0
+    // The queue of the speaker starts with a tic.
+    for pairs in [wave_part(0)] { for i in 0..PAIRS { heard.push(std.bytes.load_i16_le(pairs, 4 * i).to_i32()) } }
+    tics += 1
+    for i in 1u64..=495 {
+        clock.slows = i > 33 && i <= 330
+        let made: Vec<std.bytes.Bytes> = []
+        for _ in 0..move_clock(mut clock, i * SECOND / 165) {
+            made.push(wave_part(tics))
+            tics += 1
+        }
+        for pairs in drag_sound(mut d, mut a, mut clock, move made) {
+            for k in 0..pairs.len() / 4 {
+                heard.push(std.bytes.load_i16_le(pairs, 4 * k).to_i32())
+                assert std.bytes.load_i16_le(pairs, 4 * k + 2).to_i32() == -heard[heard.len() - 1]
+            }
+        }
+    }
+    // Three seconds, and less than two tics more or less.
+    assert heard.len() > 3 * 44100 - 2 * PAIRS && heard.len() < 3 * 44100 + 2 * PAIRS
+    assert d.pace == 1.0 && d.rest.is_empty()
+    // At full speed the wave changes by 400 at most. The mixer of this test is silent, so what it adds as the slow
+    // motion starts is the only gap: its two ends jump, and it is short.
+    let jumps: u64 = 0
+    let silent: u64 = 0
+    for i in 1..heard.len() {
+        if (heard[i] - heard[i - 1]).abs() > 410 { jumps += 1 }
+        if heard[i] == 0 && heard[i - 1] == 0 { silent += 1 }
+    }
+    assert jumps <= 4 && silent < 2 * PAIRS
+    // In the middle it is five times as slow.
+    let slowest = 0
+    for i in 60000u64..70000 { slowest = std.num.max(slowest, (heard[i] - heard[i - 1]).abs()) }
+    assert slowest >= 75 && slowest <= 85
+}

@@ -1,0 +1,67 @@
+namespace boom
+
+test "a new key takes the place of the old one, and leaves the action that had it without one" {
+    let a = new_app(default_settings())
+    reset_keys(mut a)
+    assert a.menu.bindings[0].1 == "W" && a.menu.bindings[4].1 == "Left arrow" && a.menu.bindings[7].1 == "Space"
+    a.menu.binding = .Some(0)
+    bind(mut a, 0, .Letter('e'))
+    assert a.menu.bindings[0].1 == "E" && a.menu.binding is .None
+    press(mut a.controls, .Letter('w'))
+    assert command(mut a.controls, 0, 0).forward == 0
+    press(mut a.controls, .Letter('e'))
+    assert command(mut a.controls, 0, 0).forward == 25
+    bind(mut a, 1, .Letter('e'))
+    assert a.menu.bindings[0].1 == "-" && a.menu.bindings[1].1 == "E"
+    assert command(mut a.controls, 0, 0).forward == -25
+}
+
+test "escape and keys with a fixed use change no binding" {
+    let a = new_app(default_settings())
+    let before = a.settings.clone()
+    for key in [Key.Enter, .Digit(3), .Function(5), .Tab] {
+        a.menu.binding = .Some(0)
+        bind(mut a, 0, key)
+        assert a.menu.binding == .Some(0)
+    }
+    bind(mut a, 0, .Escape)
+    assert a.menu.binding is .None && a.settings.numbers == before.numbers
+}
+
+test "the options of the menus and the last settings are the same" {
+    assert Setting.Sprint.index() + ui.Menu.new().extras.len() == NUMBERS.len()
+    let a = new_app(default_settings())
+    for i in 0..a.menu.extras.len() { assert a.menu.extras[i] == NUMBERS[Setting.Sprint.index() + i].1 }
+}
+
+test "a stronger echo from an earlier version becomes the light one" {
+    let settings = read_settings(std.bytes.of_str("room_echo 2\n"))
+    let a = new_app(settings)
+    assert a.menu.extra(.Echo) == 1
+    a.menu.step_extra(.Echo, true)
+    assert a.menu.extra(.Echo) == 2
+    a.menu.step_extra(.Echo, true)
+    assert a.menu.extra(.Echo) == 0
+}
+
+test "only its own number in the file gives the heavy echo" {
+    for (number, value) in [(-1i32, 0i32), (0, 0), (1, 1), (2, 1), (3, 2), (4, 1)] {
+        let s = default_settings()
+        put_number(mut s, .Echo, number)
+        assert new_app(s).menu.extra(.Echo) == value
+    }
+}
+
+test "the key for the lighting changes it, but not while a code needs that letter" {
+    let a = new_app(default_settings())
+    a.title.on = false
+    assert lighting_key(mut a, .Letter('l')) && a.menu.has(.Lighting)
+    assert !lighting_key(mut a, .Letter('k')) && a.menu.has(.Lighting)
+    assert lighting_key(mut a, .Letter('l')) && !a.menu.has(.Lighting)
+    // As after "idc" of a code that goes on with "l".
+    for typed in mut a.cheats.typed { typed.count = 3 }
+    assert !lighting_key(mut a, .Letter('l')) && !a.menu.has(.Lighting)
+    a.cheats = Cheats {}
+    a.menu.show_main()
+    assert !lighting_key(mut a, .Letter('l'))
+}

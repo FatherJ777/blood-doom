@@ -1,0 +1,305 @@
+namespace boom
+
+// Racing a ghost: one level from its start with a pistol, while the player of another run shows in the picture. The
+// ghost is never in the game, so a race plays back exactly without it. Runs are demos of v1.9. See `docs/races.md`.
+
+/// The files of runs.
+priv const RUN_ENDING: str = ".lmp"
+/// How long the name of the ghost shows at the start of a race, and its time once it is through.
+priv const TELL_TICS: i32 = 140
+priv const DEMO_HEADER: u64 = 13
+/// What the names of files call the difficulties.
+priv const SKILL_CODES: [str; 5] = ["ITYTD", "HNTR", "HMP", "UV", "NM"]
+
+/// The race that runs.
+priv struct RaceRun {
+    priv on: bool = false
+    /// Which one it is.
+    priv map: MapNumber = MapNumber {}
+    priv skill: i32 = 4
+    /// The file of the ghost, or whether it is always the best run so far.
+    priv path: str = ""
+    priv best: bool = false
+    /// What it is called, and where it went.
+    priv name: str = ""
+    priv ghost: Option<Leg> = .None
+    /// The run so far as a demo without its end marker, and how many tics that has.
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tics: u64 = 0
+    /// What the mouse has turned beyond the whole 256ths of a turn that a demo holds. It counts for the next tic.
+    priv rest: i32 = 0
+    /// Why the run does not count, or nothing.
+    priv spoiled: str = ""
+    /// Whether the player has reached the exit, and what the picture says then.
+    priv done: bool = false
+    priv lines: Vec<str> = []
+}
+
+/// Whether a command of the race is still missing.
+priv fn in_race(r: RaceRun) -> bool { r.on && !r.done }
+
+/// Whether the race starts again: the player wants that after a death, or has seen the results.
+priv fn race_restarts(a: App, g: play.Game) -> bool { a.race.on && !a.title.on && (wants_level(a) || shows_level(a) && play.needs_restart(g)) }
+
+/// Takes the race that the menu shows.
+priv fn choose_race(mut a: App) {
+    let m: view ui.Race = a.menu.race
+    // Whoever has nobody to race yet races the first run that counts, once there is one.
+    let best = m.name() == ui.BEST || m.ghosts.len() <= 1
+    a.race = RaceRun { map: MapNumber { episode: m.episode, map: m.map }, skill: m.skill, path: m.path(), best }
+}
+
+/// Finds out where the ghost goes, just before a race starts.
+priv fn find_ghost(mut a: App, art: draw.Art, options: Options) needs { std.sys.Fs, std.sys.Stdio } {
+    let level = map_name(art.wad, a.race.map)
+    let path = a.race.path.clone()
+    if a.race.best { path = if best_run(a.race_folder, level, a.race.skill) is .Some((found, _)) { found } else { "" } }
+    a.race.ghost = .None
+    a.race.name = ""
+    if path == "" { return }
+    a.race.name = if a.race.best { "YOUR BEST" } else { std.text.ascii_upper_str(plain_name(if read_ghost(file_name(path), level) is .Some((label, _, _)) { label } else { leaf(path) })) }
+    let proved = try {
+        let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Error { message: "$path: $kind" } }
+        let demo = read_demo(leaf(path), data)?
+        let trouble = wrong_rules(data, demo_length(demo), art.tables.mark)
+        if trouble != "" { fail Error { message: "${a.race.name} $trouble" } }
+        prove(art, options, demo, true)?
+    }
+    match proved {
+        .Ok(p) if !p.legs.is_empty() && p.legs[0].level == level => a.race.ghost = .Some(p.legs[0].clone())
+        .Ok(_) => a.menu.tell("${a.race.name} is not a run of $level")
+        .Err(Error { message }) => a.menu.tell(message)
+    }
+}
+
+/// Starts the race, a new game on which nothing before has an influence.
+priv fn start_race(mut a: App, mut s: Screen, mut g: play.Game, art: draw.Art, options: Options, clock: u64) fails { Error } {
+    ask_for_sounds(mut a, art.wad, mut g, clock)?
+    if g.paused { a.sounds.pause_track(false) }
+    g = new_game(art, plain_options(options))?
+    g.skill = a.race.skill
+    a.title.on = false
+    a.title.picture = ""
+    let map = map_name(art.wad, a.race.map)
+    start_game(mut a, mut s, mut g, art, map, clock)?
+    a.race.on = true
+    a.race.done = false
+    a.race.lines = []
+    a.race.rest = 0
+    a.race.tics = 0
+    a.race.spoiled = if options.turbo != 100 { "TURBO" } else { "" }
+    a.race.bytes = play.demo_header(g, a.race.map.episode.to_u8(), a.race.map.map.to_u8(), [0, 0, 0])
+}
+
+/// The options of a game by the rules of 1993, with the same files.
+priv fn plain_options(options: Options) -> Options { Options { files: options.files.clone(), ultimate: options.ultimate } }
+
+/// Gives a command the turn that a demo can hold, and tells what is left of it for the next one.
+priv fn whole_turn(c: play.Command, rest: i32) -> (play.Command, i32) {
+    let wanted = c.turn.to_i32() + rest
+    let held = std.num.clamp((wanted + 128) >> 8, -128, 127)
+    let left = std.num.clamp(wanted - held * 256, -128, 128)
+    (play.Command { turn: (held * 256).to_i16(), ..c }, left)
+}
+
+/// Keeps the command of a tic that has run. A pause and a save are not part of the run.
+priv fn keep_command(mut r: RaceRun, c: play.Command, rest: i32) {
+    r.bytes.push_bytes(play.Command { buttons: if c.buttons >= 128 { 0 } else { c.buttons }, ..c }.bytes())
+    r.tics += 1
+    r.rest = rest
+}
+
+/// The level went back to an earlier tic. The run goes on from there, and the ghost follows, but it no longer counts.
+priv fn cut_race(mut r: RaceRun, g: play.Game) {
+    if !r.on { return }
+    r.spoiled = "IT WAS REWOUND"
+    r.tics = std.num.min(r.tics, std.num.max(g.level.time, 0).to_u64())
+    r.bytes.truncate(DEMO_HEADER + 4 * r.tics)
+    r.rest = 0
+}
+
+/// The player has reached the exit. Tells who won, and keeps the run if it is the best one.
+priv fn finish_race(mut a: App, g: play.Game, art: draw.Art, options: Options) needs { std.sys.Fs, std.sys.Stdio } {
+    let time = g.level.time
+    a.race.done = true
+    let lines: Vec<str> = ["YOUR TIME  ${time_text(time)}"]
+    if a.race.ghost is .Some(ghost) {
+        if ghost.time is .Some(other) {
+            lines.push("${a.race.name}  ${time_text(other)}")
+            lines.push(if time < other { "YOU WON BY ${gap_of(other - time)}" } else if time > other { "THE GHOST WON BY ${gap_of(time - other)}" } else { "A TIE, TO THE TIC" })
+        } else { lines.push("${a.race.name} NEVER REACHES THE EXIT") }
+    }
+    if a.race.spoiled != "" {
+        lines.push("THIS RUN DOES NOT COUNT: ${a.race.spoiled}")
+    } else {
+        let before = best_run(a.race_folder, g.level.name, a.race.skill)
+        if before is .Some((_, best)) && best <= time {
+            if !a.race.best { lines.push("YOUR BEST IS ${time_text(best)}") }
+        } else {
+            lines.push(if keep_run(a, g, art, options) { "YOUR NEW BEST RUN. EXPORT IT IN THE MENU" } else { "THE RUN COULD NOT BE KEPT" })
+        }
+    }
+    a.race.lines = move lines
+}
+
+priv fn gap_of(tics: i32) -> str { "${tics * 100 / 35 / 100}.${two(tics * 100 / 35 % 100)}" }
+
+/// Writes the run into a file, if it ends the same way once more. No other file is ever changed.
+priv fn keep_run(a: App, g: play.Game, art: draw.Art, options: Options) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = a.race.bytes.clone()
+    bytes.push_byte(play.LAST_BYTE)
+    let data = bytes.into_vec()
+    let folder = own_folder(a.race_folder)
+    let name = run_name(g.level.name, a.race.skill, g.level.time)
+    try {
+        let p = prove(art, options, read_demo(name, data)?, true)?
+        if p.legs.is_empty() || p.legs[0].time != .Some(g.level.time) || p.legs[0].level != g.level.name { fail Error { message: "$name does not play back as it was" } }
+        std.sys.Fs.make_dir_all(folder[..folder.len() - 1].clone())?
+        std.sys.Fs.write("$folder$name", labelled(data, options, g.doom2, g.ultimate, g.tables.mark))?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("boom: $path: $kind, so the run is not kept")
+            false
+        }
+        Error { message } => {
+            std.sys.Stdio.eprintln("boom: $message, so the run is not kept")
+            false
+        }
+    }
+}
+
+/// The name of the file of a run, such as `E1M1-UV-0m23s14.lmp`.
+priv fn run_name(level: str, skill: i32, tics: i32) -> str {
+    let hundredths = tics * 100 / 35
+    "${run_start(level, skill)}${hundredths / 6000}m${two(hundredths / 100 % 60)}s${two(hundredths % 100)}$RUN_ENDING"
+}
+
+priv fn run_start(level: str, skill: i32) -> str { "$level-${SKILL_CODES[(skill - 1).to_u64()]}-" }
+
+/// The tics that the name of a run of a level tells, or none if it is another file. Different tics never have the
+/// same hundredths.
+priv fn tics_of_run(name: str, level: str, skill: i32) -> Option<i32> {
+    let start = run_start(level, skill)
+    if !name.starts_with(start) || !name.ends_with(RUN_ENDING) { return .None }
+    let words = name[start.len()..name.len() - RUN_ENDING.len()].clone().replace("s", "m").split("m")
+    if words.len() != 3 { return .None }
+    let numbers: Vec<i32> = []
+    for word in words {
+        if word == "" || word.len() > 4 || !std.bytes.of_str(word).all({ c => c >= '0' && c <= '9' }) { return .None }
+        numbers.push(leading_number(word))
+    }
+    let tics = (((numbers[0] * 60 + numbers[1]) * 100 + numbers[2]) * 35 + 99) / 100
+    // Whoever changes a name by hand gets no other time.
+    if run_name(level, skill, tics) == name { .Some(tics) } else { .None }
+}
+
+/// Where the runs of the player are, and those of others.
+priv fn own_folder(folder: str) -> str { "${folder}my-runs/" }
+priv fn ghost_folder(folder: str) -> str { "${folder}ghosts/" }
+
+/// The fastest run of the player in a level, with its tics.
+priv fn best_run(folder: str, level: str, skill: i32) -> Option<(str, i32)> needs { std.sys.Fs } {
+    let out: Option<(str, i32)> = .None
+    for name in run_files(own_folder(folder)) {
+        let .Some(tics) = tics_of_run(name, level, skill) else { continue }
+        if out is .Some((_, best)) && best <= tics { continue }
+        out = .Some(("${own_folder(folder)}$name", tics))
+    }
+    out
+}
+
+/// The demos in a folder, by their names.
+priv fn run_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { return [] }
+    let out: Vec<str> = []
+    for entry in entries { if entry.kind != .Dir && std.text.ascii_lower_str(entry.name).ends_with(RUN_ENDING) { out.push(entry.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// Letters that the menus have.
+priv fn plain_name(name: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(name) { out.push(std.text.from_scalar(if c > ' ' && c < 127 { c.to_u32() } else { ' ' })) }
+    out
+}
+
+/// Tells the menu whom one can race in the level that it shows: the best run, and those of others from the fastest on.
+priv fn list_ghosts(mut m: ui.Menu, w: wad.Wad, g: play.Game, folder: str) needs { std.sys.Fs } {
+    let at = MapNumber { episode: m.race.episode, map: m.race.map }
+    let level = map_name(w, at)
+    let ghosts: Vec<ui.Ghost> = []
+    m.race.own = ""
+    if best_run(folder, level, m.race.skill) is .Some((_, tics)) {
+        m.race.own = time_text(tics)
+        ghosts.push(ui.Ghost { label: ui.BEST, value: time_text(tics), hint: "BEAT IT, AND THE NEW ONE IS KEPT." })
+    }
+    let others: Vec<(i32, ui.Ghost)> = []
+    for name in run_files(ghost_folder(folder)) {
+        let path = "${ghost_folder(folder)}$name"
+        if read_ghost(name, level) is .Some((label, skill, tics)) {
+            others.push((tics, ui.Ghost { label: plain_name(label), value: time_text(tics), hint: "${std.text.ascii_upper_str(ui.skill_name(skill))}.", path }))
+            continue
+        }
+        if name.starts_with("E") && name.len() > 5 && name.byte(4) == '-' || name.starts_with("MAP") && name.len() > 6 && name.byte(5) == '-' { continue }
+        // One that somebody has put there by hand.
+        let .Ok(data) = try std.sys.Fs.read(path) else { continue }
+        let .Ok(demo) = try read_demo(name, data) else { continue }
+        if demo.players.len() != 1 || map_name(w, limited(w, g, demo_map(demo))) != level { continue }
+        let tics = demo.commands.len().to_i32()
+        others.push((tics, ui.Ghost { label: plain_name(leaf(name)), hint: "${std.text.ascii_upper_str(ui.skill_name(demo.skill.to_i32() + 1))}. ${time_text(tics)} LONG.", path }))
+    }
+    others.sort_by { x, y => x.0.cmp(y.0) }
+    for (_, ghost) in others { ghosts.push(ghost.clone()) }
+    let hint = if ghosts.is_empty() { "FINISH ONCE, AND NEXT TIME YOU RACE THAT RUN." } else { "ONLY YOU AND THE CLOCK." }
+    ghosts.push(ui.Ghost { label: ui.NOBODY, hint })
+    m.race.list_ghosts(ghosts)
+}
+
+/// Where the ghost is at a `part` of the way from an earlier or later tic, or none if it is not in the level.
+priv fn phantom(a: App, g: play.Game, from: i32, part: i64) -> Option<draw.Phantom> {
+    if !in_race(a.race) || a.title.on || !shows_level(a) { return .None }
+    let .Some(ghost) = a.race.ghost else { return .None }
+    let time = g.level.time
+    if time < 0 || time.to_u64() >= ghost.spots.len() || ghost.time is .Some(end) && time >= end { return .None }
+    let now = ghost.spots[time.to_u64()]
+    let .Some(state) = now.state else { return .None }
+    let before = if from >= 0 && from.to_u64() < ghost.spots.len() { ghost.spots[from.to_u64()] } else { now }
+    let snap = SNAP * std.num.max((time - from).abs().to_i64(), 1)
+    if !is_near(before.x, now.x, snap) || !is_near(before.y, now.y, snap) { before = now }
+    .Some(draw.Phantom { x: part_way(before.x, now.x, part), y: part_way(before.y, now.y, part), z: part_way(before.z, now.z, part), angle: now.angle, state })
+}
+
+/// What the race has to say now: whom one races, that the ghost is through, or the results.
+priv fn race_lines(a: App, g: play.Game) -> Vec<str> {
+    if a.race.done { return a.race.lines.clone() }
+    let .Some(ghost) = a.race.ghost else { return if g.level.time < TELL_TICS { ["RACE TO THE EXIT"] } else { [] } }
+    if g.level.time < TELL_TICS { return ["RACING ${a.race.name}${if ghost.time is .Some(time) { "  ${time_text(time)}" } else { "" }}"] }
+    if ghost.time is .Some(end) && g.level.time >= end && g.level.time < end + TELL_TICS { return ["THE GHOST IS THROUGH  ${time_text(end)}"] }
+    []
+}
+
+/// Writes that over the picture.
+priv fn add_race(mut page: Vec<u8>, a: App, s: Screen, g: play.Game, w: wad.Wad) {
+    if !a.race.on || a.title.on || a.menu.open { return }
+    if a.intermission.on {
+        let again = std.text.ascii_upper_str(if a.menu.bindings.get_cloned(USE_ROW) is .Some((_, key)) { key } else { "" })
+        write_line(mut page, s, w, if a.rewind.by_pad { "${ui.button(.South, a.menu.playstation)}: RACE AGAIN   ${ui.button(.Menu, a.menu.playstation)}: LEAVE THE RACE" } else { "$again: RACE AGAIN   ESC: LEAVE THE RACE" }, 191)
+        if !a.intermission.shows_results() { return }
+    }
+    // The results of the level leave this room.
+    let row: u64 = if shows_level(a) { 21 } else { 114 }
+    for text in race_lines(a, g) {
+        write_line(mut page, s, w, text, row)
+        row += 10
+    }
+}
+
+/// Writes a line in the middle. Without the letters there is nothing to show, and nothing else depends on it.
+priv fn write_line(mut page: Vec<u8>, s: Screen, w: wad.Wad, text: str, row: u64) {
+    let _ = try {
+        let half = std.num.min(ui.text_width(s.letters, w, text)?, draw.PAGE_WIDTH) / 2
+        s.letters.draw_stats(mut page, w, [(text.clone(), true)], draw.PAGE_WIDTH / 2 - half, row)?
+    }
+}

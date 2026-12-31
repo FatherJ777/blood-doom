@@ -1,0 +1,11 @@
+Package {
+    name: "boom"
+    entry: "boom.main"
+    ffi: Ffi {
+        symbols: ["SDL_*", "@indirect", "GetAsyncKeyState", "GetCursorPos", "GetWindowLongA", "SetWindowPos", "LockSetForegroundWindow", "GetForegroundWindow", "GetWindowRect", "IsWindowVisible", "GetWindowThreadProcessId", "OpenProcess", "QueryFullProcessImageNameA", "CloseHandle", "GetLocalTime"]
+        linux: Link { libs: ["SDL2"] }
+        macos: Link { libs: ["SDL2"], ld_flags: ["-L/opt/homebrew/lib"] }
+        windows: Link { libs: ["SDL2", "user32"], lib_dirs: [".deps/sdl2"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+    windows: Windows { icon: "windows/icon.ico", product: "Blood Doom", description: "Blood Doom" }
+}

@@ -1,0 +1,158 @@
+namespace boom
+
+test "the key to rewind counts in a level only, and not while a code needs that letter" {
+    let a = new_app(default_settings())
+    assert a.menu.has(.Rewind) && a.menu.bindings[REWIND_ROW].1 == "R"
+    a.title.on = true
+    assert !rewind_key(mut a, .Letter('r'), true)
+    a.title.on = false
+    assert !rewind_key(mut a, .Letter('e'), true) && !a.rewind.key
+    assert rewind_key(mut a, .Letter('r'), true) && a.rewind.key
+    // Letting go counts under a menu too.
+    a.menu.show_main()
+    assert rewind_key(mut a, .Letter('r'), false) && !a.rewind.key
+    assert !rewind_key(mut a, .Letter('r'), true)
+    a.menu.close()
+    for typed in mut a.cheats.typed { typed.count = 3 }
+    for at in 0..CODES.len() { if CODES[at].0.len() > 3 && CODES[at].0.byte(3) == 'r' { assert !rewind_key(mut a, .Letter('r'), true) } }
+    a.cheats = Cheats {}
+    a.menu.set_extra(.Rewind, 0)
+    assert !rewind_key(mut a, .Letter('r'), true)
+}
+
+test "a short press does not go back, and neither does a run without a past" {
+    let a = new_app(default_settings())
+    a.title.on = false
+    a.rewind.allowed = true
+    a.rewind.key = true
+    let g = play.Game {}
+    for _ in 0..20 { assert !wants_back(mut a, g) }
+    let _ = provide { std.tasks.PoolTasks } { a.rewind.moments.keep(mut g, 10, std.u64.MAX) }
+    for _ in 0..HOLD_TICS { assert !wants_back(mut a, g) }
+    assert wants_back(mut a, g)
+    a.rewind.allowed = false
+    assert !wants_back(mut a, g) && a.rewind.held == 0
+}
+
+test "a save tells whether it was rewound, and keeps its rules" {
+    let plain = save_file("A", wad.Wad.new(), play.Game {}, []).into_vec()
+    assert saved_rewinds(plain) == (false, false)
+    for (level, game) in [(false, false), (false, true), (true, true)] {
+        let data = plain.clone()
+        for byte in rules_tail(Extras { fast: true }, level, game).into_vec() { data.push(byte) }
+        assert saved_rewinds(data) == (level, game)
+        let rules = saved_rules(data)
+        assert rules.fast && !rules.respawn && !rules.nomonsters
+    }
+}
+
+test "a replay tells how often it was rewound, and one from before counts as never" {
+    let .Some((r, _)) = read_replay(replay_file(Replay { rewinds: 3 })) else { fail std.NotFound {} }
+    assert r.rewinds == 3
+    let .Some((old, _)) = read_replay(text_bytes("$REPLAY_MARK 3 0 0 0 1 1 7 5 120 9 77\n")) else { fail std.NotFound {} }
+    assert old.rewinds == 0 && old.sum == 77
+}
+
+test "while the game stands still, keys answer, and those that move the player are kept for later" {
+    let a = new_app(default_settings())
+    reset_keys(mut a)
+    a.title.on = false
+    assert !answer_key(mut a, .Letter('e'), false)
+    a.rewind.on = true
+    assert answer_key(mut a, .Letter('e'), true) && a.rewind.answer is .None
+    assert answer_key(mut a, .Letter('w'), false) && a.rewind.answer is .None
+    assert command(mut a.controls, 0, 0).forward == 25
+    assert answer_key(mut a, .Function(2), false) && a.rewind.answer is .None && !a.menu.open
+    assert answer_key(mut a, .Letter('e'), false) && a.rewind.answer == .Some(.Resume)
+    assert answer_key(mut a, .Escape, false) && a.rewind.answer == .Some(.Cancel)
+    // Whoever rewinds with E goes on with Enter.
+    a.menu.binding = .Some(REWIND_ROW)
+    bind(mut a, REWIND_ROW, .Letter('e'))
+    assert resume_key(a) == .Enter
+}
+
+test "only going on from an earlier moment makes a rewound run" {
+    let a = new_app(default_settings())
+    a.replay.bytes.push_str("abcdef")
+    a.replay.tics = 6
+    let g = play.Game {}
+    let _ = provide { std.tasks.PoolTasks } { a.rewind.moments.keep(mut g, 10, std.u64.MAX) }
+    a.rewind.on = true
+    settle(mut a, g)
+    assert is_clean_level(a) && is_clean_game(a) && a.replay.bytes.len() == 6
+}
+
+test "the key that goes forward again counts only while the game stands still" {
+    let a = new_app(default_settings())
+    a.title.on = false
+    assert forward_key(a) == .Letter('t')
+    assert !scrub_key(mut a, .Letter('t'), true) && !a.rewind.ahead_key
+    a.rewind.on = true
+    assert !scrub_key(mut a, .Letter('w'), true)
+    assert scrub_key(mut a, .Letter('t'), true) && a.rewind.ahead_key
+    let g = play.Game {}
+    assert wants_back(mut a, g) && a.rewind.ahead == 1
+    assert scrub_key(mut a, .Letter('t'), false) && wants_back(mut a, g) && a.rewind.ahead == 0
+    assert answer_button(mut a, PAD_X) && a.rewind.ahead_button && a.rewind.answer is .None
+    // Going on lets go of it.
+    settle(mut a, g)
+    assert !a.rewind.ahead_button && !wants_back(mut a, g)
+    // Whoever rewinds with T goes forward with R.
+    a.menu.binding = .Some(REWIND_ROW)
+    bind(mut a, REWIND_ROW, .Letter('t'))
+    assert forward_key(a) == .Letter('r')
+}
+
+test "going forward to where it began leaves a clean run, and stopping before that does not" {
+    for all in [true, false] {
+        let a = new_app(default_settings())
+        let g = play.Game {}
+        for time in 0i32..4 {
+            g.level.time = time * MOMENT_TICS
+            let _ = provide { std.tasks.PoolTasks } { a.rewind.moments.keep(mut g, 10, std.u64.MAX) }
+            a.rewind.beside.push_back(Beside { run: a.run.clone(), seen: [], recorded: false, tics: 0, bytes: 0, last: a.replay.last, after: 0 })
+        }
+        a.rewind.on = true
+        for _ in 0..3 {
+            assert a.rewind.moments.back()
+            if a.rewind.beside.pop_back() is .Some(b) { a.rewind.beside_ahead.push(move b) }
+        }
+        let steps: u64 = if all { 3 } else { 2 }
+        for _ in 0..steps {
+            assert a.rewind.moments.forward()
+            let next: Option<Beside> = try { .Some(a.rewind.beside_ahead.pop()?) } catch { _ => .None }
+            if next is .Some(b) { a.rewind.beside.push_back(move b) }
+        }
+        settle(mut a, g)
+        assert is_clean_level(a) == all
+    }
+}
+
+test "after a death it offers to restart, and to rewind if that is on, with the names of the device in use" {
+    let a = new_app(default_settings())
+    a.title.on = false
+    a.rewind.allowed = true
+    let g = play.Game {}
+    let _ = provide { std.tasks.PoolTasks } { a.rewind.moments.keep(mut g, 10, std.u64.MAX) }
+    g.players[g.viewpoint].state = .Alive
+    assert death_lines(a, g).is_empty()
+    g.players[g.viewpoint].state = .Dead
+    let use = std.text.ascii_upper_str(a.menu.bindings[USE_ROW].1)
+    assert death_lines(a, g) == ["$use TO RESTART", "HOLD R TO REWIND"]
+    a.rewind.by_pad = true
+    for playstation in [false, true] {
+        a.menu.playstation = playstation
+        assert death_lines(a, g) == ["${ui.button(.South, playstation)} TO RESTART", "HOLD ${ui.button(.East, playstation)} TO REWIND"]
+    }
+    a.rewind.by_pad = false
+    a.menu.set_extra(.Rewind, 0)
+    assert death_lines(a, g) == ["$use TO RESTART"]
+    // Horde mode says itself how to play again.
+    a.menu.horde = true
+    assert death_lines(a, g).is_empty()
+    a.menu.set_extra(.Rewind, 1)
+    assert death_lines(a, g) == ["HOLD R TO REWIND"]
+    // Demos and replays offer nothing.
+    a.rewind.allowed = false
+    assert death_lines(a, g).is_empty()
+}

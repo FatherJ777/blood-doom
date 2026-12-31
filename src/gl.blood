@@ -1,0 +1,257 @@
+namespace sdl
+
+// OpenGL 3.3, which paints the 3D view on the graphics card if the player wants that. SDL finds its functions when the
+// game starts, so no further library is needed. src/draw/card.blood says what is painted.
+
+/// The functions, each at the address that comes first.
+pub extern service Calls {
+    @indirect fn one(at: u64, a: u32) -> ()
+    @indirect fn two(at: u64, a: u32, b: u32) -> ()
+    @indirect fn made(at: u64, a: u32) -> u32
+    @indirect fn made_plain(at: u64) -> u32
+    @indirect fn plain(at: u64) -> ()
+    @indirect fn names(at: u64, count: i32, @ptr mut names: [u32]) -> ()
+    @indirect fn drop(at: u64, count: i32, @ptr names: [u32]) -> ()
+    @indirect fn number(at: u64, name: u32, @ptr mut out: [i32]) -> ()
+    @indirect fn asked(at: u64, one: u32, name: u32, @ptr mut out: [i32]) -> ()
+    @indirect fn source(at: u64, shader: u32, count: i32, @ptr texts: [u64], lengths: Option<std.ffi.Ptr<u8>>) -> ()
+    @indirect fn log(at: u64, one: u32, size: i32, length: Option<std.ffi.MutPtr<u8>>, @ptr mut out: [u8]) -> ()
+    @indirect fn place(at: u64, program: u32, name: std.ffi.CStr) -> i32
+    @indirect fn output(at: u64, program: u32, colour: u32, index: u32, name: std.ffi.CStr) -> ()
+    @indirect fn whole(at: u64, place: i32, value: i32) -> ()
+    @indirect fn parts(at: u64, place: i32, count: i32, @ptr values: [f32]) -> ()
+    @indirect fn room(at: u64, target: u32, size: u64, data: u64, usage: u32) -> ()
+    @indirect fn fill(at: u64, target: u32, from: u64, size: u64, @ptr data: [u8]) -> ()
+    @indirect fn fill_words(at: u64, target: u32, from: u64, size: u64, @ptr data: [u32]) -> ()
+    @indirect fn fill_floats(at: u64, target: u32, from: u64, size: u64, @ptr data: [f32]) -> ()
+    @indirect fn three(at: u64, a: u32, b: u32, c: u32) -> ()
+    @indirect fn image(at: u64, target: u32, level: i32, inside: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, data: u64) -> ()
+    @indirect fn image_bytes(at: u64, target: u32, level: i32, inside: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, @ptr data: [u8]) -> ()
+    @indirect fn image_part(at: u64, target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr data: [u32]) -> ()
+    @indirect fn keep(at: u64, target: u32, level: i32, to_x: i32, to_y: i32, x: i32, y: i32, w: i32, h: i32) -> ()
+    @indirect fn read(at: u64, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr mut out: [u32]) -> ()
+    @indirect fn attach(at: u64, target: u32, to: u32, kind: u32, texture: u32, level: i32) -> ()
+    @indirect fn words(at: u64, index: u32, size: i32, kind: u32, stride: i32, from: u64) -> ()
+    @indirect fn area(at: u64, x: i32, y: i32, w: i32, h: i32) -> ()
+    @indirect fn colour(at: u64, red: f32, green: f32, blue: f32, alpha: f32) -> ()
+    @indirect fn draw(at: u64, kind: u32, first: i32, count: i32, times: i32) -> ()
+}
+
+/// The names of all functions that the game uses, in the order of `Gl.at`.
+priv const NAMES: [std.ffi.CStr; 45] = [
+    c"glGetString", c"glGetError", c"glGetIntegerv", c"glEnable", c"glDisable", c"glBlendFunc", c"glFinish", c"glFlush", c"glClear"
+    c"glClearColor", c"glViewport", c"glScissor", c"glPixelStorei", c"glGenTextures", c"glDeleteTextures", c"glBindTexture"
+    c"glTexParameteri", c"glTexImage2D", c"glTexSubImage2D", c"glCopyTexSubImage2D", c"glReadPixels", c"glActiveTexture"
+    c"glGenBuffers", c"glBindBuffer", c"glBufferData", c"glBufferSubData", c"glTexBuffer", c"glGenVertexArrays"
+    c"glBindVertexArray", c"glEnableVertexAttribArray", c"glDisableVertexAttribArray", c"glVertexAttribIPointer"
+    c"glVertexAttribDivisor", c"glDrawArraysInstanced", c"glGenFramebuffers", c"glBindFramebuffer", c"glFramebufferTexture2D"
+    c"glCreateShader", c"glShaderSource", c"glCompileShader", c"glCreateProgram", c"glAttachShader", c"glLinkProgram"
+    c"glUseProgram", c"glCheckFramebufferStatus"
+]
+priv const MORE_NAMES: [std.ffi.CStr; 9] = [
+    c"glGetShaderiv", c"glGetProgramiv", c"glGetShaderInfoLog", c"glGetProgramInfoLog", c"glGetUniformLocation", c"glUniform1i"
+    c"glUniform1fv", c"glBindFragDataLocationIndexed", c"glDeleteFramebuffers"
+]
+
+/// The addresses of the functions for the window that is open.
+pub struct Gl { priv at: Vec<u64> = [] }
+
+/// Finds all functions, or nothing if one is missing.
+priv fn find_gl() -> Option<Gl> needs { Sdl } {
+    let at: Vec<u64> = []
+    for name in NAMES { at.push(Sdl.gl_address(name)) }
+    for name in MORE_NAMES { at.push(Sdl.gl_address(name)) }
+    if at.contains(0u64) { return .None }
+    .Some(Gl { at })
+}
+
+pub const BUFFER_TEXTURE: u32 = 0x8c2a
+pub const VERTICES: u32 = 0x8892
+pub const PICTURE: u32 = 0x0de1
+pub const BYTES: u32 = 0x8232
+pub const WORDS: u32 = 0x8236
+pub const FOUR_WORDS: u32 = 0x8d70
+pub const TWO_WORDS: u32 = 0x823c
+pub const FLOATS: u32 = 0x822e
+pub const FOUR_FLOATS: u32 = 0x8814
+priv const STREAM: u32 = 0x88e0
+priv const BGRA: u32 = 0x80e1
+priv const WHOLE_PIXELS: u32 = 0x8367
+
+/// The number of an error since the last time, or 0.
+pub fn Gl.error(g: Gl) -> u32 needs { Calls } { Calls.made_plain(g.at[1]) }
+
+pub fn Gl.limit(g: Gl, name: u32) -> i32 needs { Calls } {
+    let out: [i32; 4] = [0; 4]
+    Calls.number(g.at[2], name, mut out)
+    out[0]
+}
+
+pub fn Gl.switch(g: Gl, what: u32, on: bool) needs { Calls } { Calls.one(g.at[if on { 3 } else { 4 }], what) }
+
+pub fn Gl.blend(g: Gl, new: u32, old: u32) needs { Calls } { Calls.two(g.at[5], new, old) }
+
+pub fn Gl.finish(g: Gl) needs { Calls } { Calls.plain(g.at[6]) }
+
+/// Makes all black.
+pub fn Gl.clear(g: Gl) needs { Calls } {
+    Calls.colour(g.at[9], 0.0, 0.0, 0.0, 1.0)
+    Calls.one(g.at[8], 0x4000)
+}
+
+pub fn Gl.viewport(g: Gl, x: i32, y: i32, w: i32, h: i32) needs { Calls } { Calls.area(g.at[10], x, y, w, h) }
+
+pub fn Gl.scissor(g: Gl, x: i32, y: i32, w: i32, h: i32) needs { Calls } { Calls.area(g.at[11], x, y, w, h) }
+
+pub fn Gl.new_texture(g: Gl) -> u32 needs { Calls } {
+    let out: [u32; 1] = [0]
+    Calls.names(g.at[13], 1, mut out)
+    out[0]
+}
+
+pub fn Gl.drop_texture(g: Gl, texture: u32) needs { Calls } { Calls.drop(g.at[14], 1, [texture]) }
+
+/// Puts a texture where the shaders look for number `unit`.
+pub fn Gl.bind(g: Gl, unit: u32, kind: u32, texture: u32) needs { Calls } {
+    Calls.one(g.at[21], 0x84c0 + unit)
+    Calls.two(g.at[15], kind, texture)
+}
+
+/// Makes room for a picture of this size in the bound texture, which is smooth between its pixels or not.
+pub fn Gl.make_picture(g: Gl, w: i32, h: i32, smooth: bool) needs { Calls } {
+    g.set_edges(smooth)
+    Calls.image(g.at[17], PICTURE, 0, 0x8058, w, h, 0, BGRA, WHOLE_PIXELS, 0)
+}
+
+priv fn Gl.set_edges(g: Gl, smooth: bool) needs { Calls } {
+    let way: u32 = if smooth { 0x2601 } else { 0x2600 }
+    for (name, value) in [(0x2801u32, way), (0x2800, way), (0x2802, 0x812f), (0x2803, 0x812f)] { Calls.three(g.at[16], PICTURE, name, value) }
+}
+
+/// Fills the bound texture with two bytes for each pixel.
+pub fn Gl.fill_pairs(g: Gl, w: i32, h: i32, data: Vec<u8>) needs { Calls } {
+    g.set_edges(true)
+    Calls.two(g.at[12], 0x0cf5, 1)
+    Calls.two(g.at[12], 0x0cf2, 0)
+    Calls.image_bytes(g.at[17], PICTURE, 0, 0x822b, w, h, 0, 0x8227, 0x1401, data)
+}
+
+/// Fills some rows of the bound texture, whose pixels start `stride` after each other.
+pub fn Gl.fill_rows(g: Gl, top: i32, w: i32, h: i32, stride: i32, pixels: [u32]) needs { Calls } {
+    Calls.two(g.at[12], 0x0cf5, 4)
+    Calls.two(g.at[12], 0x0cf2, stride.to_u32())
+    Calls.image_part(g.at[18], PICTURE, 0, 0, top, w, h, BGRA, WHOLE_PIXELS, pixels)
+}
+
+/// Copies what has been painted so far in a part of the picture to the same place in the bound texture.
+pub fn Gl.keep(g: Gl, x: i32, y: i32, w: i32, h: i32) needs { Calls } { Calls.keep(g.at[19], PICTURE, 0, x, y, x, y, w, h) }
+
+/// Takes back what has been painted.
+pub fn Gl.read(g: Gl, w: i32, h: i32, stride: i32, mut out: Vec<u32>) needs { Calls } {
+    Calls.two(g.at[12], 0x0d02, stride.to_u32())
+    Calls.read(g.at[20], 0, 0, w, h, BGRA, WHOLE_PIXELS, mut out)
+}
+
+pub fn Gl.new_buffer(g: Gl) -> u32 needs { Calls } {
+    let out: [u32; 1] = [0]
+    Calls.names(g.at[22], 1, mut out)
+    out[0]
+}
+
+/// Makes new room for so many bytes in a buffer. What the card still paints from it stays where it was.
+pub fn Gl.make_room(g: Gl, kind: u32, buffer: u32, size: u64) needs { Calls } {
+    Calls.two(g.at[23], kind, buffer)
+    Calls.room(g.at[24], kind, std.num.max(size, 16), 0, STREAM)
+}
+
+pub fn Gl.use_buffer(g: Gl, kind: u32, buffer: u32) needs { Calls } { Calls.two(g.at[23], kind, buffer) }
+
+/// Fills the buffer in use from a place on.
+pub fn Gl.put_bytes(g: Gl, kind: u32, from: u64, data: [u8]) needs { Calls } { if data.len() > 0 { Calls.fill(g.at[25], kind, from, data.len(), data) } }
+
+pub fn Gl.put_words(g: Gl, kind: u32, from: u64, data: [u32]) needs { Calls } { if data.len() > 0 { Calls.fill_words(g.at[25], kind, from, data.len() * 4, data) } }
+
+pub fn Gl.put_floats(g: Gl, kind: u32, from: u64, data: [f32]) needs { Calls } { if data.len() > 0 { Calls.fill_floats(g.at[25], kind, from, data.len() * 4, data) } }
+
+/// The address of `glBufferSubData`, for data of other kinds.
+pub fn Gl.putter(g: Gl) -> u64 { g.at[25] }
+
+/// Lets the bound texture show a buffer as a long list.
+pub fn Gl.list(g: Gl, format: u32, buffer: u32) needs { Calls } { Calls.three(g.at[26], BUFFER_TEXTURE, format, buffer) }
+
+pub fn Gl.new_layout(g: Gl) -> u32 needs { Calls } {
+    let out: [u32; 1] = [0]
+    Calls.names(g.at[27], 1, mut out)
+    out[0]
+}
+
+pub fn Gl.use_layout(g: Gl, layout: u32) needs { Calls } { Calls.one(g.at[28], layout) }
+
+/// Says where input `index` of a shader has its `size` numbers in the buffer in use. Each piece has its own.
+pub fn Gl.input(g: Gl, index: u32, size: i32, stride: i32, from: u64) needs { Calls } {
+    Calls.one(g.at[29], index)
+    Calls.words(g.at[31], index, size, 0x1405, stride, from)
+    Calls.two(g.at[32], index, 1)
+}
+
+pub fn Gl.no_input(g: Gl, index: u32) needs { Calls } { Calls.one(g.at[30], index) }
+
+/// Draws so many rectangles, or one triangle over everything.
+pub fn Gl.draw(g: Gl, count: u64) needs { Calls } { if count > 0 { Calls.draw(g.at[33], 5, 0, 4, count.to_i32()) } }
+
+pub fn Gl.draw_all(g: Gl) needs { Calls } { Calls.draw(g.at[33], 4, 0, 3, 1) }
+
+/// Makes a target to paint on, or 0 if the card cannot.
+pub fn Gl.new_target(g: Gl, texture: u32) -> u32 needs { Calls } {
+    let out: [u32; 1] = [0]
+    Calls.names(g.at[34], 1, mut out)
+    g.use_target(out[0])
+    Calls.attach(g.at[36], 0x8d40, 0x8ce0, PICTURE, texture, 0)
+    if Calls.made(g.at[44], 0x8d40) == 0x8cd5 { out[0] } else { 0 }
+}
+
+pub fn Gl.drop_target(g: Gl, target: u32) needs { Calls } { Calls.drop(g.at[53], 1, [target]) }
+
+/// Paints on a target from now on, or on the window for 0.
+pub fn Gl.use_target(g: Gl, target: u32) needs { Calls } { Calls.two(g.at[35], 0x8d40, target) }
+
+/// Makes a program of two shaders.
+pub fn Gl.program(g: Gl, vertex: str, fragment: str) -> u32 needs { Calls, Sdl } fails { Error } {
+    let program = Calls.made_plain(g.at[40])
+    for kind in [0x8b31u32, 0x8b30] {
+        let text: view str = if kind == 0x8b31 { vertex } else { fragment }
+        let shader = Calls.made(g.at[37], kind)
+        provide { std.mem.Arena } {
+            let whole = std.ffi.CStr.from_str(text) catch { _ => c"" }
+            Calls.source(g.at[38], shader, 1, [whole.as_ptr()], .None)
+        }
+        Calls.one(g.at[39], shader)
+        g.check(45, 47, shader, 0x8b81)?
+        Calls.two(g.at[41], program, shader)
+    }
+    Calls.output(g.at[52], program, 0, 0, c"shown")
+    Calls.output(g.at[52], program, 0, 1, c"left")
+    Calls.one(g.at[42], program)
+    g.check(46, 48, program, 0x8b82)?
+    Calls.one(g.at[43], program)
+    program
+}
+
+priv fn Gl.check(g: Gl, ask: u64, log: u64, one: u32, name: u32) needs { Calls } fails { Error } {
+    let good: [i32; 1] = [0]
+    Calls.asked(g.at[ask], one, name, mut good)
+    if good[0] != 0 { return }
+    let out: Vec<u8> = Vec.filled(2000, 0u8)
+    Calls.log(g.at[log], one, 2000, .None, mut out)
+    let end: u64 = 0
+    while end < 1999 && out[end] != 0 { end += 1 }
+    fail Error { message: "shader: ${std.text.from_utf8_lossy(out[0..end])}" }
+}
+
+pub fn Gl.use_program(g: Gl, program: u32) needs { Calls } { Calls.one(g.at[43], program) }
+
+pub fn Gl.find(g: Gl, program: u32, name: std.ffi.CStr) -> i32 needs { Calls } { Calls.place(g.at[49], program, name) }
+
+pub fn Gl.set(g: Gl, place: i32, value: i32) needs { Calls } { Calls.whole(g.at[50], place, value) }
+
+pub fn Gl.set_parts(g: Gl, place: i32, values: [f32]) needs { Calls } { Calls.parts(g.at[51], place, values.len().to_i32(), values) }

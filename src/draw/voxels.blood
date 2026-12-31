@@ -1,0 +1,369 @@
+namespace draw
+
+// Voxel models in place of sprites, in the KVX format that voxel packs for other engines have. Only the picture for a
+// monitor shows them, see src/draw/wide.blood. For each column of the screen a ray goes through the grid of the model from
+// the near side to the far one. What it meets becomes a run of pixels, which is then lit and painted like that of a sprite.
+
+/// The largest model, in voxels along each side.
+priv const LARGEST_MODEL: u64 = 256
+/// Every model has up to this many levels, each half as fine as the one before.
+priv const MOST_LEVELS: u64 = 5
+/// A level is fine enough if its voxels are at least this large on the screen, in pixels.
+priv const FINE: f64 = 0.8
+/// The same in a crowd, where hardly anybody sees more, from this many models in view on.
+priv const FINE_IN_CROWD: f64 = 1.4
+priv const MANY_MODELS: u64 = 600
+/// In a column of pixels: nothing yet, and what is hidden by something nearer.
+priv const NOTHING: u16 = 0xffff
+priv const HIDDEN: u16 = 0xfffe
+/// Marks a strip in `WideStrip.count` whose pixels a model still has to give, and in `source` one whose pixels are those of
+/// the slab.
+priv const CAST: u32 = 0xffffffff
+
+/// The sprites of monsters and players.
+priv const LIVING: [[u8; 4]; 19] = [
+    b"PLAY", b"POSS", b"SPOS", b"TROO", b"SARG", b"HEAD", b"SKUL", b"BOSS", b"BOS2", b"CYBR"
+    b"SPID", b"BSPI", b"FATT", b"CPOS", b"SKEL", b"PAIN", b"VILE", b"SSWV", b"KEEN"
+]
+
+/// Which models show. `Living` and `Things` part them by sprite, so a dead monster goes with the living ones.
+@derive(Copy, Eq, Show)
+pub enum Shown { None, Living, Things, All }
+
+/// A model as it lies in a pack.
+pub struct Source {
+    /// The sprite and the letter of its frame, or only the sprite if all frames look like this.
+    pub name: str
+    pub data: Vec<u8>
+    /// How far its front is turned, in degrees.
+    pub turned: f64 = 0.0
+    pub scale: f64 = 1.0
+}
+
+/// The models of a pack, and which one each state of `play.STATES` shows.
+@derive(std.Default)
+pub struct Models {
+    priv list: Vec<Model> = []
+    priv shown: Vec<Option<u64>> = []
+    priv living: Vec<bool> = []
+}
+
+priv struct Model {
+    /// The finest one first.
+    priv levels: Vec<ModelLevel>
+    priv turned: u32
+    priv scale: f64
+}
+
+priv struct ModelLevel {
+    /// Across, along, and from the top down.
+    priv size: [u64; 3]
+    priv pivot: [f64; 3]
+    /// Where the slabs of each column of voxels start in `data`, with one number more at the end of each row.
+    priv starts: Vec<u32>
+    /// For each slab: its top, how many voxels, a byte that nothing here uses, and the colours from the top down.
+    priv data: Vec<u8>
+}
+
+/// A model in the level, seen from the eye: a place at `ahead` and `aside` is, in voxels of the finest level, at
+/// `start + ahead * forward + aside * right`.
+@derive(Copy)
+priv struct Pose {
+    priv model: u64
+    priv start: (f64, f64)
+    priv forward: (f64, f64)
+    priv right: (f64, f64)
+    /// Its origin above the eye.
+    priv height: f64
+}
+
+pub fn Models.is_empty(m: Models) -> bool { m.list.is_empty() }
+
+/// Reads the models that a state can show. What is broken is left out, and so the sprite stays.
+pub fn models(sources: Vec<Source>, palette: [u8], tables: play.Tables = play.Tables {}) -> Models needs { std.tasks.Tasks } {
+    let out = Models {}
+    if sources.is_empty() || palette.len() < PALETTE_SIZE { return out }
+    let by_name: Map<str, u64> = Map.new()
+    // A later one takes the place of an earlier one.
+    for i in 0..sources.len() { by_name.insert(std.text.ascii_upper_str(sources[i].name), i) }
+    let places: Map<u64, u64> = Map.new()
+    let wanted: Vec<u64> = []
+    for i in 0..tables.state_count() {
+        let state = tables.state(play.Numbered.of(i))
+        let sprite = std.text.from_utf8_slice(state.sprite) catch { _ => "" }
+        let letter = std.text.from_utf8([std.num.min(state.frame, 60) + 'A']) catch { _ => "" }
+        let source = by_name.lookup("$sprite$letter")
+        if source is .None { source = by_name.lookup(sprite) }
+        out.living.push(LIVING.any({ name => name == state.sprite }))
+        let .Some(number) = source else {
+            out.shown.push(.None)
+            continue
+        }
+        if !places.contains(number) {
+            places.insert(number, wanted.len())
+            wanted.push(number)
+        }
+        out.shown.push(places.lookup(number))
+    }
+    let read = std.tasks.par_map_dynamic(wanted, 4) { i => model(sources[i], palette) }
+    out.list = move read
+    for i in 0..out.shown.len() {
+        if out.shown[i] is .Some(place) { if out.list[place].levels.is_empty() { out.shown[i] = .None } }
+    }
+    out
+}
+
+/// The model that a state shows, if any.
+priv fn model_of(m: Models, state: play.StateId, which: Shown) -> Option<u64> {
+    if m.shown.is_empty() { return .None }
+    let living = m.living[state.index()]
+    let shows = match which {
+        .None => false
+        .Living => living
+        .Things => !living
+        .All => true
+    }
+    if shows { m.shown[state.index()] } else { .None }
+}
+
+priv fn model(source: Source, palette: [u8]) -> Model {
+    let data: [u8] = source.data
+    let out = Model { levels: [], turned: degrees(source.turned), scale: source.scale }
+    if data.len() < 28 + PALETTE_SIZE { return out }
+    let end = data.len() - PALETTE_SIZE
+    let colours = nearest_colours(data[end..], palette)
+    let at: u64 = 0
+    while out.levels.len() < MOST_LEVELS && at + 28 <= end {
+        let size = std.bytes.load_u32_le(data, at).to_u64()
+        if size < 24 || at + 4 + size > end { break }
+        let .Some(level) = model_level(data[at + 4..at + 4 + size], colours) else { break }
+        out.levels.push(level)
+        at += 4 + size
+    }
+    out
+}
+
+priv fn degrees(angle: f64) -> u32 { ((angle * 4294967296.0 / 360.0).to_i64() & 0xffffffff).to_u32() }
+
+/// For each colour of a model, which has 6 bits for red, green and blue, the nearest one of the game.
+priv fn nearest_colours(own: [u8], palette: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..256 {
+        let best: u64 = 0
+        let least: i32 = 0x7fffffff
+        for j in 0u64..256 {
+            let far: i32 = 0
+            for c in 0u64..3 {
+                let value = std.num.min(own[i * 3 + c], 63).to_i32()
+                let off = (value << 2 | value >> 4) - palette[j * 3 + c].to_i32()
+                far += off * off
+            }
+            if far < least {
+                least = far
+                best = j
+            }
+        }
+        out.push(best.to_u8())
+    }
+    out
+}
+
+/// Reads one level, or none if a number in it leads outside.
+priv fn model_level(data: [u8], colours: Vec<u8>) -> Option<ModelLevel> {
+    let size: [u64; 3] = [0; 3]
+    let pivot: [f64; 3] = [0.0; 3]
+    for i in 0u64..3 {
+        size[i] = std.bytes.load_u32_le(data, i * 4).to_u64()
+        pivot[i] = std.bytes.load_i32_le(data, 12 + i * 4).to_f64() / 256.0
+        if size[i] == 0 || size[i] > LARGEST_MODEL { return .None }
+    }
+    // First where each row starts, counted from here, then where each column of voxels does, counted from its row.
+    let rows = data[24..]
+    let columns = (size[0] + 1) * 4
+    let row = (size[1] + 1) * 2
+    if columns + size[0] * row > rows.len() { return .None }
+    let out = ModelLevel { size, pivot, starts: Vec.with_capacity(size[0] * (size[1] + 1)), data: rows.to_vec() }
+    for x in 0..size[0] {
+        let start = std.bytes.load_u32_le(rows, x * 4).to_u64()
+        let last: u64 = 0
+        for y in 0..=size[1] {
+            let at = start + std.bytes.load_u16_le(rows, columns + x * row + y * 2).to_u64()
+            if at > rows.len() || at < last { return .None }
+            if y > 0 {
+                let slab = last
+                while slab < at {
+                    if slab + 3 > at { return .None }
+                    let (top, count) = (rows[slab].to_u64(), rows[slab + 1].to_u64())
+                    if count == 0 || slab + 3 + count > at || top + count > size[2] { return .None }
+                    for i in slab + 3..slab + 3 + count { out.data[i] = colours[rows[i].to_u64()] }
+                    slab += 3 + count
+                }
+            }
+            out.starts.push(at.to_u32())
+            last = at
+        }
+    }
+    .Some(out)
+}
+
+/// How an object with a model stands before the eye. `angle` is where it looks.
+priv fn pose_of(r: Wide, m: Model, number: u64, aside: f64, ahead: f64, height: f64, angle: u32) -> Pose {
+    let turn = angle.wrapping_add(m.turned).to_f64() * 6.283185307179586 / 4294967296.0
+    let (cosine, sine) = (std.f64.cos(turn) / m.scale, std.f64.sin(turn) / m.scale)
+    // Across a model is to its left, and along it is forwards.
+    let forward = along(cosine, sine, r.cosine, r.sine)
+    let right = along(cosine, sine, r.sine, -r.cosine)
+    let pivot = m.levels[0].pivot
+    Pose {
+        model: number
+        start: (pivot[0] - ahead * forward.0 - aside * right.0, pivot[1] - ahead * forward.1 - aside * right.1)
+        forward, right, height
+    }
+}
+
+/// A direction in the level as one in a model that looks to `cosine` and `sine`.
+priv fn along(cosine: f64, sine: f64, x: f64, y: f64) -> (f64, f64) { (y * cosine - x * sine, x * cosine + y * sine) }
+
+/// The columns and rows of the screen that a model can reach: the first of each, and the one after the last.
+priv fn model_bounds(r: Wide, m: Model, pose: Pose, aside: f64, ahead: f64) -> [i32; 4] {
+    let level: view ModelLevel = m.levels[0]
+    let (wide, long) = (level.size[0].to_f64(), level.size[1].to_f64())
+    let square = m.scale * m.scale
+    let (left, right) = (1.0e9f64, -1.0e9f64)
+    let (nearest, farthest) = (1.0e9f64, 0.0f64)
+    for corner in 0u64..4 {
+        let x = (if corner & 1 == 0 { 0.0 } else { wide }) - level.pivot[0]
+        let y = (if corner & 2 == 0 { 0.0 } else { long }) - level.pivot[1]
+        // The two directions are at right angles and as long as a unit has voxels.
+        let far = std.num.max(ahead + (x * pose.forward.0 + y * pose.forward.1) * square, 1.0)
+        let place = r.centre_x + (aside + (x * pose.right.0 + y * pose.right.1) * square) / far * r.focal_x
+        left = std.num.min(left, place)
+        right = std.num.max(right, place)
+        nearest = std.num.min(nearest, far)
+        farthest = std.num.max(farthest, far)
+    }
+    let up = pose.height + level.pivot[2] * m.scale
+    let down = up - level.size[2].to_f64() * m.scale
+    let top = r.centre_y - up * r.focal_y / (if up > 0.0 { nearest } else { farthest })
+    let end = r.centre_y - down * r.focal_y / (if down > 0.0 { farthest } else { nearest })
+    let width = r.width.to_i32()
+    [pixel(left - 1.0, width), pixel(right + 1.0, width), pixel(top - 1.0, r.rows), pixel(end + 1.0, r.rows)]
+}
+
+/// Finds the pixels of a model in one column of the screen, from row `top` to the one before `end`. They go into `out` where
+/// that has `NOTHING`, which are `free` rows. Gives the first row that got one, and the one after the last.
+priv fn cast_ray(r: Wide, m: Model, pose: Pose, near: f64, column: u32, top: i32, end: i32, free: i32, mut out: [u16]) -> (i32, i32) {
+    let number: u64 = 0
+    let size = m.scale
+    while number + 1 < m.levels.len() && size * near * r.focal_y < r.finest {
+        number += 1
+        size *= 2.0
+    }
+    let level: view ModelLevel = m.levels[number]
+    let part = m.scale / size
+    let side = (column.to_f64() + 0.5 - r.centre_x) / r.focal_x
+    let step_x = (pose.forward.0 + side * pose.right.0) * part
+    let step_y = (pose.forward.1 + side * pose.right.1) * part
+    // A coarser level has its own pivot, which can be rounded.
+    let from_x = (pose.start.0 - m.levels[0].pivot[0]) * part + level.pivot[0]
+    let from_y = (pose.start.1 - m.levels[0].pivot[1]) * part + level.pivot[1]
+    let (wide, long) = (level.size[0].to_i32(), level.size[1].to_i32())
+
+    // The way of the ray over the grid, by its distance.
+    let (enter_x, leave_x) = crossing(from_x, step_x, wide.to_f64())
+    let (enter_y, leave_y) = crossing(from_y, step_y, long.to_f64())
+    let now = std.num.max(std.num.max(enter_x, enter_y), 1.0)
+    let last = std.num.min(leave_x, leave_y)
+    if now >= last { return (top, top) }
+    let x = std.num.clamp(std.f64.floor(from_x + now * step_x).to_i32(), 0, wide - 1)
+    let y = std.num.clamp(std.f64.floor(from_y + now * step_y).to_i32(), 0, long - 1)
+    let (way_x, way_y): (i32, i32) = (if step_x > 0.0 { 1 } else { -1 }, if step_y > 0.0 { 1 } else { -1 })
+    let (each_x, each_y) = (if step_x == 0.0 { 1.0e9 } else { (1.0 / step_x).abs() }, if step_y == 0.0 { 1.0e9 } else { (1.0 / step_y).abs() })
+    let next_x = if step_x == 0.0 { 1.0e9 } else { ((if way_x > 0 { x + 1 } else { x }).to_f64() - from_x) / step_x }
+    let next_y = if step_y == 0.0 { 1.0e9 } else { ((if way_y > 0 { y + 1 } else { y }).to_f64() - from_y) / step_y }
+    let up = pose.height + level.pivot[2] * size
+    // An unbroken run of rows that is filled, to leave out quickly what lies behind it.
+    let (full_top, full_end) = (0i32, 0i32)
+    let (least_y, most_y) = (top.to_f64(), end.to_f64())
+    let left = free
+    let (low_row, high_row) = (end, top)
+    loop {
+        let next = std.num.min(next_x, next_y)
+        let place = x.to_u64() * (level.size[1] + 1) + y.to_u64()
+        let slab = level.starts[place].to_u64()
+        let stop = level.starts[place + 1].to_u64()
+        if slab < stop {
+            let front = r.focal_y / now
+            let back = r.focal_y / std.num.max(next, now)
+            // Rows of the model for each one of the screen, in 1/65536.
+            let step = std.num.min(65536.0 / (size * front), 1.0e8).to_i64()
+            while slab < stop {
+                let count = level.data[slab + 1].to_u64()
+                let high = up - level.data[slab].to_f64() * size
+                let low = high - count.to_f64() * size
+                // The side that faces the eye, and then the upper or the lower face as far as the ray crosses it.
+                let start = r.centre_y - high * (if high < 0.0 { back } else { front })
+                let until = r.centre_y - low * (if low > 0.0 { back } else { front })
+                if start >= most_y || until <= least_y {
+                    slab += 3 + count
+                    continue
+                }
+                let first = std.num.max(pixel(start, r.rows), top)
+                let after = std.num.min(pixel(until, r.rows), end)
+                if first < after && (first < full_top || after > full_end) {
+                    let at = ((first.to_f64() + 0.5 - r.centre_y + high * front) * step.to_f64()).to_i64()
+                    let colours = level.data[slab + 3..slab + 3 + count]
+                    let row = first
+                    while row < after {
+                        // All rows of one voxel at once. The upper face has its first colour, and the lower one its last.
+                        let voxel = std.num.max(at >> 16, 0)
+                        let until = after
+                        if voxel + 1 < count.to_i64() {
+                            let rows = ((voxel + 1 << 16) - at + step - 1) / step
+                            if rows < (after - row).to_i64() { until = row + rows.to_i32() }
+                        } else { voxel = count.to_i64() - 1 }
+                        let colour = colours[voxel.to_u64()].to_u16()
+                        for i in row.to_u64()..until.to_u64() {
+                            if out[i] == NOTHING {
+                                out[i] = colour
+                                left -= 1
+                            }
+                        }
+                        at += (until - row).to_i64() * step
+                        row = until
+                    }
+                    if full_top == full_end || first <= full_top && after >= full_end {
+                        full_top = first
+                        full_end = after
+                    } else if first <= full_end && after >= full_top {
+                        full_top = std.num.min(full_top, first)
+                        full_end = std.num.max(full_end, after)
+                    }
+                    if left <= 0 { return (top, end) }
+                    low_row = std.num.min(low_row, first)
+                    high_row = std.num.max(high_row, after)
+                }
+                slab += 3 + count
+            }
+        }
+        if next >= last { return (low_row, high_row) }
+        now = std.num.max(next, now)
+        if next_x <= next_y {
+            x += way_x
+            if x < 0 || x >= wide { return (low_row, high_row) }
+            next_x += each_x
+        } else {
+            y += way_y
+            if y < 0 || y >= long { return (low_row, high_row) }
+            next_y += each_y
+        }
+    }
+}
+
+/// Where a ray enters and leaves a stretch from 0 on.
+@inline
+priv fn crossing(from: f64, step: f64, size: f64) -> (f64, f64) {
+    if step == 0.0 { return if from >= 0.0 && from < size { (0.0, 1.0e9) } else { (1.0, 0.0) } }
+    let (one, other) = (-from / step, (size - from) / step)
+    if one < other { (one, other) } else { (other, one) }
+}

@@ -1,0 +1,820 @@
+namespace boom
+
+// Which games and add-ons somebody has: WAD files in the places where people keep them. A file is known by its lumps and
+// not by its name, and only its directory and the lines of its maps are read.
+
+/// For which of the two kinds of games the maps of a file are.
+@derive(Copy, Eq, Show)
+priv enum Family {
+    /// Maps like `E1M1`, those of DOOM.
+    Episodes
+    /// Maps like `MAP01`, those of DOOM II.
+    Maps
+    /// It has no maps, and goes with any game.
+    Any
+}
+
+/// What keeps a file from playing as its maker meant it.
+@derive(Copy, Eq, Show)
+priv enum Trouble {
+    None
+    /// Its maps are in a format of other engines, so none can start.
+    OtherFormat
+    /// Made for GZDoom and the like, with rules or monsters of its own.
+    OtherEngine
+    /// It asks for the rules of the release of 2024, with monsters and weapons that are not here. Its levels start.
+    NewerRules
+    /// Some of its lines do things that only engines after MBF21 know.
+    NewerLines
+    /// It changes monsters, weapons or texts by a DeHackEd patch.
+    Patch
+    /// It is Heretic, Hexen or Strife.
+    OtherGame
+    /// It is packed, or no WAD file at all.
+    Packed
+    NoWad
+}
+
+/// A WAD file that somebody has.
+priv struct Found {
+    priv path: str
+    priv name: str
+    /// Whether it is a game of its own, and not an add-on.
+    priv game: bool = false
+    /// The place among the games, the best first. See `KNOWN`.
+    priv rank: u64 = 0
+    priv family: Family = .Any
+    priv trouble: Trouble = .None
+    /// The one-episode games take no add-ons.
+    priv closed: bool = false
+    /// Whether it has voxel models, and whether it can change how a level plays, apart from its maps.
+    priv voxels: bool = false
+    priv rules: bool = false
+    /// Whether it is no file, but horde mode, which plays with one of the games.
+    priv horde: bool = false
+}
+
+/// The games by a lump that only they have, after those that share it. The number tells which one plays if nobody has
+/// chosen: the lowest first.
+priv const KNOWN: [(str, str, u64); 13] = [
+    ("FREEDM", "FreeDM", 15)
+    ("HACX-R", "HACX", 7)
+    ("REKCREDS", "REKKR", 8)
+    ("POSSH0M0", "Chex Quest", 9)
+    ("REDTNT2", "TNT: Evilution", 3)
+    ("CAMO1", "Plutonia", 4)
+    ("MAP01", "DOOM II", 0)
+    ("E4M1", "The Ultimate DOOM", 1)
+    ("E3M1", "DOOM", 2)
+    ("E1M1", "DOOM Shareware", 12)
+    // Those of Freedoom, whose lumps are also in the others.
+    ("MAP01", "Freedoom: Phase 2", 13)
+    ("E1M1", "Freedoom: Phase 1", 14)
+    ("", "", 0)
+]
+/// Without one of these no game can start.
+priv const GAME_LUMPS: [str; 6] = ["PLAYPAL", "COLORMAP", "TEXTURE1", "PNAMES", "STCFN065", "PLAYA1"]
+
+/// The most lumps of a file that counts, and the most bytes of its lines that are looked at.
+priv const MOST_LUMPS: u64 = 100000
+priv const MOST_LINES: u64 = 4000000
+/// How deep a folder is searched, and how many files are looked at.
+priv const DEPTH: u64 = 3
+priv const MOST_FILES: u64 = 400
+
+/// The names of a WAD file with the places of its lumps.
+priv struct Directory {
+    priv names: Vec<[u8; 8]> = []
+    priv places: Vec<(i64, i64)> = []
+    priv known: Map<u64, u64> = Map.new()
+}
+
+priv fn Directory.has(d: Directory, name: str) -> bool { d.known.contains(std.bytes.load_u64_le(wad.lump_name(std.bytes.of_str(name)), 0)) }
+
+/// Reads the directory of a file, or none if it is no WAD file.
+priv fn read_directory(path: str) -> Option<Directory> needs { std.sys.Fs } {
+    let .Ok(file) = try std.sys.Fs.open(path, .Read) else { return .None }
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let head = std.bytes.Bytes.new()
+    let .Ok(got) = try std.sys.Fs.read_at(file, 0, 12, mut head) else { return .None }
+    let start = head.into_vec()
+    if got != 12 || start[0..4] != b"IWAD" && start[0..4] != b"PWAD" { return .None }
+    let count = std.bytes.load_i32_le(start, 4).to_i64()
+    let at = std.bytes.load_i32_le(start, 8).to_i64()
+    if count < 0 || count > MOST_LUMPS.to_i64() || at < 0 { return .None }
+    let list = std.bytes.Bytes.new()
+    let .Ok(size) = try std.sys.Fs.read_at(file, at.to_u64(), count.to_u64() * 16, mut list) else { return .None }
+    if size != count.to_u64() * 16 { return .None }
+    let data = list.into_vec()
+    let d = Directory {}
+    for i in 0..count.to_u64() {
+        let name = wad.lump_name(data[i * 16 + 8..i * 16 + 16])
+        d.known.insert(std.bytes.load_u64_le(name, 0), i)
+        d.names.push(name)
+        d.places.push((std.bytes.load_i32_le(data, i * 16).to_i64(), std.bytes.load_i32_le(data, i * 16 + 4).to_i64()))
+    }
+    .Some(d)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Whether a name is one of a map, and of which kind.
+priv fn family_of(name: [u8; 8]) -> Family {
+    if name[0] == 'E' && is_digit(name[1]) && name[2] == 'M' && is_digit(name[3]) && name[4] == 0 { return .Episodes }
+    if name[0..3] == b"MAP" && is_digit(name[3]) && is_digit(name[4]) && name[5] == 0 { return .Maps }
+    .Any
+}
+
+/// Whether a line does what only later engines know, and not this one.
+priv fn is_newer_special(special: u16) -> bool { special >= 142 && !play.knows_line(special.to_i32()) }
+
+/// The most bytes of a lump of text that is read.
+priv const MOST_TEXT: u64 = 65536
+
+/// The last lump with a name, or nothing.
+priv fn text_lump(path: str, d: Directory, name: str) -> str needs { std.sys.Fs } {
+    let .Some(at) = d.known.lookup(std.bytes.load_u64_le(wad.lump_name(std.bytes.of_str(name)), 0)) else { return "" }
+    let (start, size) = d.places[at]
+    if start < 0 || size <= 0 || size.to_u64() > MOST_TEXT { return "" }
+    let .Ok(file) = try std.sys.Fs.open(path, .Read) else { return "" }
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let data = std.bytes.Bytes.new()
+    let .Ok(_) = try std.sys.Fs.read_at(file, start.to_u64(), size.to_u64(), mut data) else { return "" }
+    std.text.from_utf8_slice(data.into_vec()) ?? ""
+}
+
+/// The engine that `GAMECONF` asks for, in small letters, such as `doom1.9`, `mbf21` or `id24`. It is JSON, of which only
+/// this word counts here.
+priv fn engine_of(text: str) -> str {
+    let words = text.split("\"")
+    for i in 0..words.len() {
+        if words[i] == "executable" && i + 2 < words.len() && words[i + 1].trim() == ":" { return std.text.ascii_lower_str(words[i + 2]) }
+    }
+    ""
+}
+
+/// What stands in the way of a file's maps, if it has any.
+priv fn trouble_of(path: str, d: Directory) -> Trouble needs { std.sys.Fs } {
+    if d.has("TEXTMAP") || d.has("BEHAVIOR") { return .OtherFormat }
+    // Levels with a DeHackEd patch are for engines like this one, and what they have for others beside it is an extra, such
+    // as the snow of Eviternity.
+    let has_both = d.has("DEHACKED") && d.names.any { name => family_of(name) != .Any }
+    if !has_both { for name in ["ZSCRIPT", "DECORATE", "EDF_ROOT"] { if d.has(name) { return .OtherEngine } } }
+    let wanted = if d.has("GAMECONF") { engine_of(text_lump(path, d, "GAMECONF")) } else { "" }
+    if wanted == "id24" { return .NewerRules }
+    if d.has("DEHACKED") { return .Patch }
+    let .Ok(file) = try std.sys.Fs.open(path, .Read) else { return .None }
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let read: u64 = 0
+    for i in 0..d.names.len() {
+        if d.names[i] != b"LINEDEFS" { continue }
+        let (start, size) = d.places[i]
+        if start < 0 || size < 0 || read + size.to_u64() > MOST_LINES { continue }
+        read += size.to_u64()
+        let lines = std.bytes.Bytes.new()
+        let .Ok(_) = try std.sys.Fs.read_at(file, start.to_u64(), size.to_u64(), mut lines) else { continue }
+        let data = lines.into_vec()
+        for line in 0..data.len() / 14 {
+            if is_newer_special(std.bytes.load_u16_le(data, line * 14 + 6)) { return .NewerLines }
+        }
+    }
+    .None
+}
+
+/// The game or add-on in a file. A file that is no WAD is told by its ending only, see `Trouble`.
+priv fn look_at(path: str) -> Found needs { std.sys.Fs } {
+    let small = std.text.ascii_lower_str(path)
+    let found = Found { path: path.clone(), name: leaf(path) }
+    if small.ends_with(".zip") {
+        let .Ok(data) = try std.sys.Fs.read(path) else { return Found { trouble: .Packed, ..found } }
+        if has_models(data, ZIP_DEPTH) { return Found { voxels: true, ..found } }
+        let .Some(inner) = unpacked(data, [".wad"]) else { return Found { trouble: .Packed, ..found } }
+        // The WAD file in it, looked at as if it lay in a folder.
+        let inside = provide { std.sys.MemFs } {
+            let _ = try std.sys.Fs.write("inside.wad", inner)
+            look_at("inside.wad")
+        }
+        return Found { path: found.path, name: if inside.game && inside.name != "inside" { inside.name.clone() } else { found.name }, ..inside }
+    }
+    for ending in [".7z", ".rar"] { if small.ends_with(ending) { return Found { trouble: .Packed, ..found } } }
+    for ending in [".pk3", ".ipk3", ".pk7", ".pke"] { if small.ends_with(ending) { return Found { trouble: .OtherEngine, ..found } } }
+    let .Some(d) = read_directory(path) else { return Found { trouble: .NoWad, ..found } }
+    found.voxels = d.has("VX_START")
+    for name in ["TEXTURE1", "TEXTURE2", "DEHACKED"] { if d.has(name) { found.rules = true } }
+    for name in d.names {
+        let family = family_of(name)
+        // A file with both kinds is for DOOM II, which has more monsters.
+        if family == .Maps || family == .Episodes && found.family == .Any { found.family = family }
+    }
+    if d.has("M_HTIC") || d.has("MAPINFO") && d.has("CLUS1MSG") || d.has("ENDSTRF") { return Found { trouble: .OtherGame, ..found } }
+    if !GAME_LUMPS.to_vec().all({ name => d.has(name) }) || found.family == .Any {
+        return Found { trouble: trouble_of(path, d), ..found }
+    }
+    found.game = true
+    if d.has("FREEDOOM") && !d.has("FREEDM") {
+        let at: u64 = if found.family == .Maps { 10 } else { 11 }
+        found.name = KNOWN[at].1.clone()
+        found.rank = KNOWN[at].2
+        return found
+    }
+    for (lump, name, rank) in KNOWN {
+        if lump != "" && !d.has(lump) { continue }
+        found.name = if lump == "" { found.name } else { name.clone() }
+        found.rank = if lump == "" { 10 } else { rank }
+        break
+    }
+    found.closed = found.family == .Episodes && !d.has("E3M1")
+    if d.has("DEHACKED") && !d.has("FREEDM") { found.trouble = .Patch }
+    found
+}
+
+/// The name of a file without its folder and its ending, as somebody wrote it.
+priv fn leaf(path: str) -> str {
+    let start: u64 = 0
+    for at in 0..path.len() { if path.byte(at) == '/' || path.byte(at) == '\\' { start = at + 1 } }
+    let end = path.len()
+    for at in start + 1..std.num.max(path.len(), start + 1) { if path.byte(at) == '.' { end = at } }
+    path[start..end].clone()
+}
+
+/// The folder of a file, with a slash at its end, or nothing.
+priv fn folder(path: str) -> str {
+    let end: u64 = 0
+    for at in 0..path.len() { if path.byte(at) == '/' || path.byte(at) == '\\' { end = at + 1 } }
+    path[..end].clone()
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }
+
+/// The folder with what comes with the program, the shareware game and the instruments, for a program at `own`. An app for the
+/// Mac has a place of its own for them, anything else has them beside the program.
+priv fn shipped_folder(own: str) -> str {
+    let beside = folder(own)
+    if beside.ends_with(APP_PROGRAMS) { "${beside[..beside.len() - "MacOS/".len()]}Resources/" } else { beside }
+}
+
+/// Whether nobody can write beside the program at `own`: an app for the Mac, an AppImage, whose files are in the folder
+/// `mounted` while it runs, or a program that the system has installed.
+priv fn is_installed(own: str, mounted: str) -> bool {
+    folder(own).ends_with(APP_PROGRAMS) || mounted != "" && own.starts_with(mounted) || own.starts_with("/usr/") || own.starts_with("/opt/")
+}
+
+/// Where the programs of an app for the Mac are.
+priv const APP_PROGRAMS: str = ".app/Contents/MacOS/"
+
+/// The folder that the system has for what this program keeps for somebody, with a slash at its end.
+priv fn user_folder(mac: bool) -> Option<str> needs { std.sys.Env } {
+    let user = std.sys.Env.var("HOME") ?? ""
+    if mac { return if user == "" { .None } else { .Some("$user/Library/Application Support/Blood Doom/") } }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    // One that is not absolute does not count, says the standard.
+    if data.starts_with("/") { return .Some("$data/blood-doom/") }
+    if user == "" { .None } else { .Some("$user/.local/share/blood-doom/") }
+}
+
+/// Where the settings, saves and WAD files of a window are, with a slash at its end. For an installed program that is
+/// a folder of the person. For others it is the current folder, or that of the program if somebody starts it from
+/// elsewhere, as by dropping a file on it.
+priv fn home_folder(own: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if is_installed(own, std.sys.Env.var("APPDIR") ?? "") && user_folder(IS_MAC) is .Some(place) {
+        if (try std.sys.Fs.make_dir_all("${place}wads")) is .Ok(_) {
+            // Both folders are there from the start, so that whoever looks finds them.
+            let _ = try std.sys.Fs.make_dir_all("${place}mods")
+            return place
+        }
+    }
+    for name in ["default.cfg", "horde.cfg", OWN_GAME, "saves"] { if exists(name) { return "" } }
+    let beside = folder(own)
+    for name in ["default.cfg", "horde.cfg", OWN_GAME] { if exists("$beside$name") { return beside } }
+    ""
+}
+
+/// The folder for the WAD files of somebody. The Windows download keeps the program in a folder of its own, and has this
+/// one beside that, where it is easy to find.
+priv fn wads_folder(home: str) -> str needs { std.sys.Fs } {
+    if !exists("${home}wads") && exists("${home}../wads") { "${home}../wads" } else { "${home}wads" }
+}
+
+/// The files that count in a folder, by name, and in those below it.
+priv fn files_in(folder: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    files_with(folder, depth, [".wad", ".iwad", ".pwad", ".zip", ".pk3"], mut out)
+}
+
+/// The same for files with other endings.
+priv fn files_with(folder: str, depth: u64, endings: [str], mut out: Vec<str>) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(if folder == "" { "." } else { folder }) else { return }
+    let start = if folder == "" || folder.ends_with("/") || folder.ends_with("\\") { folder.clone() } else { "$folder/" }
+    for entry in entries {
+        if out.len() >= MOST_FILES { return }
+        let path = "$start${entry.name}"
+        // The other kinds are those of links, which lead anywhere.
+        if entry.kind == .Dir {
+            if depth > 0 && !entry.hidden { files_with(path, depth - 1, endings, mut out) }
+            continue
+        }
+        if has_ending(entry.name, endings) && !out.contains(path) { out.push(path) }
+    }
+}
+
+/// The folders of games that Steam and GOG install, wherever they are on this computer.
+priv fn store_folders() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let steam: Vec<str> = []
+    for name in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if std.sys.Env.var(name) is .Some(programs) {
+            steam.push("$programs/Steam")
+            out.push("$programs/GOG Galaxy/Games")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(user) {
+        for name in [".steam/steam", ".local/share/Steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam", "Library/Application Support/Steam"] {
+            steam.push("$user/$name")
+        }
+        out.push("$user/GOG Games")
+    }
+    if std.sys.Env.var("SystemDrive") is .Some(drive) { out.push("$drive/GOG Games") }
+    let games: Vec<str> = []
+    // GOG has a folder for each game.
+    for place in out {
+        let .Ok(entries) = try std.sys.Fs.list(place) else { continue }
+        for entry in entries { if entry.kind == .Dir && std.text.ascii_lower_str(entry.name).contains("doom") { games.push("$place/${entry.name}") } }
+    }
+    let libraries: Vec<str> = []
+    for place in steam {
+        libraries.push(place.clone())
+        let list = small_text("$place/steamapps/libraryfolders.vdf")
+        for path in steam_libraries(list) { if !libraries.contains(path) { libraries.push(path.clone()) } }
+    }
+    for library in libraries {
+        for name in STEAM_FOLDERS { games.push("$library/steamapps/common/$name") }
+    }
+    games
+}
+
+/// Where Steam has the WAD files of each game, the newest first.
+priv const STEAM_FOLDERS: [str; 8] = [
+    "Ultimate Doom/rerelease", "Ultimate Doom/base", "Doom 2/rerelease", "Doom 2/base", "Doom 2/masterbase/doom2", "Final Doom/base"
+    "Doom 2/finaldoombase", "DOOM 3 BFG Edition/base/wads"
+]
+
+/// The folders in Steam's own list, which has lines such as `"path"  "D:\\Games"`.
+priv fn steam_libraries(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in list.split("\n") {
+        let words = line.split("\"")
+        if words.len() >= 4 && words[1] == "path" { out.push(words[3].replace("\\\\", "/")) }
+    }
+    out
+}
+
+/// Parts of the release of 2024 that have no maps and do nothing by themselves.
+priv const NO_ADD_ONS: [str; 6] = ["extras", "id24res", "id1-mus", "id1-res", "id1-tex", "id1-weap"]
+
+/// A file that puts horde mode on the page without a start file of its own. What is in it does not matter.
+priv const HORDE_NOTE: str = "horde-mode.txt"
+
+/// Whether horde mode is there, a small download of its own: its start file, which lies above the folder of the program,
+/// beside that of the game, or `HORDE_NOTE` in the folder with the settings, for whoever wants one start file for
+/// everything. The program has the mode in any case, and `--horde` starts it.
+priv fn has_horde(home: str) -> bool needs { std.sys.Fs } {
+    if IN_PAGE { return false }
+    if exists("$home$HORDE_NOTE") { return true }
+    let programs: Vec<str> = []
+    files_with("${home}..", 0, [".exe"], mut programs)
+    programs.any { path => std.text.ascii_lower_str(leaf(path)).starts_with("play horde mode") }
+}
+
+/// Everything that can play: the games, the best first, then horde mode if it is there, and the add-ons by name. `now` is what plays, beside which others
+/// can be.
+priv fn find_games(home: str, shipped: str, now: Choice) -> Vec<Found> needs { std.sys.Fs, std.sys.Env } {
+    // Of two files with the same game the one that plays counts, then the first one.
+    let current = now.iwad.clone()
+    let own = now.files.clone()
+    if current != "" { own.push(current.clone()) }
+    files_in(home, 0, mut own)
+    files_in(wads_folder(home), DEPTH, mut own)
+    let mods: u64 = own.len()
+    files_in(mods_folder(home), DEPTH, mut own)
+    let mods_end: u64 = own.len()
+    if exists("$shipped$OWN_GAME") { own.push("$shipped$OWN_GAME") }
+    // From here on the files are those of other programs, or of no interest.
+    let count: u64 = own.len()
+    if current != "" { files_in(folder(current), 0, mut own) }
+    let others: Vec<str> = []
+    let named = "${std.sys.Env.var("DOOMWADDIR") ?? ""}\n${(std.sys.Env.var("DOOMWADPATH") ?? "").replace(if IS_WINDOWS { ";" } else { ":" }, "\n")}"
+    for place in named.split("\n") { if place != "" { files_in(place, 0, mut own) } }
+    for place in store_folders() { files_in(place, 0, mut others) }
+    for place in [GAMES, "/usr/local/share/games/doom", "/usr/share/doom"] { files_in(place, 0, mut others) }
+    let games: Vec<Found> = []
+    let add_ons: Vec<Found> = []
+    own.append_move(move others)
+    for i in 0..own.len() {
+        // Those of other programs are not unpacked, as there can be many.
+        if i >= count && is_zip(own[i]) { continue }
+        let found = look_at(own[i])
+        // The page "Mods" has these.
+        if found.voxels || i >= mods && i < mods_end && is_hopeless(found.trouble) { continue }
+        if found.game {
+            if !games.any({ other => other.name == found.name }) { games.push(found) }
+            continue
+        }
+        if found.trouble == .OtherGame || found.trouble == .NoWad { continue }
+        // Without maps it is a mod, which goes with any game.
+        if found.family == .Any && !is_hopeless(found.trouble) && !now.files.contains(found.path) { continue }
+        if !add_ons.any({ other => same_name(other.name, found.name) }) { add_ons.push(found) }
+    }
+    let out: Vec<Found> = []
+    for rank in 0u64..=15 { for game in games { if game.rank == rank { out.push(game.clone()) } } }
+    if now.horde || has_horde(home) || has_horde(shipped) { out.push(Found { path: "", name: "Horde Mode", family: .Maps, horde: true }) }
+    add_ons.sort_by_key { found => std.text.ascii_lower_str(found.name) }
+    out.append_move(move add_ons)
+    out
+}
+
+/// A text file, or nothing if there is none.
+priv fn small_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { std.Malformed { .. } | std.sys.IoError { .. } => "" }
+}
+
+priv const IS_WINDOWS: bool = std.os.target_os() == 2u8
+priv const IS_MAC: bool = std.os.target_os() == 1u8
+
+priv fn same_name(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// The game that an add-on goes with: the best one with maps of its kind. For one without maps, the one that plays.
+priv fn base_for(all: Vec<Found>, add_on: Found, current: str) -> Option<Found> {
+    if add_on.family == .Any {
+        for game in all { if game.game && !game.closed && game.path == current { return .Some(game.clone()) } }
+    }
+    // Final DOOM and others have maps and walls of their own, so DOOM II itself comes first.
+    for wanted in [0u64, 1, 2, 3, 4, 13, 14, 15] {
+        for game in all {
+            if game.game && !game.closed && game.rank == wanted && (add_on.family == .Any || game.family == add_on.family) { return .Some(game.clone()) }
+        }
+    }
+    .None
+}
+
+/// Whether nothing of a file can play.
+priv fn is_hopeless(t: Trouble) -> bool { t is .OtherFormat | .OtherEngine | .OtherGame | .Packed | .NoWad }
+
+/// What the page says about a file: a word beside its name, and a line about it.
+priv fn words_for(all: Vec<Found>, found: Found, current: str, plays: bool) -> (str, str) {
+    if found.game {
+        let value = if plays { "Playing now" } else { "" }
+        return (value, if found.trouble == .Patch { "SOME MONSTERS AND WEAPONS WILL DIFFER." } else if plays { "THIS IS THE GAME YOU ARE IN." } else { "ENTER PLAYS IT." })
+    }
+    match found.trouble {
+        .OtherFormat | .OtherEngine => return ("Can't play", "MADE FOR GZDOOM OR ANOTHER ENGINE.")
+        .Packed => return ("Can't play", "THERE IS NO .WAD FILE IN IT.")
+        _ => {}
+    }
+    let .Some(base) = base_for(all, found, current) else {
+        let needed = if found.family == .Maps { "DOOM II" } else { "full DOOM" }
+        return ("Needs $needed", if found.family == .Maps { "ADD DOOM2.WAD FIRST." } else { "ADD THE FULL DOOM.WAD FIRST." })
+    }
+    if found.horde { return (if plays { "Playing now" } else { "" }, if plays { "THIS IS THE GAME YOU ARE IN." } else { "EVER LARGER WAVES OF DEMONS." }) }
+    let value = if plays { "Playing now" } else { "Add-on" }
+    let hint = match found.trouble {
+        .NewerLines => "MADE FOR A NEWER ENGINE. SOME DOORS MAY NOT WORK."
+        .NewerRules => "ITS NEW MONSTERS AND WEAPONS MAY BE MISSING."
+        .Patch => "SOME MONSTERS AND WEAPONS MAY DIFFER."
+        _ => "PLAYS WITH ${std.text.ascii_upper_str(base.name)}."
+    }
+    (value, hint)
+}
+
+/// What somebody plays: a game and its add-ons, or horde mode with these. Mods are apart, see src/mods.blood.
+@derive(Eq)
+priv struct Choice {
+    priv iwad: str = ""
+    priv files: Vec<str> = []
+    priv horde: bool = false
+}
+
+/// The rows of the page, one for each file.
+priv fn game_rows(all: Vec<Found>, now: Choice) -> Vec<ui.GameRow> {
+    let rows: Vec<ui.GameRow> = []
+    for found in all {
+        let plays = if found.horde || now.horde { found.horde && now.horde } else if found.game { now.files.is_empty() && now.iwad == found.path } else { now.files.contains(found.path) }
+        let (value, hint) = words_for(all, found, now.iwad, plays)
+        let can = found.game || !is_hopeless(found.trouble) && base_for(all, found, now.iwad) is .Some(_)
+        rows.push(ui.GameRow { label: found.name.clone(), value, hint, can, plays })
+    }
+    rows
+}
+
+/// What a row of the page starts.
+priv fn choice_of(all: Vec<Found>, index: u64, current: str) -> Option<Choice> {
+    if index >= all.len() { return .None }
+    if all[index].game { return .Some(Choice { iwad: all[index].path.clone() }) }
+    if is_hopeless(all[index].trouble) { return .None }
+    let .Some(base) = base_for(all, all[index], current) else { return .None }
+    if all[index].horde { return .Some(Choice { iwad: base.path, horde: true }) }
+    .Some(Choice { iwad: base.path, files: [all[index].path.clone()] })
+}
+
+/// The file with the last choice, a path in each line: the game and its add-ons. For horde mode there is one more line.
+priv const LAST_GAME: str = "last-game.txt"
+priv const HORDE_LINE: str = "--horde"
+/// The game that stopped last because of an error, its add-ons, and the reason.
+priv const LAST_ERROR: str = "last-error.txt"
+/// The game that comes with the program: the shareware episode of DOOM.
+priv const OWN_GAME: str = "doom1.wad"
+
+priv fn read_choice(text: str) -> Option<Choice> {
+    let paths = [line.trim() for line in text.split("\n") if line.trim() != "" && line.trim() != HORDE_LINE]
+    if paths.is_empty() { return .None }
+    .Some(Choice { iwad: paths[0].clone(), files: paths[1..].to_vec(), horde: text.contains(HORDE_LINE) })
+}
+
+/// Where a file is that was there from the current folder, from that of the settings or from that of the program.
+priv fn place_of(home: str, shipped: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    for folder in ["", home.clone(), shipped.clone()] { if exists("$folder$path") { return .Some("$folder$path") } }
+    .None
+}
+
+/// The last choice, if its files are still there.
+priv fn last_choice(library: Library) -> Option<Choice> needs { std.sys.Fs } {
+    let (home, shipped) = (library.home.clone(), library.shipped.clone())
+    let .Some(choice) = read_choice(small_text("$home$LAST_GAME")) else { return .None }
+    let there = Choice { horde: choice.horde }
+    let .Some(iwad) = place_of(home, shipped, choice.iwad) else { return .None }
+    there.iwad = iwad
+    for path in choice.files {
+        let .Some(place) = place_of(home, shipped, path) else { return .None }
+        there.files.push(place)
+    }
+    .Some(there)
+}
+
+priv fn keep_choice(library: Library, choice: Choice) needs { std.sys.Fs } {
+    // An AppImage and a new app for the Mac have another folder each time, so of their own game only the name counts.
+    let iwad = if choice.iwad == "${library.shipped}$OWN_GAME" { OWN_GAME } else { choice.iwad }
+    let _ = try std.sys.Fs.write("${library.home}$LAST_GAME", std.bytes.of_str("$iwad\n${std.text.join(choice.files, "\n")}\n${if choice.horde { "$HORDE_LINE\n" } else { "" }}"))
+}
+
+/// What to play for files that somebody has dropped on the program.
+priv fn dropped_choice(all: Vec<Found>, paths: Vec<str>) -> Choice needs { std.sys.Fs } fails { Error } {
+    let choice = Choice {}
+    let add_ons: Vec<Found> = []
+    for path in paths {
+        let found = look_at(path)
+        let name = leaf(path)
+        match found.trouble {
+            .Packed => fail Error { message: "$name has nothing in it that works here. If it is a .7z or .rar file, unpack it first and use the .wad or .pk3 file in it" }
+            .NoWad => fail Error { message: "$name is not a WAD file. Blood Doom plays .wad files" }
+            .OtherGame => fail Error { message: "$name is the game data of Heretic, Hexen or Strife. Blood Doom plays DOOM, DOOM II and Final DOOM" }
+            .OtherFormat | .OtherEngine => fail Error { message: "$name was made for GZDoom or another engine, and cannot play here" }
+            _ => {}
+        }
+        if found.game { choice.iwad = path.clone() } else {
+            choice.files.push(path.clone())
+            add_ons.push(found)
+        }
+    }
+    if choice.iwad != "" || add_ons.is_empty() { return choice }
+    // One with maps decides, whichever comes first.
+    let first: u64 = 0
+    for i in 0..add_ons.len() { if add_ons[i].family != .Any { first = i } }
+    let .Some(base) = base_for(all, add_ons[first], "") else {
+        let needed = if add_ons[first].family == .Maps { "DOOM II. Put doom2.wad" } else { "the full DOOM. Put doom.wad" }
+        fail Error { message: "${leaf(paths[0])} is an add-on for $needed in the WADs folder, then try again" }
+    }
+    choice.iwad = base.path
+    choice
+}
+
+/// What to play for files that somebody has dropped on the window, or opened with an app for the Mac.
+priv fn drop_on(mut library: Library, now: Choice, paths: Vec<str>) -> Choice needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    library.found = find_games(library.home, library.shipped, now)
+    let choice = dropped_choice(library.found, paths)?
+    if !library.keeps { return choice }
+    // A Mac may ask before a program reads the folder for downloads again, and people empty that one.
+    let kept = keep_mods(wads_folder(library.home), paths) catch {
+        std.sys.IoError { kind, path } => fail Error { message: "$path: $kind, so the file could not be copied to the folder wads" }
+    }
+    for i in 0..paths.len() {
+        if choice.iwad == paths[i] { choice.iwad = kept[i].clone() }
+        choice.files = [if file == paths[i] { kept[i].clone() } else { file.clone() } for file in choice.files]
+    }
+    choice
+}
+
+/// What people can drop or put into a folder.
+priv const DROPPED_ENDINGS: [str; 6] = [".wad", ".zip", ".pk3", ".deh", ".bex", RUN_ENDING]
+
+/// The files behind what somebody has dropped. For a folder they are those in it that can count: Safari unpacks ZIP
+/// files by itself.
+priv fn dropped_files(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for path in paths {
+        if (try std.sys.Fs.list(path)) is .Err(_) {
+            out.push(path.clone())
+            continue
+        }
+        let count = out.len()
+        files_with(path, DEPTH, DROPPED_ENDINGS, mut out)
+        if out.len() == count { fail Error { message: "${file_name(path)} is a folder with nothing in it that works here" } }
+    }
+    out
+}
+
+/// What a window knows about the files of somebody.
+priv struct Library {
+    /// See `home_folder` and `shipped_folder`.
+    priv home: str
+    priv shipped: str
+    /// Whether a dropped WAD file is copied to the folder for them. An installed program does that.
+    priv keeps: bool = false
+    priv found: Vec<Found> = []
+    /// Whether the page with the games opens first, because there are several and nobody has chosen.
+    priv asks: bool = false
+    /// A run to race once the game has started, and whether it was why that game was chosen.
+    priv run: str = ""
+    priv led: bool = false
+    /// The file with the settings that only horde mode has, while that plays.
+    priv own_settings: str = ""
+    /// Shown at the start: why the game before has ended.
+    priv notice: str = ""
+    /// Whether the main menu opens first, because somebody was in the menus.
+    priv shows_menu: bool = false
+    /// The mods of the page, and which files have a tick or have lost it.
+    priv mods: Vec<Mod> = []
+    priv ticks: Map<str, bool> = Map.new()
+    priv ticks_file: str = "mods.txt"
+}
+
+/// Horde mode has its own settings and ticks in the same folder.
+priv fn enter_mode(mut library: Library, horde: bool, options: Options) needs { std.sys.Fs } {
+    library.own_settings = if horde && options.config == "" { "${library.home}$HORDE_CONFIG" } else { "" }
+    library.ticks_file = if horde { "mods-horde.txt" } else { "mods.txt" }
+    library.ticks = read_ticks(small_text("${library.home}${library.ticks_file}"))
+}
+
+priv const HORDE_CONFIG: str = "horde.cfg"
+
+/// Plays in a window, one game after the other, until somebody quits.
+priv fn play_games(move options: Options) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sdl.Sdl, sdl.Copier, sdl.Calls, draw.Pieces, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    let library = Library { home: home_folder(own), shipped: shipped_folder(own), keeps: is_installed(own, std.sys.Env.var("APPDIR") ?? "") }
+    enter_mode(mut library, options.horde, options)
+    let stage = Stage {}
+    defer close_stage(mut stage)
+    let tested = options.frames != 0 || options.hidden || options.size != "" || options.picture != ""
+    try {
+        let choice = first_choice(mut library, options)?
+        let before: Option<Choice> = .None
+        loop {
+            options.iwad = choice.iwad.clone()
+            options.files = choice.files.clone()
+            if options.horde != choice.horde { enter_mode(mut library, choice.horde, options) }
+            options.horde = choice.horde
+            use_mods(mut options, library)
+            let in_run = options.horde && !in_level(options)
+            if in_run && (options.wave != "" || options.compare) { options.warp = ["1", "1"] }
+            let failure = ""
+            try {
+                let next = play_once(options, mut library, mut stage)?
+                let .Some(wanted) = next else { return }
+                // Horde mode starts anew for its mods, which is no choice of another game.
+                if !choice.horde || wanted != choice { keep_choice(library, wanted) }
+                before = .Some(choice)
+                choice = wanted
+            } catch {
+                Error { message } => failure = message
+                sdl.Error { message } => fail Error { message }
+                std.sys.IoError { kind, path } => failure = "$path: $kind"
+            }
+            if failure != "" && drop_ticks(mut library, options) {
+                // Nobody can tell which mod it was, or whether it was one, so the game first goes on without them.
+                std.sys.Stdio.eprintln("boom: $failure")
+                let _ = try std.sys.Fs.write("${library.home}$LAST_ERROR", std.bytes.of_str("${choice.iwad}\n${std.text.join(choice.files, "\n")}\nmods: ${std.text.join(options.mods, ", ")}\n$failure\n"))
+                library.notice = "The game stopped, so your mods are off now. One of them may be broken. Turn them on one by one to find it"
+            } else if failure != "" {
+                // An add-on that breaks does not end the program: the game before it goes on.
+                let safe: Option<Choice> = if before is .Some(_) { before } else if !choice.files.is_empty() { .Some(Choice { iwad: choice.iwad.clone(), horde: choice.horde }) } else { .None }
+                let .Some(other) = safe else { fail Error { message: failure } }
+                if in_level(options) && !in_run || options.loadgame != "" { fail Error { message: failure } }
+                std.sys.Stdio.eprintln("boom: $failure")
+                // Nobody sees the console, so the whole reason also stays in a file.
+                let _ = try std.sys.Fs.write("${library.home}$LAST_ERROR", std.bytes.of_str("${choice.iwad}\n${std.text.join(choice.files, "\n")}\n$failure\n"))
+                library.notice = "${leaf(if choice.files.is_empty() { choice.iwad.clone() } else { choice.files[0].clone() })} stopped. ${reason(failure)}"
+                choice = other
+                before = .None
+                keep_choice(library, choice)
+            }
+            // They were for the first game only.
+            options.warp = []
+            options.skill = ""
+            options.episode = ""
+            options.demo = ""
+            options.record = ""
+            options.record_script = ""
+            options.loadgame = ""
+            options.input = ""
+            options.wave = ""
+            options.compare = false
+            options.replay = ""
+        }
+    } catch {
+        Error { message } => {
+            // The message must not lie behind the picture of the game.
+            close_stage(mut stage)
+            let driver = std.sys.Env.var("SDL_VIDEODRIVER") ?? ""
+            if !tested && driver != "dummy" && driver != "offscreen" { sdl.tell("Blood Doom", message) }
+            fail Error { message }
+        }
+    }
+}
+
+/// Gives a game the mods with a tick. A demo that comes from the command line plays without them, as does a recording.
+priv fn use_mods(mut options: Options, library: Library) needs { std.sys.Fs } {
+    let plain = "${options.demo}${options.record}${options.record_script}${options.replay}" != ""
+    let on = ticked(find_mods(library, false), look_at(options.iwad).closed, options.files)
+    options.packs = on.packs.clone()
+    options.mods = if plain { [] } else { on.files.clone() }
+    options.patches = if plain { [] } else { on.patches.clone() }
+    options.ruling = if plain { [] } else { on.rules.clone() }
+    for path in options.deh { options.ruling.push(path.clone()) }
+}
+
+/// Why a game stopped, without the tic in which it did.
+priv fn reason(failure: str) -> str {
+    let words = failure.split(": ")
+    for i in 1..words.len() { if words[i].starts_with("tic ") && i + 1 < words.len() { return std.text.join(words[i + 1..].to_vec(), ": ") } }
+    failure.clone()
+}
+
+/// Plays one game, and gives the next one if somebody has chosen that.
+priv fn play_once(options: Options, mut library: Library, mut stage: Stage) -> Option<Choice> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, sdl.Sdl, sdl.Copier, sdl.Calls, draw.Pieces, std.tasks.Tasks } fails { Error, sdl.Error, std.sys.IoError } {
+    let path = if options.config == "" { "${library.home}default.cfg" } else { options.config.clone() }
+    let settings = load_both(path, library.own_settings, if options.config == "" { "${library.home}$HORDE_CONFIG" } else { "" })
+    open_early(mut stage, settings, options)?
+    play_live(load(options)?, options, settings, path, mut library, mut stage)?
+}
+
+/// The game to start with: the one of the command line or of a dropped file, then the last one, then the best there is.
+priv fn first_choice(mut library: Library, options: Options) -> Choice needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let wanted = options.dropped.filter { path => !are_runs([path.clone()]) }
+    for path in options.dropped { if are_runs([path.clone()]) { library.run = path.clone() } }
+    if options.iwad != "" {
+        let found = look_at(options.iwad)
+        // An add-on in place of the game means the same as one that is dropped.
+        if found.game || found.family == .Any || !wanted.is_empty() { return Choice { iwad: options.iwad.clone(), files: options.files.clone(), horde: options.horde } }
+        wanted = [options.iwad.clone()]
+    }
+    let last = last_choice(library)
+    if options.horde && last is .Some(choice) && !choice.horde { last = .None }
+    // Horde mode has no races.
+    if library.run != "" && !options.horde && last is .Some(choice) { last = .Some(Choice { horde: false, ..choice.clone() }) }
+    // Mods play with the last game.
+    let mods: Vec<str> = if options.iwad == "" && are_mods(wanted) { std.mem.take(mut wanted) } else { [] }
+    if !mods.is_empty() {
+        let game = last ?? if options.horde { horde_choice(mut library)? } else { best_choice(mut library)? }
+        if game.horde != options.horde { enter_mode(mut library, game.horde, options) }
+        let choice = take_mods(mut library, game, mods)?
+        keep_choice(library, choice)
+        return choice
+    }
+    for path in options.files { wanted.push(path.clone()) }
+    if wanted.is_empty() && last is .Some(choice) { return choice }
+    library.found = find_games(library.home, library.shipped, Choice {})
+    if !wanted.is_empty() {
+        let choice = Choice { horde: options.horde, ..dropped_choice(library.found, wanted)? }
+        if options.dropped.len() > 0 && library.run == "" { keep_choice(library, choice) }
+        return choice
+    }
+    if options.horde { return horde_choice(mut library)? }
+    let games = library.found.filter { found => found.game }
+    if games.is_empty() {
+        fail Error { message: "No game data found. Put doom1.wad (the free shareware game), doom.wad or doom2.wad in the WADs folder" }
+    }
+    // The shareware game comes with the program, so it is no reason to ask.
+    library.asks = games.filter({ found => found.name != "DOOM Shareware" }).len() > 1 && !in_level(options) && options.loadgame == ""
+    std.sys.Stdio.eprintln("boom: the game data is ${games[0].path}")
+    Choice { iwad: games[0].path.clone() }
+}
+
+/// Horde mode with the best game for it.
+priv fn horde_choice(mut library: Library) -> Choice needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    library.found = find_games(library.home, library.shipped, Choice { horde: true })
+    for i in 0..library.found.len() {
+        if library.found[i].horde && choice_of(library.found, i, "") is .Some(choice) { return choice }
+    }
+    fail Error { message: horde.NEEDS }
+}
+
+/// The best game that is there, for mods that come before anybody has chosen one.
+priv fn best_choice(mut library: Library) -> Choice needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    library.found = find_games(library.home, library.shipped, Choice {})
+    for found in library.found { if found.game { return Choice { iwad: found.path.clone() } } }
+    fail Error { message: "No game data found. Put doom1.wad (the free shareware game), doom.wad or doom2.wad in the WADs folder" }
+}
+
+/// Shows a folder, and makes it first if there is none.
+priv fn show_folder(place: str) needs { std.sys.Fs, sdl.Sdl } {
+    let _ = try std.sys.Fs.make_dir_all(place)
+    let .Ok(whole) = try std.sys.Fs.resolve(place) else { return }
+    sdl.open_folder(if IS_WINDOWS { whole } else { "file://${whole.replace("%", "%25").replace(" ", "%20")}" })
+}

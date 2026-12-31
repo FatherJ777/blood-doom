@@ -1,0 +1,31 @@
+namespace boom
+
+test "at full speed the clock keeps the tics of the real one" {
+    let start: u64 = 123456789
+    let f = new_flow(start)
+    let tics: u64 = 0
+    for i in 1u64..=1650 {
+        let now = start + i * 1000000 / 165
+        tics += move_clock(mut f, now)
+        assert tic_part(f) == ((now * RATE % SECOND << 16) / SECOND).to_i64()
+        assert missing_sound(mut f, 0) == 0
+    }
+    assert tics == (start + 10 * SECOND) * RATE / SECOND - start * RATE / SECOND
+}
+
+test "slow motion makes a fifth of the tics, and the sound none less" {
+    let f = new_flow(0)
+    f.slows = true
+    let tics: u64 = 0
+    let sounds: u64 = 0
+    for i in 1u64..=1650 {
+        let ran = move_clock(mut f, i * 1000000 / 165)
+        tics += ran
+        sounds += ran + missing_sound(mut f, ran)
+    }
+    assert tics >= 70 && tics <= 74
+    assert sounds >= 349 && sounds <= 351
+    f.slows = false
+    move_clock(mut f, 11 * SECOND)
+    assert f.speed == FULL_SPEED && !is_slow(f)
+}

@@ -1,0 +1,31 @@
+namespace sdl
+
+test "every pixel counts as much as every other, whatever the sizes" {
+    for (from, to) in [(7680u64, 2560u64), (3840, 2560), (2160, 1440), (4320, 1080), (4320, 1440), (1441, 1440), (10240, 3440), (5, 5)] {
+        let (covered, shares) = covers(from, to)
+        assert covered.len() == to && covered[0].first == 0
+        let next: u64 = 0
+        for c in covered {
+            let sum: u32 = 0
+            for i in 0..c.count { sum += shares[(c.at + i).to_u64()] }
+            assert sum == 256
+            // Nothing is left out between two of them.
+            assert c.first.to_u64() <= next
+            next = (c.first + c.count).to_u64()
+        }
+        assert next == from
+    }
+}
+
+test "a smaller picture has the average of the colours" {
+    let small = Small {}
+    // Two rows of four pixels, and a fifth that does not show.
+    let pixels: Vec<u32> = [0xff0000, 0x0000ff, 0x204060, 0x204060, 0x123456, 0xff0000, 0x0000ff, 0x204060, 0x204060, 0x123456]
+    provide { std.tasks.PoolTasks } {
+        shrink(mut small, pixels, 4, 2, 5, (2, 1))
+        assert small.pixels == [0x800080u32, 0x204060]
+        let white: Vec<u32> = Vec.filled(100 * 90, 0xffffffu32)
+        shrink(mut small, white, 100, 90, 100, (37, 31))
+        assert small.pixels.len() == 37 * 31 && small.pixels.all({ p => p == 0xffffff })
+    }
+}

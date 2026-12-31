@@ -1,0 +1,425 @@
+namespace play
+
+// What frames of MBF and MBF21 do, by the public specifications of both. An action reads what it needs from
+// `StateMore.args` of the state that has just begun.
+
+priv fn args_of(g: Game, state: Option<StateId>) -> [i32; 8] {
+    if state is .Some(id) && !g.tables.state_more.is_empty() { g.tables.state_more[id.index()].args } else { [0; 8] }
+}
+
+priv fn arg_state(arg: i32) -> Option<StateId> { if arg <= 0 { .None } else { .Some(Numbered.of(arg.to_u64() - 1)) } }
+priv fn arg_kind(arg: i32) -> Option<Kind> { if arg <= 0 { .None } else { .Some(Numbered.of(arg.to_u64() - 1)) } }
+priv fn arg_sound(g: Game, arg: i32) -> Option<Sound> {
+    if arg <= 0 || arg.to_u64() > g.tables.sounds.len() { .None } else { .Some(g.tables.sounds[arg.to_u64() - 1]) }
+}
+
+/// Degrees in 16.16 as an angle.
+@overflow(wrap)
+priv fn turn_of(degrees: i32) -> u32 { ((degrees.to_i64() << 16) / 360).to_u32() }
+
+/// The same for the width of something. It counts in whole parts of a degree, which leaves a trace in the last digits.
+@overflow(wrap)
+priv fn width_of(degrees: i32) -> u32 { (degrees.to_i64() * DEGREE >> 16).to_u32() }
+priv const DEGREE: i64 = 0x1_0000_0000 / 360
+
+/// How steep something falls that points down by an angle. Straight up and down is as far as it goes.
+@overflow(wrap)
+priv fn fall_of(angle: i64) -> i32 {
+    let down = std.num.clamp(angle, -(QUARTER_TURN.to_i64()), QUARTER_TURN.to_i64())
+    math.TANGENT[std.num.min((QUARTER_TURN.to_i64() - down >> 19).to_u64(), 4095)]
+}
+@overflow(wrap)
+priv fn fall_by(degrees: i32) -> i32 {
+    if degrees < 0 { fall_of(-(width_of(0 - degrees).to_i64())) } else { fall_of(width_of(degrees).to_i64()) }
+}
+
+/// A random part of a width, to both sides.
+@overflow(wrap)
+priv fn scatter(mut g: Game, degrees: i32) -> i64 {
+    width_of(if degrees < 0 { 0 - degrees } else { degrees }).to_i64() * spread(mut g).to_i64() / 255
+}
+
+priv fn dice(mut g: Game, base: i32, sides: i32) -> i32 { (random(mut g) % std.num.max(sides, 1) + 1).wrapping_mul(base) }
+
+@overflow(wrap)
+priv fn newer_action(mut g: Game, id: MobjId, action: ObjectAction) {
+    let at = id.index.to_u64()
+    let args = args_of(g, g.mobjs[at].state)
+    let target = g.mobjs[at].target
+    match action {
+        .Detonate => {
+            let damage = g.tables.kind(g.mobjs[at].kind).damage
+            blast_around(mut g, id, target, damage, damage)
+        }
+        .Mushroom => grow_mushroom(mut g, id, if args[0] == 0 { 4 * UNIT } else { args[0] }, if args[1] == 0 { UNIT / 2 } else { args[1] })
+        .SpawnThing => {
+            let .Some(kind) = arg_kind(args[0]) else { return }
+            let made = spawn_mobj(mut g, g.mobjs[at].x, g.mobjs[at].y, kind)
+            g.mobjs[made.index.to_u64()].z = g.mobjs[at].z + (args[1] << 16)
+            take_side(mut g, made, id)
+        }
+        .TurnBy => g.mobjs[at].angle += turn_of(args[0] << 16)
+        .FaceWay => g.mobjs[at].angle = turn_of(args[0] << 16)
+        .Scratch => {
+            let .Some(prey) = target else { return }
+            face_target(mut g, id)
+            if !reaches(g, id, prey) { return }
+            if arg_sound(g, args[1]) is .Some(sound) { start_sound(mut g, sound, .Mobj(id)) }
+            damage_mobj(mut g, prey, .Some(id), .Some(id), args[0])
+        }
+        .PlaySound => if arg_sound(g, args[0]) is .Some(sound) { start_sound(mut g, sound, if args[1] != 0 { .None } else { .Mobj(id) }) }
+        .LineEffect => work_line_effect(mut g, id, args[0], args[1])
+        .Die => damage_mobj(mut g, id, .None, .None, g.mobjs[at].health)
+        .BetaSkull => {
+            let .Some(prey) = target else { return }
+            if g.mobjs[prey.index.to_u64()].kind == .Skull { return }
+            let info = g.tables.kind(g.mobjs[at].kind)
+            if info.attack_sound is .Some(sound) { start_sound(mut g, sound, .Mobj(id)) }
+            face_target(mut g, id)
+            let points = dice(mut g, info.damage, 8)
+            damage_mobj(mut g, prey, .Some(id), .Some(id), points)
+        }
+        .Stop => {
+            g.mobjs[at].momx = 0
+            g.mobjs[at].momy = 0
+            g.mobjs[at].momz = 0
+        }
+        .SpawnObject => spawn_object(mut g, id, args)
+        .MonsterProjectile => {
+            let .Some(kind) = arg_kind(args[0]) else { return }
+            if target is .None { return }
+            face_target(mut g, id)
+            let missile = throw_missile(mut g, id, target, kind)
+            aim_missile(mut g, missile, id, args)
+            g.mobjs[missile.index.to_u64()].tracer = target
+        }
+        .MonsterBullets => {
+            if target is .None { return }
+            face_target(mut g, id)
+            if g.tables.kind(g.mobjs[at].kind).attack_sound is .Some(sound) { start_sound(mut g, sound, .Mobj(id)) }
+            let slope = slope_ahead(mut g, id)
+            for _ in 0..args[2] {
+                let points = dice(mut g, args[3], args[4])
+                shoot_scattered(mut g, id, slope, args[0], args[1], points)
+            }
+        }
+        .MonsterMelee => {
+            let .Some(prey) = target else { return }
+            let range = if args[3] == 0 { g.tables.more(g.mobjs[at].kind).reach } else { args[3] }
+            face_target(mut g, id)
+            if !reaches_by(g, id, prey, range) { return }
+            if arg_sound(g, args[2]) is .Some(sound) { start_sound(mut g, sound, .Mobj(id)) }
+            let points = dice(mut g, args[0], args[1])
+            damage_mobj(mut g, prey, .Some(id), .Some(id), points)
+        }
+        .RadiusDamage => blast_around(mut g, id, target, args[0], args[1])
+        .NoiseAlert => if target is .Some(source) { make_noise_at(mut g, source, id) }
+        .HealChase => if !raise_body(mut g, id, arg_state(args[0]), arg_sound(g, args[1])) { chase(mut g, id) }
+        .SeekTracer => seek(mut g, id, width_of(args[0]), width_of(args[1]))
+        .FindTracer => {
+            if g.mobjs[at].tracer is .None { g.mobjs[at].tracer = nearest_prey(g, id, target, width_of(args[0]), args[1]) }
+        }
+        .ClearTracer => g.mobjs[at].tracer = .None
+        .AddFlags => change_flags(mut g, id, all_bits(g.mobjs[at]) | args[0].to_u32(), g.mobjs[at].traits.bits | args[1].to_u32())
+        .RemoveFlags => change_flags(mut g, id, all_bits(g.mobjs[at]) & ~args[0].to_u32(), g.mobjs[at].traits.bits & ~args[1].to_u32())
+        _ => {}
+    }
+}
+
+/// Whether an action only goes on to another state, and whether it does so now. Jumps can lead to jumps, so these stay
+/// out of the large function above.
+priv fn is_jump(action: ObjectAction) -> bool {
+    action is .RandomJump | .JumpHealth | .JumpTargetSeen | .JumpTracerSeen | .JumpTargetCloser | .JumpTracerCloser | .JumpFlags
+}
+
+priv fn jumps(mut g: Game, id: MobjId, action: ObjectAction, args: [i32; 8]) -> bool {
+    let at = id.index.to_u64()
+    match action {
+        .RandomJump => random(mut g) < args[1]
+        .JumpHealth => g.mobjs[at].health < args[1]
+        .JumpTargetSeen | .JumpTracerSeen => {
+            let .Some(other) = (if action == .JumpTargetSeen { g.mobjs[at].target } else { g.mobjs[at].tracer }) else { return false }
+            let to = other.index.to_u64()
+            if args[1] > 0 && !is_ahead(g.mobjs[at], g.mobjs[to], width_of(args[1])) { return false }
+            sees(g.level, g.mobjs[at], g.mobjs[to])
+        }
+        .JumpTargetCloser | .JumpTracerCloser => {
+            let .Some(other) = (if action == .JumpTargetCloser { g.mobjs[at].target } else { g.mobjs[at].tracer }) else { return false }
+            distance_between(g.mobjs[at], g.mobjs[other.index.to_u64()]) < args[1]
+        }
+        .JumpFlags => {
+            let (older, newer) = (args[1].to_u32(), args[2].to_u32())
+            all_bits(g.mobjs[at]) & older == older && g.mobjs[at].traits.bits & newer == newer
+        }
+        _ => false
+    }
+}
+
+/// The older flags of an object, with those that MBF has put among them.
+priv const AMONG_OLDER: u32 = 0xf0000000
+
+priv fn all_bits(m: Mobj) -> u32 { m.flags.bits() | m.traits.bits & AMONG_OLDER | m.color.to_u32() << 26 }
+
+/// The flags of objects that are in no list of a sector or of a block.
+priv const NOT_LISTED: u32 = 0x18
+
+priv fn change_flags(mut g: Game, id: MobjId, bits: u32, newer: u32) {
+    let at = id.index.to_u64()
+    // It leaves its lists by the old flags, and joins them by the new ones. The order in a list counts, so an object
+    // stays where it is as long as neither of these flags changes.
+    let listed = (all_bits(g.mobjs[at]) ^ bits) & NOT_LISTED != 0
+    if listed { unlink(mut g, id) }
+    g.mobjs[at].flags = flags_of(bits)
+    g.mobjs[at].color = (bits >> 26 & 3).to_u8()
+    g.mobjs[at].traits.bits = newer & ~AMONG_OLDER | bits & AMONG_OLDER
+    if listed { link(mut g, id) }
+    if g.mobjs[at].has(FRIEND) { g.level.friends = true }
+}
+
+/// What somebody makes is on their side.
+priv fn take_side(mut g: Game, id: MobjId, maker: MobjId) {
+    let at = id.index.to_u64()
+    g.mobjs[at].traits.bits = g.mobjs[at].traits.bits & ~FRIEND | g.mobjs[maker.index.to_u64()].traits.bits & FRIEND
+}
+
+/// Whether something lies in the part of a circle in which an object looks.
+@overflow(wrap)
+priv fn is_ahead(m: Mobj, other: Mobj, width: u32) -> bool {
+    let aside = math.angle(m.x, m.y, other.x, other.y) - m.angle
+    aside <= width / 2 || aside >= 0 - width / 2
+}
+
+/// Turns a missile that has just started, lets it climb, and moves its start.
+@overflow(wrap)
+priv fn aim_missile(mut g: Game, missile: MobjId, from: MobjId, args: [i32; 8]) {
+    let at = missile.index.to_u64()
+    if g.mobjs[at].removed { return }
+    let speed = speed_of(g, g.mobjs[at].kind)
+    g.mobjs[at].angle += turn_of(args[1])
+    fly_ahead(mut g.mobjs[at], speed)
+    g.mobjs[at].momz += math.multiply(speed, fall_by(args[2]))
+    let across = table_index(g.mobjs[from.index.to_u64()].angle - HALF_TURN / 2)
+    unlink(mut g, missile)
+    g.mobjs[at].x += math.multiply(args[3], math.cosine(across))
+    g.mobjs[at].y += math.multiply(args[3], math.SINE[across])
+    g.mobjs[at].z += args[4]
+    g.mobjs[at].sector = sector_at(g.level, g.mobjs[at].x, g.mobjs[at].y)
+    link(mut g, missile)
+}
+
+@overflow(wrap)
+priv fn shoot_scattered(mut g: Game, id: MobjId, slope: i32, wide: i32, high: i32, points: i32) {
+    let angle = g.mobjs[id.index.to_u64()].angle + scatter(mut g, wide).to_u32()
+    let climb = slope + fall_of(scatter(mut g, high))
+    shoot(mut g, id, angle, SHOT_RANGE, climb, points)
+}
+
+@overflow(wrap)
+priv fn spawn_object(mut g: Game, id: MobjId, args: [i32; 8]) {
+    let .Some(kind) = arg_kind(args[0]) else { return }
+    let at = id.index.to_u64()
+    let angle = g.mobjs[at].angle + turn_of(args[1])
+    let way = table_index(angle)
+    let (cosine, sine) = (math.cosine(way), math.SINE[way])
+    let x = g.mobjs[at].x + math.multiply(args[2], cosine) - math.multiply(args[3], sine)
+    let y = g.mobjs[at].y + math.multiply(args[2], sine) + math.multiply(args[3], cosine)
+    let made = spawn_mobj(mut g, x, y, kind)
+    let new = made.index.to_u64()
+    g.mobjs[new].z = g.mobjs[at].z + args[4]
+    g.mobjs[new].angle = angle
+    g.mobjs[new].momx = math.multiply(args[5], cosine) - math.multiply(args[6], sine)
+    g.mobjs[new].momy = math.multiply(args[5], sine) + math.multiply(args[6], cosine)
+    g.mobjs[new].momz = args[7]
+    if g.mobjs[new].flags.missile || g.mobjs[new].has(BOUNCES) {
+        if g.mobjs[at].flags.missile || g.mobjs[at].has(BOUNCES) {
+            g.mobjs[new].target = g.mobjs[at].target
+            g.mobjs[new].tracer = g.mobjs[at].tracer
+        } else {
+            g.mobjs[new].target = .Some(id)
+            g.mobjs[new].tracer = g.mobjs[at].target
+        }
+    }
+    take_side(mut g, made, id)
+}
+
+/// An explosion that throws a fountain of the mancubus's fireballs.
+@overflow(wrap)
+priv fn grow_mushroom(mut g: Game, id: MobjId, height: i32, speed: i32) {
+    let at = id.index.to_u64()
+    blast(mut g, id, g.mobjs[at].target, 128)
+    let half = g.tables.kind(g.mobjs[at].kind).damage
+    let i = -half
+    while i <= half {
+        let j = -half
+        while j <= half {
+            let x = g.mobjs[at].x + (i << 16)
+            let y = g.mobjs[at].y + (j << 16)
+            let z = g.mobjs[at].z + math.distance(i, j).wrapping_mul(height)
+            let ball = throw_missile_to(mut g, id, x, y, z, false, .MancubusFireball).index.to_u64()
+            g.mobjs[ball].momx = math.multiply(g.mobjs[ball].momx, speed)
+            g.mobjs[ball].momy = math.multiply(g.mobjs[ball].momy, speed)
+            g.mobjs[ball].momz = math.multiply(g.mobjs[ball].momz, speed)
+            g.mobjs[ball].flags.no_gravity = false
+            j += 8
+        }
+        i += 8
+    }
+}
+
+/// Turns a missile towards what it follows, and lets it climb or sink to the middle of it.
+@overflow(wrap)
+priv fn seek(mut g: Game, id: MobjId, near: u32, most: u32) {
+    let at = id.index.to_u64()
+    let .Some(prey) = g.mobjs[at].tracer else { return }
+    let to = prey.index.to_u64()
+    if !g.mobjs[to].flags.shootable {
+        g.mobjs[at].tracer = .None
+        return
+    }
+    let aside = angle_to(g, id, prey) - g.mobjs[at].angle
+    let left = aside < HALF_TURN
+    let turn = if left { aside } else { 0 - aside }
+    if turn > near { turn = std.num.min(turn / 2, most) }
+    if left { g.mobjs[at].angle += turn } else { g.mobjs[at].angle -= turn }
+    let speed = speed_of(g, g.mobjs[at].kind)
+    fly_ahead(mut g.mobjs[at], speed)
+    let flight = flight_time(distance_between(g.mobjs[at], g.mobjs[to]), speed)
+    g.mobjs[at].momz = (g.mobjs[to].z + g.mobjs[to].height / 2 - g.mobjs[at].z) / flight
+}
+
+/// The nearest one that a missile of `shooter` would be after, by rings of map blocks around it.
+priv fn nearest_prey(g: Game, id: MobjId, shooter: Option<MobjId>, width: u32, blocks: i32) -> Option<MobjId> {
+    let m: view Mobj = g.mobjs[id.index.to_u64()]
+    let best: Option<MobjId> = .None
+    let least = blocks.wrapping_mul(128)
+    if least <= 0 || least > 30000 { least = 30000 }
+    least = least << 16
+    for i in 0..g.mobjs.len() {
+        let o: view Mobj = g.mobjs[i]
+        if !o.flags.shootable || o.removed || o.health <= 0 { continue }
+        let away = distance_between(m, o)
+        if away >= least || away < 0 { continue }
+        let one = MobjId { index: i.to_u32() }
+        if shooter == .Some(one) || one == id { continue }
+        if shooter is .Some(from) && !are_enemies(g, from, one) { continue }
+        if width != 0 && !is_ahead(m, o, width) || !sees(g.level, m, o) { continue }
+        best = .Some(one)
+        least = away
+    }
+    best
+}
+
+/// Players and their friends stand on one side, all other monsters on the other one. Whom somebody hunts already is an
+/// enemy too.
+priv fn are_enemies(g: Game, id: MobjId, other: MobjId) -> bool {
+    let a: view Mobj = g.mobjs[id.index.to_u64()]
+    let b: view Mobj = g.mobjs[other.index.to_u64()]
+    if a.target == .Some(other) { return true }
+    if b.player is .None && !b.flags.count_kill && !b.has(FRIEND) && g.tables.kind(b.kind).see is .None { return false }
+    is_on_players_side(a) != is_on_players_side(b)
+}
+
+priv fn is_on_players_side(m: Mobj) -> bool { m.player is .Some(_) || m.has(FRIEND) }
+
+/// What a weapon of MBF or MBF21 does.
+@overflow(wrap)
+priv fn newer_weapon_action(mut g: Game, player: u64, slot: u64, id: MobjId, action: WeaponAction) {
+    let at = id.index.to_u64()
+    let args = args_of(g, g.players[player].sprites[slot].state)
+    let weapon = g.players[player].weapon
+    let ammo = g.tables.weapon(weapon).ammo
+    match action {
+        .OldBfg => {
+            use_ammo(mut g, player, 1)
+            g.players[player].extra_light = 2
+            for number in [MBF_PLASMA, MBF_PLASMA + 1] {
+                let .Some(kind) = kind_numbered(g.tables, number) else { continue }
+                let ball = fire_missile(mut g, id, kind)
+                let turn = ((random(mut g) & 127) - 64).wrapping_mul((HALF_TURN / 2 / 768).to_i32()).to_u32()
+                let climb = fall_of(((64 - (random(mut g) & 127)) * 90 * UNIT / 640).to_i64() * DEGREE >> 16)
+                let to = ball.index.to_u64()
+                if g.mobjs[to].removed { continue }
+                turn_missile(mut g, ball, turn)
+                g.mobjs[to].momz += math.multiply(speed_of(g, kind), climb)
+            }
+        }
+        .Projectile => {
+            let .Some(kind) = arg_kind(args[0]) else { return }
+            let aimed = aim_around(mut g, id)
+            let missile = fire_missile(mut g, id, kind)
+            // One that starts inside a wall or a monster has exploded by now.
+            if g.tables.kind(kind).flags.missile && !g.mobjs[missile.index.to_u64()].flags.missile { return }
+            aim_missile(mut g, missile, id, args)
+            if aimed is .Some(found) { g.mobjs[missile.index.to_u64()].tracer = .Some(found.target) }
+        }
+        .Bullets => {
+            g.slope = if aim_around(mut g, id) is .Some(found) { found.slope } else { 0 }
+            for _ in 0..args[2] {
+                let points = dice(mut g, args[3], args[4])
+                shoot_scattered(mut g, id, g.slope, args[0], args[1], points)
+            }
+        }
+        .Melee => {
+            let range = if args[4] == 0 { g.tables.more(g.mobjs[at].kind).reach } else { args[4] }
+            let points = dice(mut g, args[0], args[1])
+            if g.players[player].berserk != 0 { points = (points.to_i64() * args[2].to_i64() >> 16).to_i32() }
+            let angle = g.mobjs[at].angle + (spread(mut g).to_u32() << 18)
+            let found = aim(mut g, id, angle, range)
+            shoot(mut g, id, angle, range, if found is .Some(aimed) { aimed.slope } else { 0 }, points)
+            let .Some(aimed) = found else { return }
+            if arg_sound(g, args[3]) is .Some(sound) { start_sound(mut g, sound, .Mobj(id)) }
+            g.mobjs[at].angle = angle_to(g, id, aimed.target)
+        }
+        .PlaySound => if arg_sound(g, args[0]) is .Some(sound) { start_sound(mut g, sound, if args[1] != 0 { .None } else { .Mobj(id) }) }
+        .Jump => if random(mut g) < args[1] { set_sprite_state(mut g, player, slot, arg_state(args[0])) }
+        .ConsumeAmmo => {
+            let .Some(kind) = ammo else { return }
+            let amount = if args[0] == 0 { g.tables.shot_ammo(weapon) } else { args[0] }
+            let left = g.players[player].ammo[kind.index()]
+            g.players[player].ammo[kind.index()] = std.num.clamp(left - amount, 0, g.players[player].max_ammo[kind.index()])
+        }
+        .CheckAmmo => {
+            let .Some(kind) = ammo else { return }
+            let amount = if args[1] == 0 { g.tables.shot_ammo(weapon) } else { args[1] }
+            if g.players[player].ammo[kind.index()] < amount { set_sprite_state(mut g, player, slot, arg_state(args[0])) }
+        }
+        .RefireTo => {
+            if (args[1] != 0 || has_ammo(mut g, player)) && buttons(g, player) & ATTACK != 0 && g.players[player].next_weapon is .None
+                && g.players[player].health != 0 {
+                set_sprite_state(mut g, player, slot, arg_state(args[0]))
+            }
+        }
+        .GunFlashTo => {
+            if args[1] == 0 { set_mobj_state(mut g, id, .Some(.PlayAtk2)) }
+            set_sprite_state(mut g, player, FLASH, arg_state(args[0]))
+        }
+        .Alert => make_noise(mut g, id)
+        _ => {}
+    }
+}
+
+/// The number by which patches know the first of the two balls of the old BFG.
+priv const MBF_PLASMA: u32 = 141
+
+/// The kind that patches know by a number behind those of 1993, if a mod uses it.
+priv fn kind_numbered(t: Tables, number: u32) -> Option<Kind> {
+    let .Some(row) = t.added_kinds.find_index({ known => known == number }) else { return .None }
+    .Some(Numbered.of(KINDS.len() + row))
+}
+
+/// What a line of a map would do if somebody crossed it, once for each object. The first line of the level stands in.
+priv fn work_line_effect(mut g: Game, id: MobjId, special: i32, tag: i32) {
+    if special == 0 || g.mobjs[id.index.to_u64()].has(WORKED) || g.level.lines.is_empty() { return }
+    g.mobjs[id.index.to_u64()].traits.bits |= WORKED
+    let line = LineId { index: 0 }
+    let (own_special, own_tag) = (g.level.lines[0].special, g.level.lines[0].tag)
+    g.level.lines[0].special = special
+    g.level.lines[0].tag = tag
+    let player = g.mobjs[id.index.to_u64()].player
+    g.mobjs[id.index.to_u64()].player = .Some(player ?? 0)
+    use_line(mut g, id, line)
+    if g.level.lines[0].special == special { let _ = cross_line(mut g, id, line, false) }
+    g.mobjs[id.index.to_u64()].player = player
+    g.level.lines[0].special = own_special
+    g.level.lines[0].tag = own_tag
+}

@@ -1,0 +1,105 @@
+namespace play
+
+// Where in the tree of the map a search for a sector can start. A large map has 15 to 20 nodes on the way down to a
+// place, and crowds of monsters look one up for each step that they try. All nodes that a whole square of the map is
+// on one side of lead to the same child for every place in it, so the way starts below them.
+
+/// The size of a square, 128 units.
+priv const SQUARE_SHIFT: i64 = 23
+/// A larger map goes without.
+priv const MOST_SHORTCUTS: i64 = 262144
+/// So near to the line of a node, `is_left` may round to the other side. The first is for the whole lengths that it
+/// multiplies, the second for the lengths as they are.
+priv const UNSURE: f64 = 262144.0
+priv const UNSURE_WHOLE: f64 = 17179869184.0
+
+pub struct Shortcuts {
+    priv x: i32 = 0
+    priv y: i32 = 0
+    priv width: i32 = 0
+    priv height: i32 = 0
+    /// The child that has all places of each square.
+    priv starts: Vec<Child> = []
+}
+
+/// Some squares, by the numbers of their columns and rows. The last ones are not among them.
+@derive(Copy)
+priv struct Block {
+    priv left: i64
+    priv bottom: i64
+    priv right: i64
+    priv top: i64
+}
+
+priv fn find_shortcuts(l: Level) -> Shortcuts {
+    if l.nodes.len() < 2 || l.vertices.is_empty() { return Shortcuts {} }
+    let (left, right, bottom, top) = (std.i32.MAX, std.i32.MIN, std.i32.MAX, std.i32.MIN)
+    for v in l.vertices {
+        left = std.num.min(left, v.x)
+        right = std.num.max(right, v.x)
+        bottom = std.num.min(bottom, v.y)
+        top = std.num.max(top, v.y)
+    }
+    let width = (right.to_i64() - left.to_i64() >> SQUARE_SHIFT) + 1
+    let height = (top.to_i64() - bottom.to_i64() >> SQUARE_SHIFT) + 1
+    if width * height > MOST_SHORTCUTS { return Shortcuts {} }
+    let root: Child = .Node { index: l.nodes.len().to_u32() - 1 }
+    let s = Shortcuts { x: left, y: bottom, width: width.to_i32(), height: height.to_i32(), starts: Vec.filled((width * height).to_u64(), root) }
+    fill(l, mut s, root, Block { left: 0, bottom: 0, right: width, top: height })
+    s
+}
+
+/// Finds the children for some squares that are all in `part`.
+priv fn fill(l: Level, mut s: Shortcuts, part: Child, b: Block) {
+    let at = part
+    while at is .Node(index) {
+        let .Some(side) = common_side(l.nodes[index.to_u64()], s, b) else { break }
+        at = l.nodes[index.to_u64()].children[side]
+    }
+    let across = b.right - b.left
+    let up = b.top - b.bottom
+    if at is .Subsector(_) || across == 1 && up == 1 {
+        for row in b.bottom..b.top {
+            for column in b.left..b.right { s.starts[(row * s.width.to_i64() + column).to_u64()] = at }
+        }
+    } else if across >= up {
+        let middle = b.left + across / 2
+        fill(l, mut s, at, Block { right: middle, ..b })
+        fill(l, mut s, at, Block { left: middle, ..b })
+    } else {
+        let middle = b.bottom + up / 2
+        fill(l, mut s, at, Block { top: middle, ..b })
+        fill(l, mut s, at, Block { bottom: middle, ..b })
+    }
+}
+
+/// The side of a node that all places of some squares are on, if `is_left` is sure to say so for each of them.
+priv fn common_side(n: Node, s: Shortcuts, b: Block) -> Option<u64> {
+    let side: Option<u64> = .None
+    for column in [b.left, b.right] {
+        for row in [b.bottom, b.top] {
+            let x = s.x.to_i64() + (column << SQUARE_SHIFT) - n.x.to_i64()
+            let y = s.y.to_i64() + (row << SQUARE_SHIFT) - n.y.to_i64()
+            // There the distances of `is_left_of` wrap.
+            if x.abs() >= 0x7fffffff || y.abs() >= 0x7fffffff { return .None }
+            let whole = (n.dx >> 16).to_f64() * y.to_f64() - (n.dy >> 16).to_f64() * x.to_f64()
+            let exact = n.dx.to_f64() * y.to_f64() - n.dy.to_f64() * x.to_f64()
+            if std.f64.abs(whole) < UNSURE || std.f64.abs(exact) < UNSURE_WHOLE || whole > 0.0 != exact > 0.0 { return .None }
+            let here: u64 = if exact > 0.0 { 1 } else { 0 }
+            if side is .Some(other) && other != here { return .None }
+            side = .Some(here)
+        }
+    }
+    side
+}
+
+/// Where the way to a place starts, or the root.
+@inline
+@overflow(wrap)
+priv fn shortcut(s: Shortcuts, x: i32, y: i32) -> Option<Child> {
+    if s.starts.is_empty() || x < s.x || y < s.y { return .None }
+    let column = (x.to_i64() - s.x.to_i64() >> SQUARE_SHIFT).to_i32()
+    let row = (y.to_i64() - s.y.to_i64() >> SQUARE_SHIFT).to_i32()
+    if column >= s.width || row >= s.height { return .None }
+    .Some(s.starts[(row * s.width + column).to_u64()])
+}

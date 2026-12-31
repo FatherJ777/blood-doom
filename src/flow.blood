@@ -1,0 +1,58 @@
+namespace boom
+
+// The clock of a window. While the weapon wheel is open it goes slower than the real one. Only the time between two
+// tics changes, so a tic, a demo and a save are the same at any speed. The sound of the tics gets longer and lower with
+// them, see `Drag`.
+
+/// The usual speed, and the one under the wheel: a fifth.
+priv const FULL_SPEED: u64 = 1000
+priv const SLOW_SPEED: u64 = 200
+/// Microseconds from one to the other.
+priv const SPEED_CHANGE: u64 = 140000
+
+priv struct Flow {
+    /// The real time of the last look at it, in microseconds.
+    priv at: u64 = 0
+    /// How far the game is: its microseconds times `RATE`, and the finished tics in that.
+    priv game: u64 = 0
+    priv speed: u64 = FULL_SPEED
+    priv slows: bool = false
+    /// The same for the sound, in real time.
+    priv heard: u64 = 0
+    /// Tics of sound that are missing while the game is slow, or that came too early.
+    priv owed: i64 = 0
+}
+
+priv fn new_flow(now: u64) -> Flow { Flow { at: now, game: now * RATE, heard: now * RATE / SECOND } }
+
+/// Goes on to a time, and gives by how many tics the game moves.
+priv fn move_clock(mut f: Flow, now: u64) -> u64 {
+    let took = if now > f.at { now - f.at } else { 0 }
+    f.at = std.num.max(now, f.at)
+    let before = f.game / SECOND
+    // The middle of the change of speed is close enough.
+    let old = f.speed
+    let change = std.num.min(took, SPEED_CHANGE) * (FULL_SPEED - SLOW_SPEED) / SPEED_CHANGE
+    f.speed = if f.slows { std.num.max(f.speed, SLOW_SPEED + change) - change } else { std.num.min(f.speed + change, FULL_SPEED) }
+    f.game += took * RATE * ((old + f.speed) / 2) / FULL_SPEED
+    let heard = f.at * RATE / SECOND
+    let passed = heard - std.mem.replace(mut f.heard, heard)
+    f.owed = if is_slow(f) { f.owed + passed.to_i64() } else { 0 }
+    f.game / SECOND - before
+}
+
+/// How far the game is on its way to the next tic, where a whole one is `WHOLE`.
+priv fn tic_part(f: Flow) -> i64 { ((f.game % SECOND << 16) / SECOND).to_i64() }
+
+priv fn is_slow(f: Flow) -> bool { f.slows || f.speed != FULL_SPEED }
+
+/// The speed as a part of the usual one.
+priv fn speed_part(f: Flow) -> f64 { f.speed.to_f64() / FULL_SPEED.to_f64() }
+
+/// How many tics of sound have to come from outside the game's tics, of which so many just ran.
+priv fn missing_sound(mut f: Flow, ran: u64) -> u64 {
+    if !is_slow(f) { return 0 }
+    f.owed -= ran.to_i64()
+    if f.owed <= 0 { return 0 }
+    std.mem.replace(mut f.owed, 0).to_u64()
+}

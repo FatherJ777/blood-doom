@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Blood Doom
+Comment=Classic DOOM, rewritten in the Blood programming language
+Exec=blood-doom %F
+Icon=blood-doom
+Categories=Game;ActionGame;
+MimeType=application/x-doom;application/x-doom-wad;
+Terminal=false

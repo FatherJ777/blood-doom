@@ -1,0 +1,35 @@
+namespace boom
+
+priv fn same(a: Extras, b: Extras) -> bool { a.nomonsters == b.nomonsters && a.fast == b.fast && a.respawn == b.respawn }
+
+test "a save file keeps the rules, and one from before has none" {
+    let plain = save_file("A", wad.Wad.new(), play.Game {}, []).into_vec()
+    assert same(saved_rules(plain), Extras {})
+    for bits in 0..8 {
+        let rules = Extras { nomonsters: bits & 1 != 0, fast: bits & 2 != 0, respawn: bits & 4 != 0 }
+        let data = plain.clone()
+        for byte in rules_tail(rules).into_vec() { data.push(byte) }
+        assert read_save(data)?.is_some()
+        assert same(saved_rules(data), rules)
+        // One that is cut off there still loads.
+        assert same(saved_rules(data[..data.len() - 1]), Extras {})
+    }
+}
+
+test "new games take the chosen rules in a window, and none in a script" {
+    let a = App { extras: Extras { respawn: true } }
+    a.menu.rules.fast = true
+    assert same(next_rules(a, false), Extras {})
+    a.menu.live = true
+    assert same(next_rules(a, false), Extras { fast: true })
+    assert same(next_rules(a, true), Extras { respawn: true })
+}
+
+test "the options count only for the save of -loadgame" {
+    let a = App { extras: Extras { fast: true }, loads_first: true }
+    a.menu.live = true
+    let data = save_file("A", wad.Wad.new(), play.Game {}, []).into_vec()
+    for byte in rules_tail(Extras { respawn: true }).into_vec() { data.push(byte) }
+    assert same(loaded_rules(mut a, saved_rules(data)), Extras { fast: true, respawn: true })
+    assert same(loaded_rules(mut a, saved_rules(data)), Extras { respawn: true })
+}

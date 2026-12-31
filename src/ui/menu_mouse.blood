@@ -1,0 +1,125 @@
+namespace ui
+
+// The mouse in the menus of a window: it points at a row, a click chooses it or changes its value, a bar follows
+// the held button, and the right button goes back. Places are pixels of the menu's own screen.
+
+/// The rows above the picture of an item that still belong to it.
+priv const ROW_EDGE: u64 = 2
+/// The arrows of the level select are in the rows above this one, and that far from the sides.
+priv const ARROW_ROWS: u64 = 30
+priv const ARROW_COLUMNS: u64 = 40
+
+/// The item at a place.
+priv fn Menu.item_at(m: Menu, doom2: bool, place: (u64, u64)) -> Option<u64> {
+    if m.shows_help() { return .None }
+    let (_, top) = m.place(doom2)
+    let first_row = top - std.num.min(top, ROW_EDGE)
+    if place.1 < first_row { return .None }
+    let row = (place.1 - first_row) / m.rows_apart()
+    if row >= m.rows(doom2) { return .None }
+    .Some(m.first_shown(m.items(doom2).len()) + row)
+}
+
+/// Whether the rows wait for something else: an answer, a name or a key.
+priv fn Menu.waits(m: Menu) -> bool { m.prompt.is_some() || m.typing.is_some() || m.naming.is_some() || m.binding.is_some() }
+
+/// Moves the pointer to the row at a place.
+pub fn Menu.point(mut m: Menu, doom2: bool, place: (u64, u64)) {
+    if m.waits() { return }
+    let .Some(item) = m.item_at(doom2, place) else { return }
+    if item == m.item { return }
+    m.scroll = m.first_shown(m.items(doom2).len())
+    m.item = item
+    m.sound(.Pstop)
+}
+
+/// A click of the left button. It gives the key that does the same, or none if there is nothing to do or it is done.
+pub fn Menu.click(mut m: Menu, doom2: bool, place: Option<(u64, u64)>, shown: Shown) -> Option<MenuKey> {
+    if m.prompt is .Some(prompt) {
+        if !is_question(prompt) { return .Some(.Enter) }
+        // The answers are at the two sides of the last line.
+        let .Some((x, y)) = place else { return .None }
+        let line = question_top(live_lines(prompt, m.names, m.pad())) + 12 * (live_lines(prompt, m.names, m.pad()).len() - 1)
+        if y + 4 < line || y > line + 11 || x < 80 || x > 240 { return .None }
+        return .Some(.Character(if x < 164 { 'Y' } else { 'N' }))
+    }
+    if m.typing is .Some(_) || m.naming is .Some(_) || m.shows_help() { return .Some(.Enter) }
+    if m.binding is .Some(_) { return .None }
+    let .Some((x, y)) = place else { return .None }
+    if m.page == .Levels && y < ARROW_ROWS && m.levels.len() > 1 {
+        return if x < ARROW_COLUMNS { .Some(.Left) } else if x >= draw.WIDTH - ARROW_COLUMNS { .Some(.Right) } else { .None }
+    }
+    let .Some(item) = m.item_at(doom2, (x, y)) else { return .None }
+    m.point(doom2, (x, y))
+    let act = m.items(doom2)[item].act
+    if is_text(m.page) && bar_of(act, m, shown) is .Some((now, whole)) {
+        if x + 4 < VALUES || x >= VALUES + METER + 4 { return .None }
+        m.held_bar = .Some((m.page, act))
+        let _ = m.set_bar(act, now, bar_step(x.to_f64(), whole))
+        m.sound(.Stnmov)
+        return .None
+    }
+    // The arrow before a value goes to the one before.
+    if is_text(m.page) && is_value(act) && x >= VALUES && x < VALUES + 8 { return .Some(.Left) }
+    .Some(.Enter)
+}
+
+/// The step of a bar at a column. Beyond its ends it is the first or the last one.
+priv fn bar_step(column: f64, whole: i32) -> i32 {
+    (std.num.clamp((column - VALUES.to_f64()) / METER.to_f64(), 0.0, 1.0) * whole.to_f64() + 0.5).to_i32()
+}
+
+/// Whether the mouse holds a bar, which then follows it wherever it goes.
+pub fn Menu.holds_bar(m: Menu) -> bool {
+    let .Some((page, _)) = m.held_bar else { return false }
+    m.open && m.prompt is .None && m.page == page
+}
+
+/// Moves the held bar to a column. The parts of a pixel count, as the largest numbers have more steps than pixels.
+pub fn Menu.drag(mut m: Menu, column: f64, shown: Shown) {
+    if !m.holds_bar() { return }
+    let .Some((_, act)) = m.held_bar else { return }
+    let .Some((now, whole)) = bar_of(act, m, shown) else { return }
+    let changed = m.set_bar(act, now, bar_step(column, whole))
+    if changed && !m.wishes.contains(.Sound(.Stnmov)) { m.sound(.Stnmov) }
+}
+
+/// The left button has come up.
+pub fn Menu.let_go(mut m: Menu) { m.held_bar = .None }
+
+/// Fills the bar of a value up to a step, and tells whether that changes it.
+priv fn Menu.set_bar(mut m: Menu, act: Act, now: i32, wanted: i32) -> bool {
+    match act {
+        .Extra(extra) => {
+            let (least, _) = limits(extra)
+            let step = EXTRAS[extra.index()].step
+            let before = m.extra(extra)
+            m.set_extra(extra, least + (wanted + step / 2) / step * step)
+            m.extra(extra) != before
+        }
+        .MouseSpeed => {
+            let before = std.mem.replace(mut m.sensitivity, wanted)
+            before != wanted
+        }
+        _ => {
+            // Somebody else keeps these, and only knows the last movement after the tic. This one takes its place.
+            let before = m.wishes.len()
+            m.wishes.retain { wish => !(act == .Effects && wish is .Effects { .. } || act == .Music && wish is .Music { .. } || act == .Gamma && wish is .Gamma { .. }) }
+            let replaced = before != m.wishes.len()
+            for _ in 0..(wanted - now).abs() {
+                match act {
+                    .Effects => m.wishes.push(.Effects { louder: wanted > now })
+                    .Music => m.wishes.push(.Music { louder: wanted > now })
+                    .Gamma => m.wishes.push(.Gamma { brighter: wanted > now })
+                    _ => {}
+                }
+            }
+            replaced || wanted != now
+        }
+    }
+}
+
+/// The key for the right button.
+pub fn Menu.click_back(m: Menu) -> Option<MenuKey> {
+    if m.prompt is .Some(prompt) { .Some(if is_question(prompt) { .Character('N') } else { .Enter }) } else { .Some(.Escape) }
+}

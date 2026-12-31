@@ -1,0 +1,48 @@
+namespace play
+
+// Monsters that fight for the players, an idea of MBF. The rules here are simpler than there: a friend hunts the nearest
+// monster that it notices, and otherwise walks with a player. Without a friend in the level nothing here runs.
+
+/// So near a player a friend stands still.
+priv const COMPANY: i32 = 128 * UNIT
+/// A friend looks for somebody to hunt once in so many tics.
+priv const VIGIL: i32 = 8
+
+/// Finds somebody to hunt, or for a friend at least a player to follow.
+priv fn find_prey(mut g: Game, id: MobjId, all_around: bool) -> bool {
+    if !g.level.friends { return find_player(mut g, id, all_around) }
+    if g.mobjs[id.index.to_u64()].has(FRIEND) { return find_foe(mut g, id, all_around) || find_player(mut g, id, all_around) }
+    find_player(mut g, id, all_around) || find_foe(mut g, id, all_around)
+}
+
+/// Makes the nearest monster of the other side that somebody notices the target.
+priv fn find_foe(mut g: Game, id: MobjId, all_around: bool) -> bool {
+    let at = id.index.to_u64()
+    if (g.level.time + id.index.to_i32()) % VIGIL != 0 { return false }
+    let best: Option<MobjId> = .None
+    let least = std.i32.MAX
+    for i in 0..g.mobjs.len() {
+        let o: view Mobj = g.mobjs[i]
+        if !o.flags.shootable || o.removed || o.health <= 0 || o.player is .Some(_) || i == at { continue }
+        let one = MobjId { index: i.to_u32() }
+        if !are_enemies(g, id, one) { continue }
+        let away = distance_between(g.mobjs[at], o)
+        if away < 0 || away >= least || !notices(g, id, one, all_around) { continue }
+        best = .Some(one)
+        least = away
+    }
+    if best is .None { return false }
+    g.mobjs[at].target = best
+    true
+}
+
+/// What a friend does in its walk while it only follows a player. Returns false if it hunts somebody.
+priv fn keep_company(mut g: Game, id: MobjId, other: MobjId) -> bool {
+    let at = id.index.to_u64()
+    if !g.level.friends || !g.mobjs[at].has(FRIEND) || !is_on_players_side(g.mobjs[other.index.to_u64()]) { return false }
+    if find_foe(mut g, id, true) { return true }
+    if distance_between(g.mobjs[at], g.mobjs[other.index.to_u64()]) < COMPANY { return true }
+    g.mobjs[at].move_count -= 1
+    if g.mobjs[at].move_count < 0 || !take_step(mut g, id) { choose_way(mut g, id) }
+    true
+}

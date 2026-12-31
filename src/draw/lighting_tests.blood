@@ -1,0 +1,140 @@
+namespace draw
+
+priv fn lamp_at(x: f32, y: f32) -> Lamp { Lamp { x, y, z: 32.0, reach: 200.0, colour: FIRE, owner: BARE } }
+
+/// Lighting with one lamp, and one line that light passes between two heights.
+priv fn one_lamp(bottom: f32, top: f32) -> Lighting {
+    let l = Lighting { lamps: [lamp_at(0.0, 0.0)], edges: [Fence { x1: 50.0, y1: -100.0, x2: 50.0, y2: 100.0, bottom, top }] }
+    let row: Vec<f32> = Vec.filled(DIRECTIONS + 1, 0.0f32)
+    lamp_stops(l, l.lamps[0], mut row.view_of_mut())
+    l.stops = move row
+    l
+}
+
+test "a wall keeps a lamp's light off what is behind it, and is lit itself" {
+    let l = one_lamp(1.0, 0.0)
+    assert reaches(l, 0, 100.0, 5.0, 3.0) == 0.0
+    assert reaches(l, 0, 100.0, -60.0, 3.0) == 0.0
+    assert reaches(l, 0, 30.0, 5.0, 3.0) == 1.0
+    assert reaches(l, 0, -100.0, 5.0, 3.0) == 1.0
+    for y in 0i32..=16 { assert reaches(l, 0, 50.0, y.to_f32() * 10.0 - 80.0, 24.0) > 0.99 }
+}
+
+test "light goes through a window at its height and not under one that is higher" {
+    assert reaches(one_lamp(0.0, 64.0), 0, 100.0, 5.0, 3.0) == 1.0
+    assert reaches(one_lamp(40.0, 64.0), 0, 100.0, 5.0, 3.0) == 0.0
+}
+
+test "a body throws a shadow, and a lamp none of its own" {
+    let l = Lighting { lamps: [lamp_at(0.0, 0.0)], bodies: [(60.0, 0.0, 16.0, 0.0, 64.0, 7)] }
+    let row: Vec<f32> = Vec.filled(DIRECTIONS + 1, 0.0f32)
+    lamp_stops(l, l.lamps[0], mut row.view_of_mut())
+    l.stops = move row
+    assert reaches(l, 0, 120.0, 0.0, 3.0) == 0.0 && reaches(l, 0, 120.0, 90.0, 3.0) == 1.0 && reaches(l, 0, 60.0, 0.0, 10.0) > 0.99
+    l.lamps[0].owner = 7
+    let free: Vec<f32> = Vec.filled(DIRECTIONS + 1, 0.0f32)
+    lamp_stops(l, l.lamps[0], mut free.view_of_mut())
+    l.stops = move free
+    assert reaches(l, 0, 120.0, 0.0, 3.0) == 1.0
+}
+
+test "all ways to light a pixel agree, and full light changes nothing" {
+    for colour in [0u32, 0x102030, 0xfcfcfc, 0x80fc04] {
+        assert lit(colour, 65536, 65536, 65536) == colour && grey_lit(colour, 65536) == colour
+        assert lit(colour, 40000, 40000, 40000) == grey_lit(colour, 40000)
+    }
+    for (from, to) in [([20000i32, 20000, 20000], [30500i32, 30500, 30500]), ([20000, 20000, 20000], [30500, 38900, 22100]), ([90000, 90000, 90000], [100500, 108900, 92100])] {
+        for long in [4u64, 16, 21] {
+            let row: Vec<u32> = [0x406080 + i * 3 for i in 0u32..21]
+            let same = row.clone()
+            let s = Scratch { places: [0, long.to_i32()], red: [from[0], to[0]], green: [from[1], to[1]], blue: [from[2], to[2]], shown: [true, true] }
+            light_part(mut row.view_of_mut(), s, 0)
+            for i in 0u64..21 {
+                let at = i.to_i32()
+                let light = [from[c] + (to[c] - from[c]) / long.to_i32() * at for c in 0u64..3]
+                assert row[i] == if i < long { lit(same[i], light[0], light[1], light[2]) } else { same[i] }
+            }
+        }
+    }
+}
+
+test "four heights at once get the light that each gets alone" {
+    let s = Surface { floor: 0.0, ceiling: 100.0, floor_shine: [0.2, 0.5, 0.1], ceiling_shine: [0.1, 0.0, 0.3] }
+    let rays: [Ray; 12] = [Ray {}; 12]
+    rays[0] = Ray { red: 1.2, green: 0.6, blue: 0.2, across: 900.0, z: 40.0, shrink: 0.00002, front: 20.0 }
+    rays[1] = Ray { red: 0.2, green: 0.6, blue: 1.2, across: 100.0, z: 90.0, shrink: 0.001, front: -1.0 }
+    let below = Below { red: 0.1, green: 0.4, blue: 0.0, z: 8.0 }
+    let heights: [f32; 4] = [2.0, 25.0, 60.0, 95.0]
+    let all = strip_shades(s, 0.5, rays[0..2], below, std.simd.f32x4.from_array(heights))
+    let (red, blue) = (std.simd.f32x4.to_array(softened(all.red)), std.simd.f32x4.to_array(softened(all.blue)))
+    for k in 0u64..4 {
+        let alone = strip_shade(s, 0.5, rays, 2, below, heights[k])
+        assert (red[k].to_i32() - alone.red).abs() < 8 && (blue[k].to_i32() - alone.blue).abs() < 8
+    }
+}
+
+test "eight strips beside each other are lit like each alone, also where some are shorter" {
+    let light: Vec<i32> = [20000 + i * 137 % 60000 for i in 0i32..48 * 3]
+    let b = Beside { x: 1, count: 8, from: [0, 0, 3, 5, 0, 1, 0, 0], to: [48, 47, 48, 40, 48, 48, 44, 48], first: 5, end: 40 }
+    let one: Vec<u32> = [i * 7919 & 0xffffff for i in 0u32..480]
+    let other = one.clone()
+    light_beside(mut one.view_of_mut(), b, light, 10, 0, 16)
+    for lane in 0u64..8 { light_strip(mut other.view_of_mut(), b, light, 10, 0, 16, lane, b.from[lane], b.to[lane]) }
+    assert one == other
+}
+
+test "light fades evenly with the distance" {
+    let last: f32 = 2.0
+    for far in 0i32..200 {
+        let now = even_light(160.0, far.to_f32() * 10.0)
+        assert now <= last && now > 0.0 && now <= 1.0
+        last = now
+    }
+}
+
+test "shots near each other share their light, and one alone keeps its own" {
+    let near: Vec<(f32, Lamp)> = [(0.0, lamp_at(0.0, 0.0)), (0.0, lamp_at(60.0, 0.0)), (0.0, lamp_at(120.0, 0.0)), (0.0, lamp_at(3000.0, 0.0))]
+    thin_out(mut near)
+    assert near[3].1.share == 1.0 && near[3].1.colour[0] == FIRE[0] && near[3].1.reach == 200.0
+    assert near[1].1.share < near[0].1.share && near[0].1.share < 0.8 && near[1].1.colour[0] < FIRE[0]
+}
+
+test "a wall stops the light of a shining floor, and a gap lets it through" {
+    let walls: Vec<u8> = Vec.filled(25, 0u8)
+    // Upright, from the bottom to the third row, between the second and third column.
+    block_way(mut walls, 5, 5, 1.5, 0.0, 1.5, 2.5, false)
+    for row in 0u64..5 { for column in 0u64..5 { assert (walls[row * 5 + column] == 1) == (column == 1 && row <= 2) } }
+    block_way(mut walls, 5, 5, 3.5, 2.0, 3.5, 4.0, true)
+    assert walls[3 * 5 + 2] == 2 && walls[3 * 5 + 4] == 2 && walls[3 * 5 + 1] == 0
+}
+
+test "light from below gets weaker with the height, and there is none outside" {
+    let s = Spill { across: 2, up: 2, light: Vec.filled(4, [0.0f32, 1.0, 0.0, -48.0]), some: [true, false, false, false] }
+    let below = light_at(s, 8.0, 8.0)
+    assert below.green > 0.99 && below.red == 0.0 && (below.z + 48.0).abs() < 0.01
+    assert at_height(below, -48.0) > 0.99 && at_height(below, 72.0) < 0.51 && at_height(below, 200.0) < at_height(below, 72.0)
+    assert light_at(s, -20.0, 8.0).green == 0.0 && light_at(s, 400.0, 8.0).green == 0.0
+}
+
+test "every kind of lamp has its bulb inside its picture, and only barrels glow by their slime" {
+    for i in 0..LAMP_KINDS.len() {
+        let kind: view LampKind = LAMP_KINDS[i]
+        assert kind.bulb > 0.0 && kind.bulb < 1.0
+        assert kind.slime == (kind.name == "BAR1")
+        // The light of what stands on a pole or candle comes from its upper half.
+        for name in ["COLU", "TLMP", "TLP2", "CAND", "CBRA", "FCAN", "TRED", "TGRN", "TBLU", "SMRT", "SMGT", "SMBT"] { if kind.name == name { assert kind.bulb > 0.5 } }
+    }
+}
+
+test "slime is green, and not the grey, brown or yellow around it" {
+    let palette: Vec<u8> = [83, 63, 47, 119, 255, 111, 128, 128, 128, 255, 255, 0]
+    assert !is_green(palette, 0) && is_green(palette, 1) && !is_green(palette, 2) && !is_green(palette, 3)
+}
+
+test "the slime of a barrel does not light its own sides" {
+    let r = Wide {}
+    let barrel = Lamp { x: 10.0, y: 20.0, z: 26.0, reach: 64.0, colour: [0.2, 1.0, 0.2], owner: 3, slime: true }
+    r.lighting.lamps.push(barrel)
+    let (own, other) = (figure_surface(mut r, 10.0, 20.0, 128, 0.0, 23.0), figure_surface(mut r, 40.0, 20.0, 128, 0.0, 23.0))
+    assert r.lighting.surfaces[own.to_u64()].lamps == 0 && r.lighting.surfaces[other.to_u64()].lamps == 1
+}

@@ -1,0 +1,132 @@
+namespace boom.horde
+
+// The waves after the last one of `SIZES`. Each may spend more than the one before, on one or two themes that the seed of
+// the run picks. When no more monsters fit in, the cheap ones give way to cyberdemons, until there is
+// nothing else. From then on they get tougher and faster.
+
+/// What the first of these waves may spend, in hit points, and how much more each next one has, in percent.
+priv const FIRST_BUDGET: u64 = 450_000
+priv const GROWTH: u64 = 15
+/// No more monsters live at once.
+priv const MOST_ALIVE: u64 = 5000
+priv const CYBER_COST: u64 = 4000
+/// Where the strength of a wave stops, so that it can still be multiplied. No monster can be killed long before.
+priv const MOST_STRENGTH: u64 = 10_000_000_000_000
+/// Once the arena is full each wave is so much faster, in percent of the usual, up to a limit: at twice the speed most
+/// already take a step in every tic or every other.
+priv const HASTE_GROWTH: u64 = 4
+priv const MOST_HASTE: u64 = 200
+/// From this wave on two themes come at once.
+priv const PAIRS: u64 = 26
+
+priv const TITLES: [str; 9] = ["Raising the dead", "Cyberdemons", "Spider nest", "Skeleton army", "Hell nobles", "Heavy guns", "Chaingunners", "Stampede", "All of hell"]
+
+/// A sort of monster of a theme, what one costs, and how many of it come among the others.
+priv const PARTS: [(u64, play.Kind, u64, u64); 27] = [
+    // An arch-vile counts for more than it can take, because it raises the others.
+    (0, .Archvile, 2100, 1), (0, .Troop, 60, 25), (0, .Sergeant, 150, 15)
+    (1, .Cyberdemon, 4000, 1), (1, .Sergeant, 150, 20)
+    (2, .Mastermind, 3000, 1), (2, .Arachnotron, 500, 15)
+    (3, .Revenant, 300, 4), (3, .Possessed, 20, 3)
+    (4, .Bruiser, 1000, 1), (4, .HellKnight, 500, 3)
+    (5, .Mancubus, 600, 3), (5, .Arachnotron, 500, 1), (5, .Head, 400, 2)
+    (6, .Chaingunner, 70, 2), (6, .Shotguy, 30, 3), (6, .Possessed, 20, 3)
+    (7, .Sergeant, 150, 3), (7, .Shadows, 150, 1)
+    (8, .Troop, 60, 20), (8, .Sergeant, 150, 10), (8, .Chaingunner, 70, 5), (8, .Head, 400, 5), (8, .Revenant, 300, 5), (8, .Bruiser, 1000, 3), (8, .Mancubus, 600, 3), (8, .Archvile, 2100, 1)
+]
+
+/// How strong a wave after those of `SIZES` is, in hit points. It always grows, as far as numbers go.
+priv fn strength(wave: u64) -> u64 {
+    let out = FIRST_BUDGET
+    for _ in SIZES.len() + 1..wave {
+        out = out * (100 + GROWTH) / 100
+        if out >= MOST_STRENGTH { return MOST_STRENGTH }
+    }
+    out
+}
+
+/// What it may spend on monsters: no more than an arena full of cyberdemons costs.
+priv fn budget(wave: u64) -> u64 { std.num.min(strength(wave), MOST_ALIVE * CYBER_COST) }
+
+/// The first wave that wants to spend more than that. From it on the player gets no more damage, and monsters get tougher
+/// and faster instead.
+priv fn full_wave() -> u64 {
+    let wave = SIZES.len() + 1
+    while strength(wave) <= MOST_ALIVE * CYBER_COST { wave += 1 }
+    wave
+}
+
+/// How much monsters of a wave can take, in thousandths of the usual: what the budget has no more room for.
+priv fn toughness(wave: u64) -> i64 {
+    if wave < full_wave() { 1000 } else { (strength(wave) * 1000 / (MOST_ALIVE * CYBER_COST)).to_i64() }
+}
+
+/// How fast they walk and attack, in percent.
+priv fn haste(wave: u64) -> i32 {
+    let full = full_wave()
+    if wave < full { 100 } else { std.num.min(100 + (wave - full + 1) * HASTE_GROWTH, MOST_HASTE).to_i32() }
+}
+
+/// The themes of a wave. They depend on the seed and the wave alone, so a jump there finds the same. The first one is
+/// never that of the wave before.
+priv fn themes(seed: u64, wave: u64) -> (u64, u64) {
+    let r = boom.Run { seed: seed ^ 0x5bd1e995 }
+    let first = draw_number(mut r, TITLES.len())
+    let second = first
+    for _ in SIZES.len()..wave {
+        first = (first + 1 + draw_number(mut r, TITLES.len() - 1)) % TITLES.len()
+        second = (first + 1 + draw_number(mut r, TITLES.len() - 1)) % TITLES.len()
+    }
+    (first, if wave < PAIRS { first } else { second })
+}
+
+/// Decides what comes in a wave after those of `SIZES`.
+priv fn plan(mut r: boom.Run) {
+    let (first, second) = themes(r.seed, r.wave)
+    r.titles = [TITLES[first].clone()]
+    if second != first { r.titles.push(TITLES[second].clone()) }
+    // Both themes get as much to spend.
+    let costs: [u64; 2] = [0, 0]
+    for (theme, kind, cost, share) in PARTS {
+        if !r.pictures.contains(play.looks_as(kind)) { continue }
+        if theme == first { costs[0] += cost * share }
+        if theme == second { costs[1] += cost * share }
+    }
+    r.plan = []
+    let spent: u64 = 0
+    let shares: u64 = 0
+    for (theme, kind, cost, share) in PARTS {
+        if !r.pictures.contains(play.looks_as(kind)) { continue }
+        for (one, other) in [(first, costs[1]), (second, costs[0])] {
+            if theme != one { continue }
+            let part = share * std.num.max(other, 1)
+            r.plan.push((kind, part))
+            shares += part
+            spent += part * cost
+        }
+    }
+    if shares == 0 {
+        r.plan.push((.Possessed, 1))
+        shares = 1
+        spent = 20
+    }
+    let each = spent / shares
+    let most = budget(r.wave)
+    r.size = std.num.clamp(most / each, 1, MOST_ALIVE)
+    // What a full arena leaves over turns some of them into cyberdemons, of a thousand each.
+    r.cybers = if most / each > MOST_ALIVE && r.pictures.contains(play.looks_as(.Cyberdemon)) { (most / MOST_ALIVE - each) * 1000 / (CYBER_COST - each) } else { 0 }
+    if r.cybers == 1000 { r.titles = ["Cyberdemons"] }
+}
+
+/// One monster of such a wave.
+priv fn pick_planned(mut r: boom.Run) -> play.Kind {
+    if draw_number(mut r, 1000) < r.cybers { return .Cyberdemon }
+    let total: u64 = 0
+    for (_, share) in r.plan { total += share }
+    let left = draw_number(mut r, total)
+    for (kind, share) in r.plan {
+        if left < share { return kind }
+        left -= share
+    }
+    .Possessed
+}

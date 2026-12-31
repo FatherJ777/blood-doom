@@ -1,0 +1,84 @@
+namespace boom
+
+priv fn object(x: i32, y: i32, z: i32, angle: u32 = 0) -> play.Mobj {
+    play.Mobj {
+        kind: .Barrel, x, y, z, angle, floor: 0, ceiling: 0, radius: 0, height: 0, state: .None, tics: -1, flags: play.Flags {}
+        health: 0, reaction: 0, looks_for: 0, sector: play.SectorId { index: 0 }
+    }
+}
+
+test "a picture between two tics is part of the way, and the mouse is ahead of it" {
+    let before = Places { level: "E1M1", body: .Some(play.MobjId { index: 0 }), mobjs: [0, 0, 0, 0, 0, 0, 5, 5, 5], heights: [0, 100], angle: 1000, view_z: 40 }
+    let g = play.Game {}
+    g.level.name = "E1M1"
+    g.level.time = 1
+    // The second object was teleported, the third stands still and the last one is new.
+    g.mobjs = [object(100, 200, 0, 1500), object(300 << 16, 0, 0), object(5, 5, 5), object(7, 7, 7)]
+    g.level.sectors = [play.Sector { floor: 0, ceiling: 200, floor_flat: play.FlatId { lump: 0 }, ceiling_flat: play.FlatId { lump: 0 }, light: 0, special: 0, tag: 0 }]
+    g.players[0].mobj = .Some(play.MobjId { index: 0 })
+    g.players[0].view_z = 60
+    let now = places(g)
+    let .Some(shifted) = shift(mut g, mut before, WHOLE / 2, 300, 50) else { assert false }
+    let middle = places(g)
+    assert middle.mobjs == [50, 100, 0, 300 << 16, 0, 0, 5, 5, 5, 7, 7, 7]
+    assert middle.heights == [0, 150]
+    assert middle.view_z == 50
+    // 200 of the turn came from keys, and half of that is still to come.
+    assert middle.angle == 1450
+    shift_back(mut g, shifted)
+    let end = places(g)
+    assert end.mobjs == now.mobjs && end.heights == now.heights && end.angle == now.angle && end.view_z == now.view_z
+}
+
+test "nothing is smoothed from one level or game to another" {
+    let at = Places { level: "E1M1", time: 50 }
+    assert !follows(Places {}, at, 0, 0)
+    assert !follows(at, Places { level: "E1M2", time: 51 }, 0, 0)
+    assert !follows(at, Places { level: "E1M1", time: 0 }, 0, 0)
+}
+
+test "every shape offers sizes above that of the window, its own, smaller ones, and the original's last" {
+    assert sizes((2560, 1440), 0) == [(7680, 4320), (5120, 2880), (3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1280, 720), (960, 540), (427, 200)]
+    assert sizes((2560, 1440), 1) == [(5760, 4320), (3840, 2880), (2880, 2160), (1920, 1440), (1600, 1200), (1280, 960), (1024, 768), (800, 600), (640, 480), (320, 200)]
+    assert sizes((5120, 1440), 0) == [(15360, 4320), (10240, 2880), (7680, 2160), (5120, 1440), (3840, 1080), (2560, 720), (1920, 540), (853, 200)]
+    assert picture_place(5120, 1440, 4) == [853, 0, 3413, 1440]
+    assert picture_place(2560, 1440, 5) == [0, 360, 2560, 720]
+    assert !is_other_shape((5120, 1440), 5) && is_other_shape((5120, 1440), 4)
+    assert sizes((1920, 1080), 0)[3..6] == [(2560, 1440), (1920, 1080), (1600, 900)]
+    assert sizes((3440, 1440), 0)[..5] == [(10240, 4320), (6880, 2880), (5120, 2160), (3440, 1440), (2560, 1080)]
+    assert sizes((2256, 1504), 0) == [(6480, 4320), (4320, 2880), (3240, 2160), (2256, 1504), (360, 200)]
+    // Three monitors beside each other stop where a picture would be too wide.
+    assert sizes((7680, 1440), 0) == [(15360, 2880), (11520, 2160), (7680, 1440), (1280, 200)]
+    assert sizes((3840, 2160), 0)[..3] == [(7680, 4320), (5120, 2880), (3840, 2160)]
+    assert sizes((7680, 4320), 0)[..2] == [(7680, 4320), (5120, 2880)]
+    assert sizes((300, 200), 0) == [(6480, 4320), (4320, 2880), (3240, 2160), (2160, 1440), (300, 200)]
+    assert picture_place(2560, 1440, 0) == [0, 0, 2560, 1440]
+    assert picture_place(2560, 1440, 1) == [320, 0, 1920, 1440]
+    assert picture_place(2560, 1440, 4) == [0, 180, 2560, 1080]
+    assert picture_place(1080, 1920, 0) == [0, 555, 1080, 810]
+    assert !is_other_shape((2560, 1440), 3) && is_other_shape((2560, 1440), 2)
+}
+
+test "sprinting swaps what the speed key does" {
+    let c = Controls { keys: [(.KeyUp, .Letter('w')), (.KeySpeed, .Shift)] }
+    press(mut c, .Letter('w'))
+    assert command(mut c, 0, 0).forward == 25
+    c.sprints = true
+    assert command(mut c, 0, 0).forward == 50
+    press(mut c, .Shift)
+    assert command(mut c, 0, 0).forward == 25
+}
+
+test "a setting finds its size, and only one that was chosen goes above the window's" {
+    let all = sizes((2560, 1440), 0)
+    let native = native_size((2560, 1440), 0, all)
+    assert native == 3
+    assert chosen_of(all, native, 0) == 3 && chosen_of(all, native, 4320) == 0 && chosen_of(all, native, 2160) == 2
+    assert chosen_of(all, native, 1080) == 4 && chosen_of(all, native, 1050) == 4
+    // Chosen on a larger monitor, or for another shape.
+    assert chosen_of(all, native, 1600) == 3 && chosen_of(all, native, 2400) == 3
+    assert [size_label(all[i], i == native) for i in 0u64..5] == ["8K", "5K", "4K", "Native", "1920x1080"]
+    assert size_hint(all[0], all[3]) == "7680X4320. SHARPER, BUT 9 TIMES THE WORK."
+    assert size_hint(all[2], all[3]) == "3840X2160. SHARPER, BUT 2.3 TIMES THE WORK."
+    assert size_hint(all[3], all[3]) == "MATCHES YOUR SCREEN, 2560X1440."
+}

@@ -1,0 +1,488 @@
+namespace play
+
+// Lines of Boom that nobody sets off. They act on the sectors or walls with their tag in every tic: walls, floors and
+// ceilings whose pictures move, floors that carry things, wind and currents, and floors of ice or mud. Others only say
+// how something looks: `SectorLook` and `Glass`.
+
+/// What a field does to its target.
+@derive(Copy, Eq, play.Kept)
+pub enum FieldKind {
+    /// Moves the picture of a wall, a floor or a ceiling.
+    Wall
+    Floor
+    Ceiling
+    /// Pushes what stands on a floor.
+    Carry
+    // These need a bit in the sector. The first pushes players above a floor most, the second only those on it, and the
+    // third pushes everything around one place.
+    Wind
+    Current
+    Point
+}
+
+@derive(Copy, Eq, play.Kept)
+pub struct Field {
+    pub kind: FieldKind
+    /// The place of a side, of a sector, or in `Level.winds`.
+    pub target: u32
+    pub dx: i32
+    pub dy: i32
+    /// With one, it only works while the floor or the ceiling of that sector moves, by this far. `height` is the sum of
+    /// both in the last tic. If it `gains`, it also keeps the speed that this gave.
+    pub control: Option<SectorId> = .None
+    pub height: i32 = 0
+    pub gains: bool = false
+    pub gained_x: i32 = 0
+    pub gained_y: i32 = 0
+}
+
+/// A place from which it blows, or which draws everything in.
+@derive(Copy, Eq)
+pub struct Wind {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub sector: SectorId
+    pub draws: bool
+}
+
+/// How far the pictures of a floor and a ceiling have moved.
+@derive(Copy, Eq, play.Kept)
+pub struct Drift {
+    pub floor_x: i32 = 0
+    pub floor_y: i32 = 0
+    pub ceiling_x: i32 = 0
+    pub ceiling_y: i32 = 0
+}
+
+/// What the map says about a sector beside `Sector`. It never changes in a level.
+@derive(Copy, Eq)
+pub struct SectorLook {
+    /// The sectors whose light its floor and its ceiling have.
+    pub floor_light: Option<SectorId> = .None
+    pub ceiling_light: Option<SectorId> = .None
+    /// The place in `Level.waters` of the water or the false ceiling in it.
+    pub water: Option<u32> = .None
+    /// The line whose upper front texture is its sky.
+    pub sky: Option<LineId> = .None
+    /// What the floor leaves of the momentum in each tic, and how hard a player can push on it.
+    pub friction: i32 = FRICTION
+    pub grip: i32 = GRIP
+}
+
+/// A second floor and ceiling that only show: those of another sector. Each part has its own colours, a lump with
+/// tables like those of `COLORMAP`, or 0 for the usual ones, or `OWN_WATER`.
+@derive(Copy, Eq)
+pub struct Water {
+    pub sector: SectorId
+    pub above: u32
+    pub middle: u32
+    pub below: u32
+}
+
+/// The colours of `WATERMAP`, which Boom brings along, if no file has them.
+pub const OWN_WATER: u32 = 0xffffffff
+
+/// A line that shows what is behind it through its middle texture, by a lump with a table for that, or 0 for the usual
+/// one.
+@derive(Copy, Eq)
+pub struct Glass {
+    pub line: LineId
+    pub table: u32
+}
+
+/// How hard a player pushes on a usual floor.
+priv const GRIP: i32 = 2048
+/// The bits of a sector's special that let ice and wind work.
+priv const SLIDES: i32 = 0x100
+priv const BLOWS: i32 = 0x200
+/// The part of a floor's speed that it adds to things on it in a tic, which is what the floor takes from them.
+priv const CARRY_PART: i32 = 6144
+/// Below this speed mud holds a player the most.
+priv const MUD_SPEED: i32 = 15000
+
+/// Finds all of them when a level starts.
+@overflow(wrap)
+priv fn spawn_fields(mut g: Game) {
+    for i in 0..g.level.lines.len() {
+        let id = LineId { index: i.to_u32() }
+        let line: view Line = g.level.lines[i]
+        let tag = line.tag
+        let special = line.special
+        let front = line.front.index.to_u64()
+        let field = Field { kind: .Wall, target: line.front.index, dx: line.dx >> 5, dy: line.dy >> 5 }
+        let controlled = special >= 245 && special <= 249
+        if controlled || special >= 214 && special <= 218 {
+            let control = line.front_sector
+            field.control = .Some(control)
+            field.height = g.level.sectors[control.index.to_u64()].floor + g.level.sectors[control.index.to_u64()].ceiling
+            field.gains = !controlled
+            special += if controlled { 5 } else { 36 }
+        }
+        match special {
+            250 => add_fields(mut g, tag, Field { kind: .Ceiling, dx: -field.dx, ..field })
+            251 => add_fields(mut g, tag, Field { kind: .Floor, dx: -field.dx, ..field })
+            252 | 253 => {
+                if special == 253 { add_fields(mut g, tag, Field { kind: .Floor, dx: -field.dx, ..field }) }
+                add_fields(mut g, tag, Field {
+                    kind: .Carry, dx: math.multiply(field.dx, CARRY_PART), dy: math.multiply(field.dy, CARRY_PART), ..field
+                })
+            }
+            254 => for other in tagged_lines(g.level, tag) { if other != id { add_wall_field(mut g, field, other) } }
+            255 => add_field(mut g, Field { dx: -g.level.sides[front].x, dy: g.level.sides[front].y, ..field })
+            48 => add_field(mut g, Field { dx: UNIT, dy: 0, ..field })
+            85 => add_field(mut g, Field { dx: -UNIT, dy: 0, ..field })
+            1024 | 1025 | 1026 => {
+                field.dx = -g.level.sides[front].x / 8
+                field.dy = g.level.sides[front].y / 8
+                if special != 1024 {
+                    let control = g.level.lines[i].front_sector
+                    field.control = .Some(control)
+                    field.height = g.level.sectors[control.index.to_u64()].floor + g.level.sectors[control.index.to_u64()].ceiling
+                    field.gains = special == 1026
+                }
+                for other in tagged_lines(g.level, tag) {
+                    if other != id { add_field(mut g, Field { target: g.level.lines[other.index.to_u64()].front.index, ..field }) }
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..g.level.lines.len() {
+        let line: view Line = g.level.lines[i]
+        let field = Field { kind: .Wind, target: 0, dx: line.dx >> 16, dy: line.dy >> 16 }
+        let tag = line.tag
+        match line.special {
+            224 => add_fields(mut g, tag, field)
+            225 => add_fields(mut g, tag, Field { kind: .Current, ..field })
+            226 => for sector in tagged_sectors(g.level, tag) {
+                // The last one that the map lists for a sector.
+                let place: Option<u64> = .None
+                for wind in 0..g.level.winds.len() { if g.level.winds[wind].sector == sector { place = .Some(wind) } }
+                let .Some(wind) = place else { continue }
+                add_field(mut g, Field { kind: .Point, target: wind.to_u32(), dx: math.distance(field.dx, field.dy), dy: 0, ..field })
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn add_fields(mut g: Game, tag: i32, field: Field) {
+    for sector in tagged_sectors(g.level, tag) { add_field(mut g, Field { target: sector.index, ..field }) }
+}
+
+priv fn add_field(mut g: Game, field: Field) {
+    g.order.push(.Field(g.level.fields.len().to_u32()))
+    g.level.fields.push(field)
+    if field.kind is .Wall | .Ceiling | .Point { return }
+    let at = field.target.to_u64()
+    if g.level.near.is_empty() { g.level.near = [[] for _ in 0..g.level.sectors.len()] }
+    if g.level.near[at].is_empty() { g.level.near[at] = sectors_near(g.level, at) }
+}
+
+/// The sectors in which the middle of an object can be that a sector reaches: itself, and those of all lines around.
+priv fn sectors_near(l: Level, sector: u64) -> Vec<SectorId> {
+    let found: Vec<SectorId> = [SectorId { index: sector.to_u32() }]
+    let known: Vec<bool> = [i == sector for i in 0..l.sectors.len()]
+    let place = l.sectors[sector].blocks
+    for column in place.left..=place.right {
+        for row in place.bottom..=place.top {
+            for id in l.blockmap.blocks[(row * l.blockmap.width + column).to_u64()] {
+                let line: view Line = l.lines[id.index.to_u64()]
+                for side in [Option.Some(line.front_sector), line.back_sector] {
+                    let .Some(other) = side else { continue }
+                    if known[other.index.to_u64()] { continue }
+                    known[other.index.to_u64()] = true
+                    found.push(other)
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Turns the direction of a field into one along a wall and one across it, by the length of the wall.
+@overflow(wrap)
+priv fn add_wall_field(mut g: Game, field: Field, wall: LineId) {
+    let line: view Line = g.level.lines[wall.index.to_u64()]
+    let x = math.magnitude(line.dx)
+    let y = math.magnitude(line.dy)
+    if y > x { std.mem.swap(mut x, mut y) }
+    if x == 0 { return }
+    let steep = math.ARCTANGENT[(math.divide(y, x) >> 5).to_u64()]
+    let length = math.divide(x, math.SINE[table_index(steep + QUARTER_TURN)])
+    let dx = -math.divide(math.multiply(field.dy, line.dy) + math.multiply(field.dx, line.dx), length)
+    let dy = -math.divide(math.multiply(field.dx, line.dy) - math.multiply(field.dy, line.dx), length)
+    let target = line.front.index
+    add_field(mut g, Field { target, dx, dy, ..field })
+}
+
+priv fn tagged_lines(l: Level, tag: i32) -> Vec<LineId> {
+    [LineId { index: i.to_u32() } for i in 0..l.lines.len() if l.lines[i].tag == tag]
+}
+
+@overflow(wrap)
+priv fn field_turn(mut g: Game, index: u64) {
+    let field = g.level.fields[index]
+    match field.kind {
+        .Wind | .Current => {
+            blow(mut g, field)
+            return
+        }
+        .Point => {
+            blow_around(mut g, field)
+            return
+        }
+        _ => {}
+    }
+    let dx = field.dx
+    let dy = field.dy
+    if field.control is .Some(control) {
+        let height = g.level.sectors[control.index.to_u64()].floor + g.level.sectors[control.index.to_u64()].ceiling
+        let moved = height - field.height
+        g.level.fields[index].height = height
+        dx = math.multiply(dx, moved)
+        dy = math.multiply(dy, moved)
+    }
+    if field.gains {
+        dx += field.gained_x
+        dy += field.gained_y
+        g.level.fields[index].gained_x = dx
+        g.level.fields[index].gained_y = dy
+    }
+    if dx | dy == 0 { return }
+    let at = field.target.to_u64()
+    match field.kind {
+        .Wall => {
+            g.level.sides[at].x += dx
+            g.level.sides[at].y += dy
+        }
+        .Floor => {
+            g.level.sectors[at].drift.floor_x += dx
+            g.level.sectors[at].drift.floor_y += dy
+        }
+        .Ceiling => {
+            g.level.sectors[at].drift.ceiling_x += dx
+            g.level.sectors[at].drift.ceiling_y += dy
+        }
+        _ => carry(mut g, at, dx, dy)
+    }
+}
+
+/// The height of the water in a sector, if there is any.
+priv fn water_level(l: Level, sector: u64) -> Option<i32> {
+    if sector >= l.looks.len() { return .None }
+    let .Some(water) = l.looks[sector].water else { return .None }
+    .Some(l.sectors[l.waters[water.to_u64()].sector.index.to_u64()].floor)
+}
+
+/// Pushes what stands on a floor, or swims above it.
+@overflow(wrap)
+priv fn carry(mut g: Game, sector: u64, dx: i32, dy: i32) {
+    let floor = g.level.sectors[sector].floor
+    let surface = water_level(g.level, sector)
+    for id in objects_in(mut g, sector) {
+        let at = id.index.to_u64()
+        let m: view Mobj = g.mobjs[at]
+        if m.flags.no_clip { continue }
+        let swims = surface is .Some(height) && height > floor && m.z < height
+        if (m.flags.no_gravity || m.z > floor) && !swims { continue }
+        g.mobjs[at].momx += dx
+        g.mobjs[at].momy += dy
+        g.mobjs[at].traits.bits |= CARRIED
+    }
+}
+
+/// The objects above any part of a sector.
+priv fn objects_in(mut g: Game, sector: u64) -> Vec<MobjId> {
+    let found: Vec<MobjId> = []
+    let place = g.level.sectors[sector].blocks
+    for column in place.left..=place.right {
+        for row in place.bottom..=place.top {
+            let objects = search_block(mut g, column, row)
+            while next_object(mut g, mut objects) is .Some(id) {
+                if stands_in(g.level, g.mobjs[id.index.to_u64()], sector) { found.push(id) }
+            }
+        }
+    }
+    // Some are in no block, only in the list of the sector under their middle, which can be another one.
+    if g.level.near.is_empty() { return found }
+    for i in 0..g.level.near[sector].len() {
+        let other = g.level.near[sector][i]
+        let next = g.level.sectors[other.index.to_u64()].mobjs
+        while next is .Some(id) {
+            let m: view Mobj = g.mobjs[id.index.to_u64()]
+            if m.flags.no_blockmap && stands_in(g.level, m, sector) { found.push(id) }
+            next = m.sector_next
+        }
+    }
+    found
+}
+
+/// Wind is as strong as it can be above the floor, half on it, and nothing under water. A current is as strong as it can
+/// be on the floor and under water.
+@overflow(wrap)
+priv fn blow(mut g: Game, field: Field) {
+    let sector = field.target.to_u64()
+    if g.level.sectors[sector].special & BLOWS == 0 { return }
+    let surface = water_level(g.level, sector)
+    for id in objects_in(mut g, sector) {
+        let at = id.index.to_u64()
+        let m: view Mobj = g.mobjs[at]
+        let .Some(owner) = m.player else { continue }
+        if m.flags.no_clip || m.flags.no_gravity { continue }
+        let less: i32 = 0
+        if field.kind == .Current {
+            if m.z > (surface ?? g.level.sectors[sector].floor) { continue }
+        } else if m.z <= (surface ?? m.floor) {
+            if surface is .Some(_) && g.players[owner.to_u64()].view_z < (surface ?? 0) { continue }
+            less = 1
+        }
+        g.mobjs[at].momx += field.dx >> less << 9
+        g.mobjs[at].momy += field.dy >> less << 9
+        g.mobjs[at].traits.bits |= CARRIED
+    }
+}
+
+/// Pushes away from a place, or draws to it, less the further something is away.
+@overflow(wrap)
+priv fn blow_around(mut g: Game, field: Field) {
+    let source = g.level.winds[field.target.to_u64()]
+    if g.level.sectors[source.sector.index.to_u64()].special & BLOWS == 0 { return }
+    let reach = field.dx << 17
+    let box = Bounds { top: source.y + reach, bottom: source.y - reach, left: source.x - reach, right: source.x + reach }
+    let near = blocks_around(box, g.level.blockmap, REACH)
+    for column in near.left..=near.right {
+        for row in near.bottom..=near.top {
+            let objects = search_block(mut g, column, row)
+            while next_object(mut g, mut objects) is .Some(id) {
+                let at = id.index.to_u64()
+                let m: view Mobj = g.mobjs[at]
+                if !(m.flags.shootable || m.kind == .Skull || m.player is .Some(_)) || m.flags.no_clip { continue }
+                let far = math.distance(m.x - source.x, m.y - source.y)
+                let speed = (field.dx - (far >> 17)) << 8
+                if speed <= 0 { continue }
+                // Boom took this speed, and MBF one that falls with the square of the distance.
+                let (x, y) = ((m.x - source.x >> 16).to_i64(), (m.y - source.y >> 16).to_i64())
+                speed = (field.dx.to_i64() * 0x800000 / (x * x + y * y + 1)).to_i32()
+                let eye = Mobj { x: source.x, y: source.y, z: source.z, height: 8, sector: source.sector, ..m.to_owned() }
+                if !sees(g.level, m, eye) { continue }
+                let angle = math.angle(m.x, m.y, source.x, source.y)
+                if !source.draws { angle += HALF_TURN }
+                g.mobjs[at].momx += math.multiply(speed, math.cosine(table_index(angle)))
+                g.mobjs[at].momy += math.multiply(speed, math.SINE[table_index(angle)])
+                g.mobjs[at].traits.bits |= CARRIED
+            }
+        }
+    }
+}
+
+/// All sectors that an object is above.
+priv fn sectors_under(l: Level, m: Mobj) -> Vec<SectorId> {
+    let all: Vec<SectorId> = [m.sector]
+    let box = box_around(m, m.x, m.y)
+    let near = blocks_around(box, l.blockmap, 0)
+    for column in near.left..=near.right {
+        for row in near.bottom..=near.top {
+            for id in l.blockmap.blocks[(row * l.blockmap.width + column).to_u64()] {
+                let line: view Line = l.lines[id.index.to_u64()]
+                if !touches(l, line, box) { continue }
+                if !all.contains(line.front_sector) { all.push(line.front_sector) }
+                if line.back_sector is .Some(back) && !all.contains(back) { all.push(back) }
+            }
+        }
+    }
+    all
+}
+
+/// What the floors under an object leave of its momentum, and how hard a player can push there. Of several the
+/// stickiest mud counts.
+priv fn ground_under(l: Level, m: Mobj) -> (i32, i32) {
+    let friction = FRICTION
+    let grip = GRIP
+    if !l.slides || m.flags.no_clip || m.flags.no_gravity || m.flags.no_sector { return (friction, grip) }
+    let all = sectors_under(l, m)
+    for place in 0..all.len() {
+        // The one under the middle comes last, so between ice and a usual floor it decides.
+        let i = all[all.len() - 1 - place].index.to_u64()
+        let look: view SectorLook = l.looks[i]
+        if l.sectors[i].special & SLIDES == 0 { continue }
+        if look.friction >= friction && friction != FRICTION { continue }
+        if !(m.z <= l.sectors[i].floor || water_level(l, i) is .Some(height) && m.z <= height) { continue }
+        friction = look.friction
+        grip = look.grip
+    }
+    (friction, grip)
+}
+
+/// How hard a player pushes on the floor under them. Mud lets go of those who are fast.
+@overflow(wrap)
+priv fn grip_of(l: Level, m: Mobj) -> i32 {
+    let (friction, grip) = ground_under(l, m)
+    if friction >= FRICTION { return grip }
+    let speed = math.distance(m.momx, m.momy)
+    if speed > MUD_SPEED << 2 { grip << 3 } else if speed > MUD_SPEED << 1 { grip << 2 } else if speed > MUD_SPEED { grip << 1 } else { grip }
+}
+
+priv fn says_look(special: i32) -> bool { special is 213 | 223 | 242 | 261 | 271 | 272 }
+
+/// Reads what lines say about how sectors and walls look and feel.
+@overflow(wrap)
+priv fn read_looks(mut l: Level, w: wad.Wad, sides: [u8]) {
+    if l.lines.any({ line => says_look(line.special) }) { l.looks = [SectorLook {} for _ in 0..l.sectors.len()] }
+    for i in 0..l.lines.len() {
+        let special = l.lines[i].special
+        let tag = l.lines[i].tag
+        let front = l.lines[i].front_sector
+        if special == 260 {
+            let table: u32 = 0
+            let names = l.lines[i].front.index.to_u64() * 30
+            if tag != 0 && w.find(sides[names + 20..names + 28]) is .Some(lump) && w.lumps[lump].size == 65536 { table = lump.to_u32() }
+            if tag == 0 { l.glass.push(Glass { line: LineId { index: i.to_u32() }, table }) }
+            else { for line in tagged_lines(l, tag) { l.glass.push(Glass { line, table }) } }
+            continue
+        }
+        if !says_look(special) { continue }
+        let water: u32 = 0
+        if special == 242 {
+            water = l.waters.len().to_u32()
+            let names = l.lines[i].front.index.to_u64() * 30
+            l.waters.push(Water {
+                sector: front
+                above: colours(w, sides[names + 4..names + 12])
+                below: colours(w, sides[names + 12..names + 20])
+                middle: colours(w, sides[names + 20..names + 28])
+            })
+        }
+        let friction: i32 = FRICTION
+        let grip: i32 = GRIP
+        if special == 223 {
+            let length = math.distance(l.lines[i].dx, l.lines[i].dy) >> 16
+            friction = 0x1eb8 * length / 0x80 + 0xd000
+            grip = if friction > FRICTION { (0x10092 - friction) * 0x70 / 0x158 } else { (friction - 0xdb34) * 10 / 0x80 }
+            friction = std.num.clamp(friction, 0, UNIT)
+            grip = std.num.max(grip, 32)
+            l.slides = true
+        }
+        for sector in tagged_sectors(l, tag) {
+            let at = sector.index.to_u64()
+            match special {
+                213 => l.looks[at].floor_light = .Some(front)
+                261 => l.looks[at].ceiling_light = .Some(front)
+                242 => l.looks[at].water = .Some(water)
+                271 | 272 => l.looks[at].sky = .Some(LineId { index: i.to_u32() })
+                _ => {
+                    l.looks[at].friction = friction
+                    l.looks[at].grip = grip
+                }
+            }
+        }
+    }
+}
+
+/// The lump with colours that a side names instead of a texture, 0 for none.
+priv fn colours(w: wad.Wad, name: [u8]) -> u32 {
+    if name[0] == '-' { return 0 }
+    if w.find(name) is .Some(lump) && w.lumps[lump].size >= 34 * 256 && w.lumps[lump].size <= 70 * 256 { return lump.to_u32() }
+    if std.text.ascii_upper_str(std.text.from_utf8_slice(name) ?? "") == "WATERMAP" { OWN_WATER } else { 0 }
+}

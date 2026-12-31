@@ -1,0 +1,397 @@
+namespace draw
+
+// What the graphics card runs. The formulas are those of src/draw/lighting.blood, so whoever changes one changes both.
+// All rows count from the top, and only the last program turns the picture over for the window.
+
+/// The start of all of them: the view, and the lists that src/draw/card.blood fills.
+priv const COMMON: str = r#"#version 330 core
+uniform float view[14];     // width, height, rows, middle x and y, focal x and y, eye x, y and z, cosine, sine, grain, flicker
+uniform float corner[4];    // left, bottom, squares across and up
+uniform float spill[4];
+uniform int modern;
+uniform usamplerBuffer texels, colours, lumps, textures, columns, masks, casts, slabs;
+uniform samplerBuffer surfaces, lamps, stops, spots;
+uniform sampler2D corners;
+uniform samplerBuffer spilled;
+const uint BARE = 0xffffffffu, HAZE = 0xfffffffeu, SPIRIT = 0x80000000u, GLASS = 0x40000000u;
+
+float direction(vec2 d) { float p = d.x / (abs(d.x) + abs(d.y)); return (d.y >= 0.0 ? 1.0 - p : 3.0 + p) * 128.0; }
+
+// How much of a lamp's light gets to a place beside it.
+float reaches(int lamp, vec2 d, float slack, float clear) {
+    float far = abs(d.x) + abs(d.y);
+    if (far < 2.0 || far <= clear) return 1.0;
+    float at = direction(d), sum = 0.0;
+    for (int i = -1; i < 2; i++) {
+        float place = at + float(i) * 2.5;
+        if (place < 0.0) place += 512.0; else if (place >= 512.0) place -= 512.0;
+        int k = min(int(place), 511);
+        float near = mix(texelFetch(stops, lamp * 513 + k).r, texelFetch(stops, lamp * 513 + k + 1).r, place - float(k));
+        sum += clamp(1.0 - (far - 1.0 / near - slack) * 0.1, 0.0, 1.0);
+    }
+    return sum / 3.0;
+}
+
+// The number of the lowest bit, which must be there.
+int lowest(uint bits) { return int(log2(float(bits & (~bits + 1u))) + 0.5); }
+
+// How near a lamp is to a wall, and how far behind what stops it the wall is still lit.
+vec2 before(vec2 d, vec2 normal, float far) {
+    float front = max(-dot(d, normal), 0.0);
+    return vec2(front, 4.0 + 0.05 * far * min(far / max(front, 1.0), 12.0));
+}
+"#
+
+priv const STRIP_START: str = r#"
+layout(location = 0) in uvec4 a;    // column, first row, last row + 1, place in the texture
+layout(location = 1) in uvec4 b;    // step, source, at, count
+layout(location = 2) in uint c;     // colours
+layout(location = 3) in uvec3 d;    // surface, near, light
+uniform int walls;
+flat out uvec4 piece;               // place, step, first texel, count
+flat out uvec4 how;                 // colours, surface, whether its texels are those of a model, first row
+flat out vec4 there;                // the place on the map, near, light
+flat out uvec2 near_lamps;
+
+void main() {
+    vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    vec2 p = vec2(float(a.x) + q.x, mix(float(int(a.y)), float(int(a.z)), q.y));
+    gl_Position = vec4(p.x / view[0] * 2.0 - 1.0, p.y / view[1] * 2.0 - 1.0, 0.0, 1.0);
+    uint first = b.z, count = b.w;
+    if (walls == 1) {
+        uvec2 t = texelFetch(textures, int(b.y)).rg;
+        first = texelFetch(columns, int(t.x + b.z)).r;
+        count = t.y;
+    } else if (b.y == BARE) first += texelFetch(slabs, int(a.x) / 64).r;
+    else if (d.x == HAZE && modern == 1) first = b.y;
+    else first += texelFetch(lumps, int(b.y)).r;
+    piece = uvec4(a.w, b.x, first, count);
+    how = uvec4(c, d.x, b.y == BARE && walls == 0 ? 1u : 0u, a.y);
+    there = vec4(0.0, 0.0, uintBitsToFloat(d.y), uintBitsToFloat(d.z));
+    near_lamps = uvec2(0u);
+    if (modern == 0 || d.x >= HAZE) return;
+    int s = int(d.x);
+    if (texelFetch(surfaces, s * 4 + 1).z == 2.0) return;
+    float ahead = 1.0 / there.z, aside = (float(a.x) + 0.5 - view[3]) / view[5] * ahead;
+    vec2 way = vec2(view[10], view[11]);
+    vec2 w = vec2(view[7], view[8]) + ahead * way + aside * vec2(way.y, -way.x);
+    there.xy = w;
+    // The first twelve that count.
+    vec2 normal = texelFetch(surfaces, s * 4).xy;
+    uvec4 m = texelFetch(masks, s);
+    int found = 0;
+    for (int part = 0; part < 2; part++) {
+        uint left = part == 0 ? m.x : m.y;
+        while (left != 0u && found < 12) {
+            int bit = lowest(left);
+            left &= left - 1u;
+            int i = part * 32 + bit;
+            vec4 lamp = texelFetch(lamps, i * 2);
+            vec2 e = w - lamp.xy;
+            float square = dot(e, e);
+            if (square >= lamp.w * lamp.w) continue;
+            float far = sqrt(square), slack = 10.0, power = 1.0;
+            if (normal != vec2(0.0)) slack = before(e, normal, far).y;
+            else power = 0.62 + 0.38 * dot(e, way) / (far + 1.0);
+            if (power * reaches(i, e, slack, texelFetch(lamps, i * 2 + 1).w) < 0.01) continue;
+            near_lamps[part] |= 1u << bit;
+            found++;
+        }
+    }
+}
+"#
+
+priv const RUN_START: str = r#"
+layout(location = 0) in uvec4 a;    // row, first column, last one + 1, across
+layout(location = 1) in uvec4 b;    // down, both steps, lump
+layout(location = 2) in uint c;
+layout(location = 3) in uvec3 d;
+flat out uvec4 piece;               // across, down, both steps
+flat out uvec4 how;                 // colours, surface, first texel, first column
+flat out vec4 there;                // the place on the map of the column in the middle, and the way for each column
+flat out uvec2 near_lamps;
+flat out uvec2 near_spots;
+
+// Whether any column of the row lies within a distance of a place.
+bool within(vec2 e, vec2 way, float square, float count, float more) {
+    float a = dot(way, way), b = dot(e, way), root = b * b - a * (dot(e, e) - square);
+    if (root <= 0.0 || a <= 0.0) return false;
+    float half_way = sqrt(root);
+    return (b - half_way) / a - 1.0 < count + more && (b + half_way) / a + 2.0 > -more;
+}
+
+void main() {
+    vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    vec2 p = vec2(mix(float(a.y), float(a.z), q.x), float(a.x) + q.y);
+    gl_Position = vec4(p.x / view[0] * 2.0 - 1.0, p.y / view[1] * 2.0 - 1.0, 0.0, 1.0);
+    piece = uvec4(a.w, b.x, b.y, b.z);
+    how = uvec4(c, d.x, texelFetch(lumps, int(b.w)).r, a.y);
+    near_lamps = uvec2(0u);
+    near_spots = uvec2(0u);
+    there = vec4(0.0);
+    if (modern == 0) return;
+    float ahead = 1.0 / uintBitsToFloat(d.y);
+    vec2 way = vec2(view[10], view[11]), side = vec2(way.y, -way.x) * ahead / view[5];
+    there = vec4(vec2(view[7], view[8]) + ahead * way, side);
+    vec2 start = there.xy + (float(a.y) + 0.5 - view[3]) * side;
+    int s = int(d.x);
+    float height = texelFetch(surfaces, s * 4).w, count = float(a.z - a.y);
+    uvec4 m = texelFetch(masks, s);
+    int found = 0;
+    for (int part = 0; part < 2; part++) {
+        uint left = part == 0 ? m.x : m.y;
+        while (left != 0u && found < 12) {
+            int bit = lowest(left);
+            left &= left - 1u;
+            vec4 lamp = texelFetch(lamps, (part * 32 + bit) * 2);
+            float up = lamp.z - height;
+            if (within(lamp.xy - start, side, lamp.w * lamp.w - up * up, count, 16.0)) { near_lamps[part] |= 1u << bit; found++; }
+        }
+    }
+    found = 0;
+    for (int part = 0; part < 2; part++) {
+        uint left = part == 0 ? m.z : m.w;
+        while (left != 0u && found < 12) {
+            int bit = lowest(left);
+            left &= left - 1u;
+            vec4 spot = texelFetch(spots, part * 32 + bit);
+            if (within(spot.xy - start, side, spot.z * spot.z, count, 0.0)) { near_spots[part] |= 1u << bit; found++; }
+        }
+    }
+}
+"#
+
+/// What both kinds of pixels share. `shown` is the pixel's own colour, and `left` how much stays of what was there.
+priv const PIXEL: str = r#"
+out vec4 shown;
+out vec4 left;
+
+vec3 colour(uint i) { uint v = texelFetch(colours, int(i)).r; return vec3(v >> 16 & 255u, v >> 8 & 255u, v & 255u); }
+
+// The light from shining floors: its colour, and the height that it comes from.
+vec4 below(vec2 w) {
+    if (spill[2] == 0.0) return vec4(0.0);
+    vec2 g = (w - vec2(spill[0], spill[1])) / 16.0;
+    if (g.x < 0.0 || g.y < 0.0) return vec4(0.0);
+    ivec2 at = ivec2(g);
+    int across = int(spill[2]);
+    if (at.x + 1 >= across || at.y + 1 >= int(spill[3])) return vec4(0.0);
+    vec2 u = g - vec2(at);
+    int i = at.y * across + at.x;
+    vec4 v = mix(mix(texelFetch(spilled, i), texelFetch(spilled, i + 1), u.x), mix(texelFetch(spilled, i + across), texelFetch(spilled, i + across + 1), u.x), u.y);
+    float sum = v.r + v.g + v.b;
+    return sum <= 0.006 ? vec4(0.0) : vec4(v.rgb, v.a / sum);
+}
+
+vec3 at_height(vec4 light, float z) { float up = (z - light.a) / 120.0; return light.rgb / (1.0 + up * up); }
+
+float soft(float v) { return v <= 0.9 ? v : 0.9 + (v - 0.9) / (1.0 + (v - 0.9) * 1.3); }
+
+// A colour in this light. What is too bright for one of the three turns to white.
+vec4 lit(vec3 of, vec3 light) {
+    vec3 v = floor(of * floor(vec3(soft(light.r), soft(light.g), soft(light.b)) * 256.0) / 256.0);
+    float more = floor((max(max(v.r, max(v.g, v.b)), 255.0) - 255.0) / 2.0);
+    return vec4(min(v + more, 255.0) / 255.0, 1.0);
+}
+"#
+
+priv const STRIP_PIXEL: str = r#"
+flat in uvec4 piece;
+flat in uvec4 how;
+flat in vec4 there;
+flat in uvec2 near_lamps;
+uniform int walls;
+uniform sampler2D under;            // what was there before the shadows of this round
+// Where a shadow looks at the pixel above, for each of 50 rows.
+const uint UP_LOW = @LOW@, UP_HIGH = @HIGH@;
+
+bool looks_up(uint i) { return (i < 32u ? UP_LOW >> i & 1u : UP_HIGH >> (i - 32u) & 1u) != 0u; }
+
+void main() {
+    int y = int(gl_FragCoord.y), x = int(gl_FragCoord.x);
+    left = vec4(0.0);
+    if (modern == 1 && how.y == HAZE) {
+        float up = float(y - int(piece.x)) * there.z, part = max(1.0 - there.w - up * up, 0.0);
+        float power = floor(part * part * part * 78.0 * 256.0);
+        vec3 more = min(floor(floor(texelFetch(lamps, int(piece.z) * 2 + 1).rgb * 256.0) * power / 65536.0), 255.0) / 256.0;
+        shown = vec4(more, 1.0);
+        left = vec4(1.0 - more, 0.0);
+        return;
+    }
+    if (how.x == BARE) {
+        // A row above in the same shadow is darker already, and shows what it looked at itself.
+        int grain = int(view[12]), at = y, first = int(how.w), last = int(view[2]) - 1;
+        float part = 1.0;
+        for (int i = 0; i < 8; i++) {
+            part *= 0.75;
+            uint pattern = (uint(at / grain) + uint(x / grain) * 23u + uint(view[13])) % 50u;
+            if (!looks_up(pattern)) { at = min(at + grain, last); break; }
+            at -= grain;
+            if (at < first) { at = max(at, 0); break; }
+        }
+        shown = vec4(texelFetch(under, ivec2(x, at), 0).rgb * part, 1.0);
+        return;
+    }
+    uint row = piece.x + uint(y) * piece.y >> 16;
+    if (walls == 1) row %= piece.w;
+    else if (row >= piece.w) row = row >= 0x8000u ? 0u : piece.w - 1u;
+    uint texel = how.z == 1u ? texelFetch(casts, int(piece.z + row)).r : texelFetch(texels, int(piece.z + row)).r;
+    if (how.x >= SPIRIT) {
+        vec3 v = colour(texel);
+        float light = floor((v.r + floor(v.g * 2.0) + v.b) / 4.0), part = floor(float(how.x >> 16 & 255u) * 160.0 / 256.0) / 256.0;
+        shown = vec4(vec3(light, 50.0 + floor(light * 5.0 / 4.0), 110.0 + floor(light * 3.0 / 2.0)) * part / 255.0, 1.0);
+        left = vec4(vec3(1.0 - part), 0.0);
+        return;
+    }
+    // What lets see through has its shares of both colours behind all the others.
+    float front = 1.0;
+    if (how.x >= GLASS) {
+        int at = 34816 + int(how.x >> 16 & 255u) * 2;
+        front = float(texelFetch(colours, at).r) / 256.0;
+        left = vec4(vec3(float(texelFetch(colours, at + 1).r) / 256.0), 0.0);
+    }
+    uint tint = how.x & 0xffffu;
+    if (modern == 0 || how.y == BARE) { shown = vec4(colour(tint + texel) / 255.0 * front, 1.0); return; }
+    // Only the clothes count, not the table.
+    vec3 own = colour(walls == 1 ? texel : tint - (tint >> 8) % 34u * 256u + texel);
+    int s = int(how.y);
+    vec4 s0 = texelFetch(surfaces, s * 4), s1 = texelFetch(surfaces, s * 4 + 1), s2 = texelFetch(surfaces, s * 4 + 2), s3 = texelFetch(surfaces, s * 4 + 3);
+    float base = max(there.w, s1.y);
+    if (s1.z == 2.0) { shown = lit(own, base + s2.rgb) * front; return; }
+    vec2 w = there.xy;
+    float z = view[9] - (float(y) + 0.5 - view[4]) / (there.z * view[6]);
+    float low = max(z - s0.w, 0.0), high = max(s1.x - z, 0.0), a = max(1.0 - low / 28.0, 0.0), b = max(1.0 - high / 28.0, 0.0);
+    vec3 light = vec3(base * (1.0 - 0.38 * a * a) * (1.0 - 0.32 * b * b));
+    a = max(1.0 - low / 72.0, 0.0);
+    b = max(1.0 - high / 72.0, 0.0);
+    light += s2.rgb * a * a + s3.rgb * b * b + at_height(below(w + s0.xy * 16.0), z);
+    for (int part = 0; part < 2; part++) {
+        uint bits = near_lamps[part];
+        while (bits != 0u) {
+            int i = part * 32 + lowest(bits);
+            bits &= bits - 1u;
+            vec4 lamp = texelFetch(lamps, i * 2), glow = texelFetch(lamps, i * 2 + 1);
+            vec2 e = w - lamp.xy;
+            float square = dot(e, e), up = z - lamp.z, far = square + up * up, power = max(1.0 - far / (lamp.w * lamp.w), 0.0);
+            if (power <= 0.0) continue;
+            power *= power;
+            float slack = 10.0;
+            if (s0.xy != vec2(0.0)) {
+                vec2 f = before(e, s0.xy, sqrt(square));
+                slack = f.y;
+                power *= 0.25 + 0.75 * f.x / sqrt(far + 1.0);
+            } else power *= 0.62 + 0.38 * dot(e, vec2(view[10], view[11])) / (sqrt(square) + 1.0);
+            light += glow.rgb * power * reaches(i, e, slack, glow.w);
+        }
+    }
+    shown = lit(own, light) * front;
+}
+"#
+
+priv const RUN_PIXEL: str = r#"
+flat in uvec4 piece;
+flat in uvec4 how;
+flat in vec4 there;
+flat in uvec2 near_lamps;
+flat in uvec2 near_spots;
+
+void main() {
+    int x = int(gl_FragCoord.x);
+    left = vec4(0.0);
+    uint n = uint(x) - how.w, across = piece.x + n * piece.z, down = piece.y + n * piece.w;
+    uint texel = texelFetch(texels, int(how.z + (down >> 10 & 0xfc0u | across >> 16 & 63u))).r;
+    if (modern == 0) { shown = vec4(colour(how.x + texel) / 255.0, 1.0); return; }
+    int s = int(how.y);
+    vec4 s0 = texelFetch(surfaces, s * 4), s1 = texelFetch(surfaces, s * 4 + 1);
+    vec2 w = there.xy + (float(x) + 0.5 - view[3]) * there.zw;
+    float far = distance(w, vec2(view[7], view[8])), least = s1.y, faces = s1.z, height = s0.w;
+    float base = 1.0 - clamp((15.0 - s0.z / 16.0) * 4.0 - min(1280.0 / (far + 12.0), 24.0), 0.0, 30.0) / 32.0;
+    if (least == 0.0 && corner[2] > 0.0) {
+        vec2 g = (w - vec2(corner[0], corner[1])) / 8.0;
+        if (g.x >= 0.0 && g.y >= 0.0 && g.x < corner[2] - 1.0 && g.y < corner[3] - 1.0) {
+            vec2 dark = textureLod(corners, (g + 0.5) / vec2(corner[2], corner[3]), 0.0).rg;
+            base *= 1.0 - 0.42 * (faces > 0.0 ? dark.r : dark.g);
+        }
+    }
+    for (int part = 0; part < 2; part++) {
+        uint bits = near_spots[part];
+        while (bits != 0u) {
+            vec4 spot = texelFetch(spots, part * 32 + lowest(bits));
+            bits &= bits - 1u;
+            vec2 e = w - spot.xy;
+            float dark = max(1.0 - dot(e, e) / (spot.z * spot.z), 0.0);
+            base *= 1.0 - spot.w * dark * (2.0 - dark);
+        }
+    }
+    vec3 light = vec3(max(base, least));
+    // A floor beside it only gets what comes back from the walls.
+    if (least == 0.0) light += at_height(below(w), height) * (faces > 0.0 ? 0.45 : 1.0);
+    for (int part = 0; part < 2; part++) {
+        uint bits = near_lamps[part];
+        while (bits != 0u) {
+            int i = part * 32 + lowest(bits);
+            bits &= bits - 1u;
+            vec4 lamp = texelFetch(lamps, i * 2), glow = texelFetch(lamps, i * 2 + 1);
+            vec2 e = w - lamp.xy;
+            float up = (lamp.z - height) * faces, away = dot(e, e) + up * up, power = max(1.0 - away / (lamp.w * lamp.w), 0.0);
+            power *= power * (0.25 + 0.75 * max(up, 0.0) / sqrt(away + 1.0));
+            if (power < 0.012) continue;
+            light += glow.rgb * power * reaches(i, e, 3.0, glow.w);
+        }
+    }
+    shown = lit(colour(texel), light);
+}
+"#
+
+/// One triangle over everything.
+priv const ALL_START: str = r#"#version 330 core
+void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }
+"#
+
+/// The menus, the status bar and all else that the processor paints. The highest byte says how much shows through.
+priv const OVER_PIXEL: str = r#"#version 330 core
+uniform sampler2D over;
+out vec4 shown;
+out vec4 left;
+void main() {
+    vec4 v = texelFetch(over, ivec2(gl_FragCoord.xy), 0);
+    shown = vec4(v.rgb, 1.0);
+    left = vec4(v.aaa, 0.0);
+}
+"#
+
+/// Fits the picture to its place in the window, as src/shrink.blood and `Window.put` do.
+priv const FIT_PIXEL: str = r#"#version 330 core
+uniform sampler2D picture;
+uniform float fit[7];       // the place: left, top, width and height. The picture: width and height. The window's rows
+out vec4 shown;
+out vec4 left;
+void main() {
+    left = vec4(0.0);
+    ivec2 p = ivec2(int(gl_FragCoord.x) - int(fit[0]), int(fit[6]) - 1 - int(gl_FragCoord.y) - int(fit[1]));
+    ivec2 to = ivec2(int(fit[2]), int(fit[3])), from = ivec2(int(fit[4]), int(fit[5]));
+    if (to == from) { shown = vec4(texelFetch(picture, p, 0).rgb, 1.0); return; }
+    if (from.x >= to.x && from.y > to.y) {
+        // The average of all that it covers.
+        vec2 size = vec2(from) / vec2(to), start = vec2(p) * size, end = start + size;
+        ivec2 first = ivec2(start), last = min(ivec2(ceil(end)), from);
+        vec3 sum = vec3(0.0);
+        float all = 0.0;
+        for (int y = first.y; y < last.y; y++) for (int x = first.x; x < last.x; x++) {
+            vec2 part = max(min(end, vec2(x + 1, y + 1)) - max(start, vec2(x, y)), 0.0);
+            sum += texelFetch(picture, ivec2(x, y), 0).rgb * part.x * part.y;
+            all += part.x * part.y;
+        }
+        shown = vec4(sum / all, 1.0);
+        return;
+    }
+    // Enlarged by a whole number first, so that all pixels look alike.
+    int times = clamp((to.y + from.y - 1) / from.y, 1, 12);
+    vec2 e = (vec2(p) + 0.5) * vec2(from * times) / vec2(to) - 0.5;
+    ivec2 most = from - 1, one = clamp(ivec2(floor(e / float(times))), ivec2(0), most), next = clamp(ivec2(floor((floor(e) + 1.0) / float(times))), ivec2(0), most);
+    vec2 u = fract(e);
+    shown = vec4(mix(
+        mix(texelFetch(picture, one, 0).rgb, texelFetch(picture, ivec2(next.x, one.y), 0).rgb, u.x),
+        mix(texelFetch(picture, ivec2(one.x, next.y), 0).rgb, texelFetch(picture, next, 0).rgb, u.x), u.y), 1.0);
+}
+"#

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Blood Doom</title>
+<meta name="claude:search" content="The original freeware episode of Doom, Knee-Deep in the Dead, playable in the browser with keyboard and mouse, a controller or touch. It runs in Blood Doom, a source port written in the Blood language. A first-person shooter.">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="description" content="Doom, rewritten in the Blood language, in your browser. Nothing to install.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='%23c8201a' d='M8 0c3 5 5 7 5 10a5 5 0 0 1-10 0c0-3 2-5 5-10z'/></svg>">
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<canvas id="game" tabindex="-1" aria-label="The game"></canvas>
+
+<div id="touch" hidden>
+    <div data-knob hidden><i></i></div>
+    <button class="menu" data-pad="6">Menu</button>
+    <button class="map" data-pad="4">Map</button>
+    <button class="last" data-pad="9">Prev gun</button>
+    <button class="next" data-pad="10">Next gun</button>
+    <button class="use" data-pad="2">Use</button>
+    <button class="fire" data-axis="5">Fire</button>
+</div>
+
+<main id="start">
+    <p id="status" role="status">Loading</p>
+    <button id="play" hidden>Play again</button>
+    <p class="small"><a data-download hidden>Download the full version</a><a href="licenses.html" target="_blank">Licenses</a></p>
+</main>
+<div id="hint"><span>Click to play with sound</span><a data-download hidden>Download the full version</a><a href="licenses.html" target="_blank">Licenses</a></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,267 @@
+namespace sound
+
+// The sound effects of a window: without steps between the samples, with an echo, and for headphones. What sounds,
+// how loud and from where, still comes from `Channels`.
+
+/// What a person has chosen.
+@derive(Copy, Eq)
+pub struct Taste {
+    /// Whether the samples are joined by curves, and not by steps as on the sound cards.
+    pub clean: bool = true
+    /// 0 to 1.
+    pub echo: f64 = 0.0
+    /// Whether that echo is a `Hall`, and not a `Room`.
+    pub heavy: bool = false
+    pub headphones: bool = false
+    /// Whether a sound is a little higher or lower each time.
+    pub varied: bool = false
+}
+
+pub struct Scene {
+    pub taste: Taste = Taste {}
+    priv sounding: Vec<Sounding> = []
+    priv room: Room = Room.new()
+    priv hall: Hall = Hall.new()
+    /// How much of the echo the place of the player gives back, 0 to 1.
+    priv walls: f64 = 1.0
+    priv curves: Vec<f64> = curves()
+    priv dice: u32 = 2463534242
+    /// Pairs until the echo has faded.
+    priv ringing: u64 = 0
+}
+
+@derive(Copy)
+priv struct Sounding {
+    /// None once `Channels` has given its channel away.
+    priv channel: Option<u64>
+    priv lump: u64
+    /// The place in the samples and the step per pair, with 32 bits behind the point.
+    priv at: i64 = 0
+    priv step: i64
+    priv ear: [Ear; 2] = [Ear {}; 2]
+    priv ends: bool = false
+}
+
+/// What one ear hears of a sound.
+@derive(Copy)
+priv struct Ear {
+    /// How loud it is and will be.
+    priv now: f64 = -1.0
+    priv level: f64 = 0.0
+    /// How many pairs later the sound comes, and how much of the high pitches the head takes.
+    priv late: f64 = 0.0
+    priv late_now: f64 = -1.0
+    priv dull: f64 = 0.0
+    priv kept: f64 = 0.0
+}
+
+priv const ONE: i64 = 4294967296
+/// Samples on each side that a curve takes into account, and the places between two samples that have one.
+priv const REACH: i64 = 8
+priv const PLACES: i64 = 64
+/// Part of the steps that stays in a clean sound. Without it the old recordings are dull.
+priv const EDGE: f64 = 0.2
+/// The time between the ears in pairs, for a sound from one side.
+priv const BETWEEN_EARS: f64 = 28.0
+/// Three seconds, and six for a hall.
+priv const LONGEST_ECHO: u64 = 132300
+priv const LONGEST_HALL: u64 = 264600
+/// How much of the echo stays under the sky.
+priv const OUTSIDE: f64 = 0.3
+
+/// For each place the weights of the samples around it, those of a low-pass filter with a Hann window.
+priv fn curves() -> Vec<f64> {
+    let out: Vec<f64> = []
+    for place in 0..PLACES {
+        let weights: Vec<f64> = []
+        let sum = 0.0
+        for i in 1 - REACH..=REACH {
+            let x = i.to_f64() - place.to_f64() / PLACES.to_f64()
+            let turn = std.f64.PI * x * 0.95
+            let wave = if turn.abs() < 1.0e-9 { 1.0 } else { std.f64.sin(turn) / turn }
+            let window = 0.5 + 0.5 * std.f64.cos(std.f64.PI * std.num.clamp(x / REACH.to_f64(), -1.0, 1.0))
+            weights.push(wave * window)
+            sum += wave * window
+        }
+        for weight in weights { out.push(weight / sum) }
+    }
+    out
+}
+
+/// The player is in a place of this height in map units, or under the sky. High rooms sound longer.
+pub fn Scene.enter(mut s: Scene, height: i32, sky: bool) {
+    let tall = std.num.clamp((height - 64).to_f64() / 320.0, 0.0, 1.0)
+    let walls = if sky { OUTSIDE } else { 1.0 }
+    let size = if sky { 0.35 } else { 0.35 + 0.45 * tall }
+    // A door is no jump.
+    s.walls += (walls - s.walls) * 0.15
+    s.room.size += (size - s.room.size) * 0.15
+}
+
+pub fn Scene.start(mut s: Scene, channel: u64, lump: u64, rate: u64, volume: i32, separation: i32, varies: bool) {
+    s.free(channel, false)
+    let step = rate.to_i64() * ONE / 44100
+    if varies && s.taste.varied {
+        s.dice ^= s.dice << 13
+        s.dice ^= s.dice >> 17
+        s.dice ^= s.dice << 5
+        // Up to 5 percent.
+        step = step * (950 + (s.dice % 101).to_i64()) / 1000
+    }
+    let new = Sounding { channel: .Some(channel), lump, step }
+    new.place(volume, separation, s.taste.headphones)
+    s.sounding.push(new)
+}
+
+pub fn Scene.update(mut s: Scene, channel: u64, volume: i32, separation: i32) {
+    for i in 0..s.sounding.len() {
+        if s.sounding[i].channel == .Some(channel) { s.sounding[i].place(volume, separation, s.taste.headphones) }
+    }
+}
+
+/// `Channels` ends a sound also when it is over. Then what is left of a lower one can still be heard.
+pub fn Scene.stop(mut s: Scene, channel: u64, lengths: Map<u64, Effect>) {
+    let over = false
+    for x in s.sounding {
+        if x.channel == .Some(channel) && lengths.get_view(x.lump) is .Some(effect) {
+            over = x.at >> 32 >= effect.samples.len().to_i64() * 9 / 10
+        }
+    }
+    s.free(channel, over)
+}
+
+priv fn Scene.free(mut s: Scene, channel: u64, over: bool) {
+    for i in 0..s.sounding.len() {
+        if s.sounding[i].channel != .Some(channel) { continue }
+        s.sounding[i].channel = .None
+        s.sounding[i].ends = !over
+    }
+}
+
+/// The separation is 33 to 224, where lower is left.
+priv fn Sounding.place(mut s: Sounding, volume: i32, separation: i32, headphones: bool) {
+    let side = std.num.clamp((separation - 128).to_f64() / 96.0, -1.0, 1.0)
+    for i in 0u64..2 {
+        let away = if i == 0 { side } else { -side }
+        if headphones {
+            // The ear on the other side hears it later, softer and duller.
+            let hidden = std.num.max(away, 0.0)
+            s.ear[i].level = volume.to_f64() * 0.85 * (1.0 - 0.5 * hidden)
+            s.ear[i].late = BETWEEN_EARS * hidden
+            s.ear[i].dull = 0.8 * hidden
+        } else {
+            s.ear[i].level = ((if i == 0 { 254 - separation } else { separation }) * volume / 127).to_f64()
+            s.ear[i].late = 0.0
+            s.ear[i].dull = 0.0
+        }
+        // At its start it does not come from elsewhere.
+        if s.ear[i].now < 0.0 {
+            s.ear[i].now = s.ear[i].level
+            s.ear[i].late_now = s.ear[i].late
+        }
+    }
+}
+
+/// Adds the next pairs of the effects to `sums`, for a whole number of blocks.
+pub fn Scene.play(mut s: Scene, effects: Map<u64, Effect>, mut sums: [i32]) {
+    let edge = if s.taste.clean { EDGE } else { 1.0 }
+    let out: Vec<f64> = Vec.filled(2 * BLOCK, 0.0f64)
+    let sent: Vec<f64> = Vec.filled(BLOCK, 0.0f64)
+    let echo = s.taste.echo * s.walls
+    for block in 0..sums.len() / (2 * BLOCK) {
+        for i in 0..out.len() { out[i] = 0.0 }
+        for i in 0..s.sounding.len() {
+            let x = s.sounding[i]
+            if effects.get_view(x.lump) is .Some(effect) { x.play(effect.samples, s.curves, edge, mut out) }
+            s.sounding[i] = x
+        }
+        s.sounding.retain { x => x.step > 0 && !(x.ends && x.ear[0].now == 0.0 && x.ear[1].now == 0.0) }
+        if echo > 0.001 {
+            let longest = if s.taste.heavy { LONGEST_HALL } else { LONGEST_ECHO }
+            s.ringing = if s.sounding.is_empty() { s.ringing - std.num.min(s.ringing, BLOCK) } else { longest }
+            if s.ringing > 0 {
+                for i in 0..BLOCK { sent[i] = (out[2 * i] + out[2 * i + 1]) * 0.5 }
+                if s.taste.heavy {
+                    let open = std.num.clamp((1.0 - s.walls) / (1.0 - OUTSIDE), 0.0, 1.0)
+                    s.hall.play(sent, mut out, s.room.size, open, s.taste.echo)
+                } else {
+                    s.room.play(sent, mut out, 0.05 * echo)
+                }
+            }
+        }
+        let first = 2 * BLOCK * block
+        for i in 0..out.len() { sums[first + i] += out[i].to_i32() }
+    }
+}
+
+/// Adds a block of the sound for both ears. At its end the step becomes 0.
+priv fn Sounding.play(mut s: Sounding, samples: [u8], curves: [f64], edge: f64, mut out: [f64]) {
+    let count = out.len() / 2
+    for side in 0u64..2 {
+        let ear = s.ear[side]
+        let goal = if s.ends { 0.0 } else { ear.level }
+        // One that ends does so in this block.
+        let change = (goal - ear.now) / count.to_f64()
+        // The delay changes slowly, so that a turn does not bend the pitch.
+        let late = ear.late_now + std.num.clamp(ear.late - ear.late_now, -0.6, 0.6)
+        let late_change = (late - ear.late_now) / count.to_f64()
+        for i in 0..count {
+            let behind = ear.late_now + late_change * i.to_f64()
+            let at = s.at + s.step * i.to_i64() - (behind * s.step.to_f64()).to_i64()
+            let value = joined(samples, curves, at, edge)
+            ear.kept = value * (1.0 - ear.dull) + ear.kept * ear.dull + TINY
+            ear.now += change
+            out[2 * i + side] += ear.kept * ear.now
+        }
+        ear.now = goal
+        ear.late_now = late
+        s.ear[side] = ear
+    }
+    s.at += s.step * count.to_i64()
+    // The later ear and the curves need a little more than the samples.
+    if s.at >> 32 > samples.len().to_i64() + REACH + 8 { s.step = 0 }
+}
+
+/// The value at a place of the samples, -128 to 127. `edge` is how much of the steps it keeps.
+priv fn joined(samples: [u8], curves: [f64], at: i64, edge: f64) -> f64 {
+    if at < 0 { return 0.0 }
+    let count = samples.len().to_i64()
+    let here = at >> 32
+    let step = if here < count { samples[here.to_u64()].to_f64() - 128.0 } else { 0.0 }
+    if edge >= 1.0 { return step }
+    // A step is around the middle of its time.
+    let middle = at - ONE / 2
+    let whole = middle >> 32
+    let row = ((middle & ONE - 1) * PLACES >> 32) * 2 * REACH
+    let sum = 0.0
+    for i in 0..2 * REACH {
+        let from = whole + 1 - REACH + i
+        if from >= 0 && from < count { sum += (samples[from.to_u64()].to_f64() - 128.0) * curves[(row + i).to_u64()] }
+    }
+    sum + (step - sum) * edge
+}
+
+/// Keeps loud moments below the end of the scale, instead of cutting them off.
+pub struct Limiter { priv factor: f64 = 1.0 }
+
+priv const CEILING: f64 = 31000.0
+
+pub fn Limiter.play(mut l: Limiter, mut sums: [i32]) {
+    for block in 0..sums.len() / (2 * BLOCK) {
+        let first = 2 * BLOCK * block
+        let peak = 1
+        for i in first..first + 2 * BLOCK { peak = std.num.max(peak, sums[i].abs()) }
+        let fits = std.num.min(CEILING / peak.to_f64(), 1.0)
+        // Down at once, and up again in about a fifth of a second.
+        let goal = if fits < l.factor { fits } else { l.factor + (fits - l.factor) * 0.01 }
+        let change = (goal - l.factor) / BLOCK.to_f64()
+        if l.factor < 0.9999 || goal < 0.9999 {
+            for i in 0..BLOCK {
+                let factor = l.factor + change * (i + 1).to_f64()
+                sums[first + 2 * i] = (sums[first + 2 * i].to_f64() * factor).to_i32()
+                sums[first + 2 * i + 1] = (sums[first + 2 * i + 1].to_f64() * factor).to_i32()
+            }
+        }
+        l.factor = goal
+    }
+}

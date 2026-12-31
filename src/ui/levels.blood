@@ -1,0 +1,232 @@
+namespace ui
+
+/// A page of the level select: the maps of one episode, or ten in a row of DOOM II.
+priv struct LevelGroup {
+    /// 1 in DOOM II.
+    priv episode: u64
+    priv maps: Vec<u64>
+    /// The pictures with their names, and the names, of a mod that has some.
+    priv pictures: Vec<str> = []
+    priv titles: Vec<str> = []
+}
+
+/// The rows of the panel behind the list, and how far its sides are from those of the screen.
+priv const PANEL_TOP: i32 = 2
+priv const PANEL_BOTTOM: i32 = 197
+priv const PANEL_SIDE: i32 = 6
+/// The part of the panel for the outline of the map.
+priv const OUTLINE_TOP: i32 = 32
+priv const OUTLINE_MARGIN: i32 = 6
+priv const PANEL: u8 = 0
+priv const EDGE: u8 = 108
+/// The outline is dark, because the names lie over it.
+priv const OUTER_WALL: u8 = 185
+priv const INNER_LINE: u8 = 109
+/// The room for a name. A wider one gets narrower.
+priv const LONGEST_NAME: u64 = 264
+priv const HIGHEST_NAME: u64 = 20
+
+/// The maps that the game has. A group without any is left out.
+priv fn level_groups(w: wad.Wad, g: play.Game) -> Vec<LevelGroup> {
+    let episodes: u64 = if g.episodes != 0 { g.episodes } else if g.ultimate { 4 } else if g.shareware { 1 } else { 3 }
+    // The two secret levels of DOOM II have a page of their own.
+    let ranges: Vec<(u64, u64, u64)> = if g.doom2 {
+        [(1, 1, 10), (1, 11, 20), (1, 21, 30), (1, 31, 32), (1, 33, 40), (1, 41, 50), (1, 51, 60), (1, 61, 70), (1, 71, 80), (1, 81, 90), (1, 91, 99)]
+    } else {
+        [(episode, 1, 9) for episode in 1..=episodes]
+    }
+    let groups: Vec<LevelGroup> = []
+    for (episode, first, last) in ranges {
+        let maps = [map for map in first..=last if w.find(std.bytes.of_str(level_name(g.doom2, episode, map))) is .Some(_)]
+        if maps.is_empty() { continue }
+        let group = LevelGroup { episode, maps }
+        if !g.tables.levels.is_empty() {
+            for map in group.maps {
+                let name = level_name(g.doom2, episode, map)
+                let info = g.tables.level_info(name) ?? play.LevelInfo { name }
+                group.pictures.push(info.picture.clone())
+                group.titles.push(info.title.clone())
+            }
+        }
+        groups.push(move group)
+    }
+    groups
+}
+
+/// The lump that starts a map.
+priv fn level_name(doom2: bool, episode: u64, map: u64) -> str {
+    if doom2 { "MAP${two_digits(map)}" } else { "E${episode}M$map" }
+}
+
+/// Where a map is in the groups: the group and the row.
+priv fn find_level(groups: Vec<LevelGroup>, doom2: bool, name: str) -> Option<(u64, u64)> {
+    for i in 0..groups.len() {
+        for row in 0..groups[i].maps.len() {
+            if level_name(doom2, groups[i].episode, groups[i].maps[row]) == name { return .Some((i, row)) }
+        }
+    }
+    .None
+}
+
+/// Draws the page of a group: its heading, the names of its maps and the outline of the chosen one behind them.
+priv fn draw_levels(
+    mut screen: Vec<u8>, w: wad.Wad, l: Letters, g: LevelGroup, has_more: bool, row: u64, doom2: bool, left: u64, top: u64,
+) fails { Error } {
+    draw_panel(mut screen)
+    draw_outline(mut screen, w, level_name(doom2, g.episode, g.maps[row]))
+    draw_heading(mut screen, w, l, g, doom2)?
+    if has_more {
+        draw_text(l, mut screen, w, "<", 14, 13)?
+        draw_text(l, mut screen, w, ">", 298, 13)?
+    }
+    for i in 0..g.maps.len() {
+        let map = g.maps[i]
+        let picture = if doom2 { "CWILV${two_digits(map - 1)}" } else { "WILV${g.episode - 1}${map - 1}" }
+        let y = top + ROW * i
+        if !g.titles.is_empty() {
+            if g.pictures[i] != "" && fitting(w, g.pictures[i]) is .Some(lump) {
+                draw_name(mut screen, w, lump, left, y)?
+                continue
+            }
+            if g.titles[i] != "" {
+                draw_text(l, mut screen, w, g.titles[i], left, y + 4)?
+                continue
+            }
+        }
+        if fitting(w, picture) is .Some(lump) && names_map(w, lump, level_name(doom2, g.episode, map)) {
+            draw_name(mut screen, w, lump, left, y)?
+        } else {
+            draw_text(l, mut screen, w, level_name(doom2, g.episode, map), left, y + 4)?
+        }
+    }
+}
+
+/// The picture of the episode, or a text.
+priv fn draw_heading(mut screen: Vec<u8>, w: wad.Wad, l: Letters, g: LevelGroup, doom2: bool) fails { Error } {
+    if !doom2 {
+        if fitting(w, "M_EPI${g.episode}") is .Some(lump) {
+            draw_lump(mut screen, w, lump, 160 - size_of(w, lump)?.width / 2, 10)?
+            return
+        }
+    }
+    let first = g.maps[0]
+    let text = if !doom2 { "EPISODE ${g.episode}" } else if first == 31 || first == 32 { "SECRET LEVELS" } else { "LEVELS $first TO ${g.maps[g.maps.len() - 1]}" }
+    draw_text(l, mut screen, w, text, 160 - std.num.min(text_width(l, w, text)? / 2, 160), 13)?
+}
+
+/// Draws the name of a map, without some of its columns if it is too wide.
+priv fn draw_name(mut screen: Vec<u8>, w: wad.Wad, lump: u64, left: u64, top: u64) fails { Error } {
+    let size = size_of(w, lump)?
+    if size.width <= LONGEST_NAME {
+        draw_lump(mut screen, w, lump, left, top)?
+        return
+    }
+    let whole: Vec<u8> = Vec.filled(draw.WIDTH * draw.HEIGHT, draw.CLEAR)
+    draw_lump(mut whole, w, lump, 0, 0)?
+    for row in 0..size.height {
+        for column in 0..LONGEST_NAME {
+            let colour = whole[row * draw.WIDTH + column * size.width / LONGEST_NAME]
+            if colour != draw.CLEAR { screen[(top + row) * draw.WIDTH + left + column] = colour }
+        }
+    }
+}
+
+/// Whether a picture has the name of a map, and not that of the one that an added file replaces.
+priv fn names_map(w: wad.Wad, picture: u64, map: str) -> bool {
+    if !w.relaxed { return true }
+    if w.find(std.bytes.of_str(map)) is .Some(start) { w.lumps[start].file <= w.lumps[picture].file } else { true }
+}
+
+/// The first map of each episode, or that of DOOM II: 1, unless the added files have only later ones.
+priv fn first_maps(w: wad.Wad, g: play.Game) -> Vec<u64> {
+    let episodes = if g.doom2 { 1 } else { std.num.max(g.episodes, 4) }
+    let most: u64 = if g.doom2 { 32 } else { 9 }
+    [first_added(w, g.doom2, episode, most) for episode in 1..=episodes]
+}
+
+priv fn first_added(w: wad.Wad, doom2: bool, episode: u64, most: u64) -> u64 {
+    for map in 1..=most { if w.is_added(std.bytes.of_str(level_name(doom2, episode, map))) { return map } }
+    1
+}
+
+/// A picture that the WAD has and that fits on the screen in a row.
+priv fn fitting(w: wad.Wad, name: str) -> Option<u64> {
+    let .Some(lump) = w.find(std.bytes.of_str(name)) else { return .None }
+    let .Ok(size) = try size_of(w, lump) else { return .None }
+    if size.width == 0 || size.width > draw.WIDTH || size.height > HIGHEST_NAME { .None } else { .Some(lump) }
+}
+
+priv fn draw_panel(mut screen: Vec<u8>) {
+    let right = WIDTH - 1 - PANEL_SIDE
+    for y in PANEL_TOP..=PANEL_BOTTOM {
+        for x in PANEL_SIDE..=right {
+            let edge = y == PANEL_TOP || y == PANEL_BOTTOM || x == PANEL_SIDE || x == right
+            screen[(y * WIDTH + x).to_u64()] = if edge { EDGE } else { PANEL }
+        }
+    }
+}
+
+/// Draws the lines of a map as large as the panel allows. A broken map has no outline, and only fails when it starts.
+priv fn draw_outline(mut screen: Vec<u8>, w: wad.Wad, name: str) {
+    let .Some(start) = w.find(std.bytes.of_str(name)) else { return }
+    if start + 4 >= w.lumps.len() || w.lumps[start + 2].name != wad.lump_name(b"LINEDEFS")
+        || w.lumps[start + 4].name != wad.lump_name(b"VERTEXES") { return }
+    let .Ok(lines) = try w.bytes(start + 2) else { return }
+    let .Ok(vertices) = try w.bytes(start + 4) else { return }
+    let count = vertices.len() / 4
+    let strokes: Vec<(Stroke, bool)> = []
+    let low = Point { x: std.i32.MAX, y: std.i32.MAX }
+    let high = Point { x: std.i32.MIN, y: std.i32.MIN }
+    for i in 0..lines.len() / 14 {
+        let from = std.bytes.load_u16_le(lines, i * 14).to_u64()
+        let to = std.bytes.load_u16_le(lines, i * 14 + 2).to_u64()
+        let flags = std.bytes.load_u16_le(lines, i * 14 + 4).to_i32()
+        if from >= count || to >= count { return }
+        if flags & NEVER_ON_MAP != 0 { continue }
+        let stroke = Stroke { from: vertex(vertices, from), to: vertex(vertices, to) }
+        for end in [stroke.from, stroke.to] {
+            low = Point { x: std.num.min(low.x, end.x), y: std.num.min(low.y, end.y) }
+            high = Point { x: std.num.max(high.x, end.x), y: std.num.max(high.y, end.y) }
+        }
+        // Secret lines look solid, as on the automap.
+        strokes.push((stroke, flags & play.TWO_SIDED == 0 || flags & SECRET != 0))
+    }
+    if strokes.is_empty() { return }
+    let width = WIDTH - 2 * (PANEL_SIDE + OUTLINE_MARGIN)
+    let height = PANEL_BOTTOM - OUTLINE_MARGIN - OUTLINE_TOP
+    let scale = std.num.min(
+        width.to_f64() / std.num.max(high.x - low.x, 1).to_f64(), height.to_f64() / std.num.max(high.y - low.y, 1).to_f64(),
+    )
+    let fit = Fit { x: (low.x + high.x).to_f64() / 2.0, y: (low.y + high.y).to_f64() / 2.0, scale, row: OUTLINE_TOP + height / 2 }
+    // The walls come last, so that nothing covers them.
+    for solid in [false, true] {
+        for (stroke, is_solid) in strokes {
+            if is_solid != solid { continue }
+            plot(mut screen, Stroke { from: fit.pixel(stroke.from), to: fit.pixel(stroke.to) }, if solid { OUTER_WALL } else { INNER_LINE })
+        }
+    }
+}
+
+/// How an outline fills its place: the middle of the map, the pixels of a unit and the row of the middle.
+@derive(Copy)
+priv struct Fit {
+    priv x: f64
+    priv y: f64
+    priv scale: f64
+    priv row: i32
+}
+
+priv fn Fit.pixel(f: Fit, p: Point) -> Point {
+    Point {
+        x: WIDTH / 2 + ((p.x.to_f64() - f.x) * f.scale).to_i32()
+        y: f.row - ((p.y.to_f64() - f.y) * f.scale).to_i32()
+    }
+}
+
+/// A corner of a map, in whole units.
+priv fn vertex(data: [u8], index: u64) -> Point {
+    Point {
+        x: std.bytes.load_i16_le(data, index * 4).to_i32()
+        y: std.bytes.load_i16_le(data, index * 4 + 2).to_i32()
+    }
+}

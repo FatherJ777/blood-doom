@@ -1,0 +1,29 @@
+namespace draw
+
+priv fn post(x: u32, top: i32, end: i32, colours: u32) -> WideStrip {
+    WideStrip { x, top, end, place: 0, step: 0, source: 0, at: 0, count: 1, colours }
+}
+
+test "a shadow waits for what is behind it, in its own column only" {
+    // A monster, a shadow in front of it, one more far above, and a monster in front of all. Beside them only a shadow.
+    let posts = Posts {}
+    posts.strips = [post(3, 10, 20, 0), post(3, 12, 18, SHADE), post(3, 0, 2, SHADE), post(3, 10, 20, 256), post(4, 5, 9, SHADE)]
+    let all = Rounds { columns: Vec.filled(8, Reached {}) }
+    find_rounds(mut all, posts, 1)
+    assert all.numbers == [0, 1, 1, 2, 1]
+    lay_out(mut all)
+    sort_posts(mut all, posts)
+    assert [s.colours for s in all.strips] == [0, SHADE, SHADE, SHADE, 256]
+    assert [(r.first, r.count) for r in all.rounds] == [(0, 1), (1, 3), (4, 1)]
+    // The part of the picture that the shadows are in.
+    assert (all.rounds[1].left, all.rounds[1].top, all.rounds[1].right, all.rounds[1].bottom) == (3, 0, 5, 18)
+}
+
+test "a shadow over a shadow gets a round of its own" {
+    let posts = Posts {}
+    posts.strips = [post(0, 0, 10, SHADE), post(0, 10, 20, SHADE), post(0, 30, 40, SHADE)]
+    let all = Rounds { columns: Vec.filled(1, Reached {}) }
+    find_rounds(mut all, posts, 1)
+    // The second one shows a pixel of the first, and the third is far from the second.
+    assert all.numbers == [1, 3, 3]
+}

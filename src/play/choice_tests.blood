@@ -1,0 +1,47 @@
+namespace play
+
+test "each game offers its own weapons" {
+    assert choices(Game { doom2: true }).len() == 9
+    assert choices(Game {}).len() == 8 && !choices(Game {}).contains(.Supershotgun)
+    assert choices(Game { shareware: true }).len() == 6
+}
+
+test "a weapon is chosen by itself, and only if the player has it" {
+    let g = Game { doom2: true }
+    g.players[0].state = .Alive
+    choose_weapon(mut g, 0, .Supershotgun)
+    assert g.players[0].next_weapon is .None
+    g.players[0].weapons = [true; 9]
+    // The number keys reach neither of these from here.
+    choose_weapon(mut g, 0, .Shotgun)
+    assert g.players[0].next_weapon == .Some(.Shotgun)
+    choose_weapon(mut g, 0, .Fist)
+    assert g.players[0].next_weapon == .Some(.Fist) && chosen_weapon(g.players[0]) == .Fist
+    // Back to the one in hand.
+    choose_weapon(mut g, 0, .Pistol)
+    assert g.players[0].next_weapon is .None && chosen_weapon(g.players[0]) == .Pistol
+    g.players[0].state = .Dead
+    choose_weapon(mut g, 0, .Fist)
+    assert g.players[0].next_weapon is .None
+}
+
+test "steps go to weapons that can fire, and round the ends" {
+    let g = Game { doom2: true }
+    g.players[0].weapons = [true; 9]
+    // Only bullets, so shells, rockets and cells are missing.
+    assert next_choice(g, 0, .Pistol, true) == .Some(.Chaingun)
+    assert next_choice(g, 0, .Chaingun, true) == .Some(.Fist)
+    assert next_choice(g, 0, .Fist, false) == .Some(.Chaingun)
+    g.players[0].ammo = [50, 1, 0, 39]
+    assert next_choice(g, 0, .Pistol, true) == .Some(.Shotgun)
+    assert next_choice(g, 0, .Shotgun, true) == .Some(.Chaingun)
+    assert next_choice(g, 0, .Chaingun, true) == .Some(.Plasma)
+    assert next_choice(g, 0, .Plasma, true) == .Some(.Fist)
+    g.players[0].weapons = [true, false, false, false, false, false, false, false, false]
+    assert next_choice(g, 0, .Fist, true) is .None
+}
+
+test "a command has one number for both shotguns" {
+    assert weapon_number(.Fist) == 0 && weapon_number(.Bfg) == 6 && weapon_number(.Chainsaw) == 7
+    assert weapon_number(.Supershotgun) == weapon_number(.Shotgun)
+}

@@ -1,0 +1,119 @@
+namespace ui
+
+/// A WAD with empty lumps of these names, but for the data that some have.
+priv fn wad_with(lumps: [(str, Vec<u8>)]) -> wad.Wad {
+    let contents = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    for (name, data) in lumps {
+        entries.push_u32_le((12 + contents.len()).to_u32())
+        entries.push_u32_le(data.len().to_u32())
+        entries.push_bytes(wad.lump_name(std.bytes.of_str(name)))
+        contents.push_bytes(data)
+    }
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(b"IWAD")
+    file.push_u32_le(lumps.len().to_u32())
+    file.push_u32_le((12 + contents.len()).to_u32())
+    file.push_bytes(contents.view_of())
+    file.push_bytes(entries.view_of())
+    let w = wad.Wad.new()
+    w.add(file.into_vec()) catch { _ => assert false }
+    w
+}
+
+priv fn numbers(values: [i32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for value in values { out.push_u16_le((value & 0xffff).to_u16()) }
+    out.into_vec()
+}
+
+test "the level select has the episodes with maps, without the maps that the game lacks" {
+    let w = wad_with([("E1M1", []), ("E1M2", []), ("E1M9", []), ("E3M4", []), ("E4M1", [])])
+    let groups = level_groups(w, play.Game {})
+    assert groups.len() == 2
+    assert groups[0].episode == 1 && groups[0].maps == [1, 2, 9]
+    assert groups[1].episode == 3 && groups[1].maps == [4]
+    assert level_groups(w, play.Game { ultimate: true }).len() == 3
+    assert level_groups(w, play.Game { shareware: true }).len() == 1
+    assert level_groups(w, play.Game { doom2: true }).is_empty()
+    assert find_level(groups, false, "E1M9") == .Some((0, 2))
+    assert find_level(groups, false, "E3M4") == .Some((1, 0))
+    assert find_level(groups, false, "E4M1") is .None
+}
+
+test "the maps of DOOM II come ten to a page, and the secret ones last" {
+    let names: Vec<(str, Vec<u8>)> = [("MAP${two_digits(map)}", []) for map in 1u64..=32]
+    let groups = level_groups(wad_with(names), play.Game { doom2: true })
+    assert [group.maps.len() for group in groups] == [10, 10, 10, 2]
+    assert find_level(groups, true, "MAP30") == .Some((2, 9))
+    assert find_level(groups, true, "MAP31") == .Some((3, 0))
+}
+
+test "the outline of a map fills its place and stays in it" {
+    // A square of 4 walls, as far apart as numbers go.
+    let vertices = numbers([-32768, -32768, 32767, -32768, 32767, 32767, -32768, 32767])
+    let lines: Vec<i32> = []
+    for i in 0i32..4 { for value in [i, (i + 1) % 4, 1, 0, 0, 0, -1] { lines.push(value) } }
+    let w = wad_with([("E1M1", []), ("THINGS", []), ("LINEDEFS", numbers(lines)), ("SIDEDEFS", []), ("VERTEXES", vertices)])
+    let screen = draw.blank_screen()
+    draw_outline(mut screen, w, "E1M1")
+    let rows = [at.to_i32() / WIDTH for at in 0..screen.len() if screen[at] == OUTER_WALL]
+    assert rows[0] >= OUTLINE_TOP && rows[0] <= OUTLINE_TOP + 1
+    assert rows[rows.len() - 1] <= PANEL_BOTTOM - OUTLINE_MARGIN && rows[rows.len() - 1] >= PANEL_BOTTOM - OUTLINE_MARGIN - 2
+}
+
+test "a map without lines, or with broken ones, has no outline" {
+    let line = numbers([0, 7, 1, 0, 0, 0, -1])
+    let cases: Vec<Vec<(str, Vec<u8>)>> = [
+        [("E1M1", [])]
+        [("E1M1", []), ("THINGS", []), ("LINEDEFS", []), ("SIDEDEFS", []), ("VERTEXES", [])]
+        [("E1M1", []), ("THINGS", []), ("LINEDEFS", line), ("SIDEDEFS", []), ("VERTEXES", numbers([0, 0]))]
+    ]
+    for lumps in cases {
+        let screen = draw.blank_screen()
+        draw_outline(mut screen, wad_with(lumps), "E1M1")
+        assert screen == draw.blank_screen()
+    }
+}
+
+/// Presses keys in a window, one after the other, and gives the game that they start.
+priv fn chosen(mut m: Menu, w: wad.Wad, g: play.Game, playing: Playing, keys: [MenuKey]) -> Option<Wish> fails { Error } {
+    m.live = true
+    for key in keys { m.press(w, g, key, playing, false)? }
+    for wish in std.mem.take(mut m.wishes) { if wish.starts() { return .Some(wish) } }
+    .None
+}
+
+test "the level select starts a map of any episode, and a new game after it the first one" {
+    let w = wad_with([("E1M1", []), ("E1M2", []), ("E2M1", []), ("E2M2", []), ("E2M3", [])])
+    let m = Menu.new()
+    let g = play.Game {}
+    // The skill page remembers the third one.
+    assert chosen(mut m, w, g, .Nobody, [.Escape, .Down, .Enter, .Right, .Character('3'), .Enter, .Enter, .Enter])?
+        == .Some(.NewGame { episode: 2, map: 3, skill: 3 })
+    assert !m.open
+    assert chosen(mut m, w, g, .Nobody, [.Escape, .Character('N'), .Enter, .Enter, .Enter, .Enter])? == .Some(.NewGame { episode: 1, map: 1, skill: 3 })
+    // Nightmare asks first.
+    assert chosen(mut m, w, g, .Nobody, [.Escape, .Character('E'), .Enter, .Up, .Enter, .Character('N'), .Enter, .Enter, .Character('Y')])?
+        == .Some(.NewGame { episode: 2, map: 2, skill: 5 })
+}
+
+test "the level select opens at the level that runs, and the pointer stays on a shorter page" {
+    let names: Vec<(str, Vec<u8>)> = [("MAP${two_digits(map)}", []) for map in 1u64..=32]
+    let w = wad_with(names)
+    let g = play.Game { doom2: true }
+    g.level.name = "MAP30"
+    let m = Menu.new()
+    chosen(mut m, w, g, .InLevel, [.Escape, .Down, .Enter])?
+    assert m.level_page == 2 && m.item == 9
+    chosen(mut m, w, g, .InLevel, [.Right])?
+    assert m.level_page == 3 && m.item == 1
+    chosen(mut m, w, g, .InLevel, [.Enter, .Backspace])?
+    assert m.page == .Levels && m.level_page == 3 && m.item == 1
+    chosen(mut m, w, g, .InLevel, [.Right, .Backspace])?
+    assert m.level_page == 0 && m.page == .Main
+}
+
+test "without a window the main menu is that of v1.9" {
+    assert Menu.new().items(false).len() == 6 && Menu.new().items(true).len() == 5
+}

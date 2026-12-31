@@ -1,0 +1,58 @@
+namespace sdl
+
+priv fn tic_of(pairs: Vec<(i16, i16)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for (left, right) in pairs {
+        out.push_u16_le(left.to_u16())
+        out.push_u16_le(right.to_u16())
+    }
+    out.into_vec()
+}
+
+test "a queue that is a tic too long gets back to its length within four seconds, and a short one too" {
+    let tic = tic_of(Vec.filled(1260, (0i16, 0i16)))
+    // Two tics wait where one should. The device takes one while the next is made.
+    let waiting = 2 * tic.len()
+    for _ in 0..140 { waiting = waiting + fitting(waiting, tic).len() - tic.len() }
+    assert waiting < tic.len() * 3 / 2
+    waiting = 0
+    for _ in 0..140 { waiting = waiting + fitting(waiting, tic).len() - tic.len() }
+    assert waiting >= tic.len() / 2
+    // Nothing is lost or added in between.
+    assert fitting(tic.len() * 3 / 2 - 4, tic) == tic
+    assert fitting(tic.len() / 2, tic) == tic
+}
+
+test "a tic that is made longer or shorter keeps its ends and its slope" {
+    let pairs: Vec<(i16, i16)> = []
+    for at in 0i32..1260 { pairs.push(((at * 20).to_i16(), (-at * 20).to_i16())) }
+    let tic = tic_of(pairs)
+    for (waiting, count) in [(3u64 * 5040, 1254u64), (2000, 1266), (0, 1280)] {
+        let made = fitting(waiting, tic)
+        assert made.len() == count * 4
+        assert made[..4] == tic[..4] && made[made.len() - 4..] == tic[tic.len() - 4..]
+        for at in 1..count {
+            let step = std.bytes.load_i16_le(made, at * 4) - std.bytes.load_i16_le(made, at * 4 - 4)
+            assert step >= 19 && step <= 21
+        }
+    }
+}
+
+test "nothing goes into the queue while four tics wait" {
+    let tic = tic_of(Vec.filled(1260, (1i16, 1i16)))
+    assert fitting(4 * 5040, tic) == []
+    assert fitting(4 * 5040 - 1, tic) != []
+}
+
+test "a late picture shortens the next one, and a long pause is not made up for" {
+    let period: u64 = 4000
+    assert next_end(100000, 101000, period) == 104000
+    assert next_end(100000, 106000, period) == 104000
+    assert next_end(100000, 109000, period) == 109000
+}
+
+test "a window covers another only if nothing of it sticks out" {
+    let own: [i32; 4] = [0, 0, 2560, 1440]
+    assert hides([0, 0, 2560, 1440], own) && hides([-8, -8, 2568, 1448], own)
+    assert !hides([0, 0, 2560, 1400], own) && !hides([2560, 0, 4480, 1080], own) && !hides([600, 300, 1400, 900], own)
+}

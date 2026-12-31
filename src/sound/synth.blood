@@ -1,0 +1,526 @@
+namespace sound
+
+// Plays the events of a track with the instruments of a `Bank`, as the SoundFont 2 specification says. Where that
+// leaves things open it does as FluidSynth does, for which many banks are made.
+
+/// The pairs from one look at envelopes and controllers to the next, 1.4 milliseconds. A tic has 21 of these blocks.
+pub const BLOCK: u64 = 60
+priv const RATE: f64 = 44100.0
+/// More voices than this end the quietest one.
+priv const MOST_VOICES: u64 = 160
+/// The volume envelope ends here, in tenths of a decibel.
+priv const SILENT: f64 = 960.0
+/// Turns the sum of the voices into the loudness of the sound card. With the default setting both are about the same.
+priv const BANK_LOUDNESS: f64 = 4800.0
+
+pub struct Synth {
+    priv bank: Bank
+    priv parts: Vec<Part>
+    priv voices: Vec<Note> = []
+    /// The menu's volume, 0 to 15.
+    pub volume: u8
+    /// The factor at the end of the last block.
+    priv loudness: f64 = 0.0
+    /// Counts the notes, so that the voices of a new one do not end each other.
+    priv notes: u64 = 0
+    priv room: Room = Room.new()
+    priv chorus: Chorus = Chorus {}
+}
+
+/// A channel of the track.
+@derive(Copy)
+priv struct Part {
+    priv drums: bool = false
+    priv program: u8 = 0
+    priv bank: u8 = 0
+    priv controls: [u8; 128] = plain_controls()
+    /// 0 to 16383, and how many semitones the ends are away.
+    priv bend: i32 = 8192
+    priv range: f64 = 2.0
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Delay, Attack, Hold, Decay, Sustain, Release }
+
+/// How far an envelope is. Times are in blocks.
+@derive(Copy)
+priv struct Envelope {
+    priv stage: Phase = .Delay
+    priv left: f64 = 0.0
+    priv attack: f64 = 0.0
+    priv hold: f64 = 0.0
+    /// What a block of the decay or the release takes from 1.
+    priv decay: f64 = 1.0
+    priv sustain: f64 = 0.0
+    priv release: f64 = 1.0
+    priv value: f64 = 0.0
+}
+
+/// A slow wave between -1 and 1. A quarter of it lasts one unit of the phase.
+@derive(Copy)
+priv struct Wave {
+    priv delay: f64 = 0.0
+    priv phase: f64 = 0.0
+}
+
+priv struct Note {
+    priv note: u64
+    priv part: u64
+    priv key: u8
+    priv velocity: u8
+    priv sample: Sample
+    /// What the zones say, and what the modulators have made of it.
+    priv plain: [i32; 61]
+    priv values: [f64; 61]
+    priv modulators: Vec<Modulator>
+    /// The place in the sample, with 32 bits behind the point.
+    priv at: u64
+    priv end: u64
+    priv loop_start: u64
+    priv loop_end: u64
+    priv held: bool = true
+    /// The key is up, but the pedal keeps the note.
+    priv pedal: bool = false
+    priv sweep: Envelope = Envelope {}
+    priv shape: Envelope = Envelope {}
+    priv lfo: Wave = Wave {}
+    priv vibrato: Wave = Wave {}
+    /// How loud the end of the last block was, on the left and the right.
+    priv left: f64 = 0.0
+    priv right: f64 = 0.0
+    /// The filter: its two memories, and its factors for the cutoff and the resonance that it had last.
+    priv first: f64 = 0.0
+    priv second: f64 = 0.0
+    priv cutoff: f64 = -1.0
+    priv resonance: f64 = 0.0
+    priv factors: [f64; 4] = [0.0; 4]
+}
+
+priv fn plain_controls() -> [u8; 128] {
+    let controls: [u8; 128] = [0; 128]
+    controls[7] = 100
+    controls[10] = 64
+    controls[11] = 127
+    controls[91] = 40
+    controls[100] = 127
+    controls[101] = 127
+    controls
+}
+
+pub fn Synth.new(move bank: Bank, volume: u8) -> Synth { Synth { bank, volume, parts: Vec.filled(16, Part {}) } }
+
+/// A track starts, whose drums are on this channel. What still sounds fades out.
+pub fn Synth.start(mut s: Synth, drums: u8) {
+    s.stop()
+    for i in 0..s.parts.len() { s.parts[i] = Part { drums: i == drums.to_u64() } }
+}
+
+/// Ends all notes within a moment.
+pub fn Synth.stop(mut s: Synth) {
+    for v in mut s.voices { v.choke() }
+}
+
+pub fn Synth.event(mut s: Synth, kind: Kind) {
+    match kind {
+        .On { channel, note, velocity } => s.play_note(channel.to_u64(), note & 127, velocity & 127)
+        .Off { channel, note } => s.lift(channel.to_u64(), note & 127)
+        .Patch { channel, number } => s.parts[channel.to_u64()].program = number & 127
+        .Bend { channel, low, high } => {
+            s.parts[channel.to_u64()].bend = std.num.min(high.to_i32() << 7 | low.to_i32(), 16383)
+            // The next block takes it.
+        }
+        .Control { channel, number, value } => s.control(channel.to_u64(), number & 127, std.num.min(value, 127))
+        .Tempo { .. } | .End => {}
+    }
+}
+
+priv fn Synth.control(mut s: Synth, channel: u64, number: u8, value: u8) {
+    let c = s.parts[channel]
+    c.controls[number.to_u64()] = value
+    match number {
+        0 => c.bank = value
+        // The range of the bend.
+        6 => if c.controls[100] == 0 && c.controls[101] == 0 { c.range = value.to_f64() }
+        64 => {
+            if value < 64 {
+                for v in mut s.voices {
+                    if v.part == channel && v.pedal { v.release() }
+                }
+            }
+        }
+        // At once, or as if all keys went up.
+        120 => {
+            for v in mut s.voices {
+                if v.part == channel { v.choke() }
+            }
+        }
+        121 => {
+            for i in [1u64, 64, 65, 66, 67] { c.controls[i] = 0 }
+            c.controls[11] = 127
+            c.controls[100] = 127
+            c.controls[101] = 127
+            c.bend = 8192
+        }
+        123 => {
+            for v in mut s.voices {
+                if v.part == channel { v.release() }
+            }
+        }
+        _ => {}
+    }
+    s.parts[channel] = c
+    for v in mut s.voices {
+        if v.part == channel { v.modulate(c) }
+    }
+}
+
+priv fn Synth.lift(mut s: Synth, channel: u64, key: u8) {
+    let pedal = s.parts[channel].controls[64] >= 64
+    for v in mut s.voices {
+        if v.part != channel || v.key != key || !v.held { continue }
+        if pedal { v.pedal = true } else { v.release() }
+    }
+}
+
+priv fn Synth.play_note(mut s: Synth, channel: u64, key: u8, velocity: u8) {
+    let part = s.parts[channel]
+    let bank = if part.drums { DRUMS } else { part.bank.to_u32() }
+    let found = s.bank.preset(bank, part.program.to_u32())
+    // A kit that the bank lacks is the plain one.
+    let .Some(preset) = found else { return }
+    s.lift(channel, key)
+    s.notes += 1
+    for tone in tones(s.bank, preset, key, velocity) {
+        if tone.sample.end <= tone.sample.start { continue }
+        let v = new_voice(tone, part, channel, key, velocity, s.notes)
+        let group = v.plain[EXCLUSIVE]
+        if group != 0 {
+            for other in mut s.voices {
+                if other.part == channel && other.plain[EXCLUSIVE] == group && other.note != s.notes { other.choke() }
+            }
+        }
+        if s.voices.len() >= MOST_VOICES { s.end_quietest() }
+        s.voices.push(v)
+    }
+}
+
+priv fn Synth.end_quietest(mut s: Synth) {
+    let quietest: u64 = 0
+    for i in 1..s.voices.len() {
+        if s.voices[i].left + s.voices[i].right < s.voices[quietest].left + s.voices[quietest].right { quietest = i }
+    }
+    let last = s.voices.len() - 1
+    s.voices.swap(quietest, last)
+    s.voices.truncate(last)
+}
+
+/// Seconds in time cents.
+priv fn seconds(cents: f64) -> f64 { if cents <= -12000.0 { 0.0 } else { std.f64.exp2(std.num.clamp(cents, -12000.0, 8000.0) / 1200.0) } }
+
+priv fn blocks(cents: f64) -> f64 { seconds(cents) * RATE / BLOCK.to_f64() }
+
+/// The hertz of absolute cents.
+priv fn hertz(cents: f64) -> f64 { 8.176 * std.f64.exp2(cents / 1200.0) }
+
+/// The factor for so many tenths of a decibel less.
+priv fn quieter(by: f64) -> f64 { std.f64.exp2(by * -0.016609640474436813) }
+
+/// A place in the sample, with what the zones add to it, and never outside.
+priv fn moved(tone: Tone, from: u64, fine: u64, coarse: u64) -> u64 {
+    let place = from.to_i64() + tone.values[fine].to_i64() + 32768 * tone.values[coarse].to_i64()
+    std.num.clamp(place, tone.sample.start.to_i64(), tone.sample.end.to_i64()).to_u64()
+}
+
+priv fn new_voice(tone: Tone, part: Part, channel: u64, key: u8, velocity: u8, note: u64) -> Note {
+    let g = tone.values
+    let sample = tone.sample
+    let v = Note {
+        note
+        part: channel
+        key
+        velocity
+        sample
+        plain: g
+        values: [0.0; 61]
+        modulators: tone.modulators.clone()
+        at: moved(tone, sample.start, START_OFFSET, START_COARSE) << 32
+        end: moved(tone, sample.end, END_OFFSET, END_COARSE)
+        loop_start: moved(tone, sample.loop_start, LOOP_START_OFFSET, LOOP_START_COARSE)
+        loop_end: moved(tone, sample.loop_end, LOOP_END_OFFSET, LOOP_END_COARSE)
+    }
+    v.modulate(part)
+    v.sweep = v.envelope(SWEEP)
+    v.shape = v.envelope(VOLUME)
+    v.lfo.delay = blocks(v.values[LFO_DELAY])
+    v.vibrato.delay = blocks(v.values[VIBRATO_DELAY])
+    v
+}
+
+/// The key and the velocity that count for the sound, which a zone can fix.
+priv fn Note.sounding_key(v: Note) -> f64 { if v.plain[FIXED_KEY] >= 0 { v.plain[FIXED_KEY].to_f64() } else { v.key.to_f64() } }
+
+priv fn Note.envelope(v: Note, first: u64) -> Envelope {
+    let g = v.values
+    let higher = 60.0 - v.sounding_key()
+    let is_volume = first == VOLUME
+    let drop = std.num.clamp(g[first + 4] / if is_volume { SILENT } else { 1000.0 }, 0.0, 1.0)
+    let decay = blocks(g[first + 3] + g[first + 7] * higher)
+    Envelope {
+        left: blocks(g[first])
+        attack: blocks(g[first + 1])
+        hold: blocks(g[first + 2] + g[first + 6] * higher)
+        decay: 1.0 / std.num.max(decay, 1.0)
+        sustain: 1.0 - drop
+        // Even the shortest one takes a few blocks, so that nothing clicks.
+        release: 1.0 / std.num.max(blocks(g[first + 5]), if is_volume { 5.0 } else { 1.0 })
+    }
+}
+
+/// Goes on by a block. The attack of the volume is a line, and all else a line in decibels, so when that one is let go
+/// in its attack, the value changes to the same loudness.
+priv fn Envelope.advance(mut e: Envelope) {
+    if e.stage == .Delay {
+        if e.left >= 1.0 {
+            e.left -= 1.0
+            return
+        }
+        e.stage = .Attack
+    }
+    match e.stage {
+        .Attack => {
+            e.value += 1.0 / std.num.max(e.attack, 1.0)
+            if e.value >= 1.0 {
+                e.value = 1.0
+                e.stage = .Hold
+                e.left = e.hold
+            }
+        }
+        .Hold => {
+            e.left -= 1.0
+            if e.left < 0.0 { e.stage = .Decay }
+        }
+        .Decay => {
+            e.value -= e.decay
+            if e.value <= e.sustain {
+                e.value = e.sustain
+                e.stage = .Sustain
+            }
+        }
+        .Release => e.value = std.num.max(e.value - e.release, 0.0)
+        .Delay | .Sustain => {}
+    }
+}
+
+/// How loud the volume envelope is, as a factor.
+priv fn Envelope.factor(e: Envelope) -> f64 {
+    match e.stage {
+        .Delay => 0.0
+        .Attack => e.value
+        _ => if e.value <= 0.0 { 0.0 } else { quieter(SILENT * (1.0 - e.value)) }
+    }
+}
+
+priv fn Note.release(mut v: Note) {
+    if v.shape.stage == .Release { return }
+    v.held = false
+    v.pedal = false
+    if v.shape.stage == .Delay || v.shape.stage == .Attack {
+        let factor = v.shape.factor()
+        v.shape.value = if factor <= 0.0 { 0.0 } else { std.num.max(1.0 + 200.0 * std.f64.log10(factor) / SILENT, 0.0) }
+    }
+    v.shape.stage = .Release
+    v.sweep.stage = .Release
+}
+
+/// Ends it within a few milliseconds.
+priv fn Note.choke(mut v: Note) {
+    v.release()
+    v.shape.release = std.num.max(v.shape.release, 0.1)
+}
+
+/// Goes on by a block with this step, and tells where it was.
+priv fn Wave.advance(mut w: Wave, step: f64) -> f64 {
+    if w.delay >= 1.0 {
+        w.delay -= 1.0
+        return 0.0
+    }
+    let phase = w.phase
+    w.phase += step
+    if w.phase >= 4.0 { w.phase -= 4.0 }
+    if phase < 1.0 { phase } else if phase < 3.0 { 2.0 - phase } else { phase - 4.0 }
+}
+
+/// The value of a source of a modulator, 0 to 1 or -1 to 1.
+priv fn Note.source(v: Note, part: Part, source: u16) -> f64 {
+    let number = (source & 127).to_u64()
+    let raw = if source & 128 != 0 {
+        part.controls[number].to_f64() / 128.0
+    } else {
+        match number {
+            // No controller, the velocity, the key, the bend and its range. The game has no pressure on keys.
+            0 => return 1.0
+            2 => (if v.plain[FIXED_VELOCITY] >= 0 { v.plain[FIXED_VELOCITY] } else { v.velocity.to_i32() }).to_f64() / 128.0
+            3 => v.sounding_key() / 128.0
+            14 => part.bend.to_f64() / 16384.0
+            16 => part.range / 128.0
+            _ => 0.0
+        }
+    }
+    let down = source & 256 != 0
+    let shape = source >> 10
+    if source & 512 != 0 {
+        let x = if down { 1.0 - 2.0 * raw } else { 2.0 * raw - 1.0 }
+        if shape == 3 { return if x >= 0.0 { 1.0 } else { -1.0 } }
+        let size = curve(shape, x.abs())
+        return if x < 0.0 { -size } else { size }
+    }
+    // The curves reach their ends at 127.
+    let x = if shape == 1 || shape == 2 { std.num.min(raw * 128.0 / 127.0, 1.0) } else { raw }
+    if down { x = 1.0 - x }
+    if shape == 3 { if x >= 0.5 { 1.0 } else { 0.0 } } else { curve(shape, x) }
+}
+
+/// A concave curve is 1 less than the loudness in units of 96 decibels, and a convex one its mirror image.
+priv fn curve(shape: u16, x: f64) -> f64 {
+    match shape {
+        1 => if x >= 1.0 { 1.0 } else { std.num.min(-40.0 / 96.0 * std.f64.log10(1.0 - x), 1.0) }
+        2 => if x <= 0.0 { 0.0 } else { std.num.max(1.0 + 40.0 / 96.0 * std.f64.log10(x), 0.0) }
+        _ => x
+    }
+}
+
+/// Finds the values of the generators for what the channel's controllers are now.
+priv fn Note.modulate(mut v: Note, part: Part) {
+    let values: [f64; 61] = [0.0; 61]
+    for i in 0..values.len() { values[i] = v.plain[i].to_f64() }
+    // As the sound cards did for which the format was made.
+    values[ATTENUATION] *= 0.4
+    for m in v.modulators {
+        let target = m.target.to_u64()
+        if target >= GENERATORS || m.amount == 0 { continue }
+        let amount = m.amount.to_f64() * v.source(part, m.source) * v.source(part, m.scale)
+        values[target] += if m.transform == 2 { amount.abs() } else { amount }
+    }
+    v.values = values
+}
+
+/// The factors of a low-pass filter with two poles.
+priv fn Note.tune_filter(mut v: Note, cutoff: f64, resonance: f64) {
+    if (cutoff - v.cutoff).abs() < 1.0 && resonance == v.resonance { return }
+    v.cutoff = cutoff
+    v.resonance = resonance
+    let q = quieter(30.1 - resonance)
+    let turn = 2.0 * std.f64.PI * std.num.min(hertz(cutoff), RATE * 0.45) / RATE
+    let cosine = std.f64.cos(turn)
+    let width = std.f64.sin(turn) / (2.0 * q)
+    let scale = 1.0 / (1.0 + width)
+    v.factors = [-2.0 * cosine * scale, (1.0 - width) * scale, (1.0 - cosine) * scale / std.f64.sqrt(q), 0.0]
+}
+
+/// Adds a block of pairs to `sums`, which has left and right in turn, from this place on.
+pub fn Synth.play(mut s: Synth, mut sums: [i32], first: u64, paused: bool) {
+    // Changes are smooth, and a pause holds the notes.
+    let loudness = if paused { 0.0 } else { BANK_LOUDNESS * s.volume.to_f64() / 8.0 }
+    if paused && s.loudness == 0.0 { return }
+    let change = (loudness - s.loudness) / BLOCK.to_f64()
+    let out: Vec<f64> = Vec.filled(2 * BLOCK, 0.0f64)
+    let to_room: Vec<f64> = Vec.filled(BLOCK, 0.0f64)
+    let to_chorus: Vec<f64> = Vec.filled(BLOCK, 0.0f64)
+    let made: Vec<f64> = Vec.filled(BLOCK, 0.0f64)
+    for v in mut s.voices { v.play(s.bank, s.parts[v.part], mut made, mut out, mut to_room, mut to_chorus) }
+    s.voices.retain { v => v.shape.stage != .Release || v.shape.value > 0.0 }
+    s.chorus.play(to_chorus, mut out, 0.35)
+    s.room.play(to_room, mut out, 0.045)
+    for i in 0..out.len() { sums[first + i] += (out[i] * (s.loudness + change * (i / 2 + 1).to_f64())).to_i32() }
+    s.loudness = loudness
+}
+
+priv fn Note.play(
+    mut v: Note, bank: Bank, part: Part, mut made: [f64], mut out: [f64], mut to_room: [f64], mut to_chorus: [f64],
+) {
+    v.sweep.advance()
+    v.shape.advance()
+    let g: view [f64; 61] = v.values
+    // A quarter of the wave has a quarter of its length.
+    let wave = v.lfo.advance(4.0 * BLOCK.to_f64() / RATE * hertz(g[LFO_RATE]))
+    let vibrato = v.vibrato.advance(4.0 * BLOCK.to_f64() / RATE * hertz(g[VIBRATO_RATE]))
+    if v.shape.stage == .Delay { return }
+    // The attack of the sweep is bent like that of the volume in decibels.
+    let sweep = if v.sweep.stage == .Attack { curve(2, v.sweep.value) } else { v.sweep.value }
+    let factor = v.shape.factor()
+    let level = factor * quieter(std.num.clamp(g[ATTENUATION], 0.0, 1440.0) + wave * g[LFO_TO_VOLUME])
+    let pan = (std.num.clamp(g[PAN], -500.0, 500.0) + 500.0) / 1000.0 * std.f64.HALF_PI
+    let left = level * std.f64.cos(pan)
+    let right = level * std.f64.sin(pan)
+    let root = if v.plain[ROOT_KEY] >= 0 { v.plain[ROOT_KEY] } else { v.sample.key.to_i32() }
+    let cents = (v.sounding_key() - root.to_f64()) * g[KEY_SCALE] + 100.0 * g[COARSE_TUNE] + g[FINE_TUNE] + v.sample.correction.to_f64()
+        + (part.bend - 8192).to_f64() / 8192.0 * part.range * 100.0
+        + wave * g[LFO_TO_PITCH] + vibrato * g[VIBRATO_TO_PITCH] + sweep * g[SWEEP_TO_PITCH]
+    let step = (std.num.min(v.sample.rate.to_f64() / RATE * std.f64.exp2(cents / 1200.0), 64.0) * 4294967296.0).to_u64()
+    if !v.read(bank, step, mut made) {
+        v.shape.stage = .Release
+        v.shape.value = 0.0
+    }
+    let cutoff = std.num.clamp(g[CUTOFF] + wave * g[LFO_TO_CUTOFF] + sweep * g[SWEEP_TO_CUTOFF], 1500.0, 13500.0)
+    let resonance = std.num.clamp(g[RESONANCE], 0.0, 960.0)
+    if cutoff < 13500.0 || resonance > 0.0 {
+        v.tune_filter(cutoff, resonance)
+        let (a, b, c) = (v.factors[0], v.factors[1], v.factors[2])
+        let first = v.first
+        let second = v.second
+        for i in 0..made.len() {
+            let now = made[i] - a * first - b * second + TINY
+            made[i] = c * 0.5 * (now + second) + c * first
+            second = first
+            first = now
+        }
+        v.first = first
+        v.second = second
+    }
+    let room = std.num.clamp(g[REVERB_SEND], 0.0, 1000.0) / 1000.0
+    let chorus = std.num.clamp(g[CHORUS_SEND], 0.0, 1000.0) / 1000.0
+    let l = v.left
+    let r = v.right
+    let l_step = (left - l) / BLOCK.to_f64()
+    let r_step = (right - r) / BLOCK.to_f64()
+    for i in 0..made.len() {
+        l += l_step
+        r += r_step
+        let x = made[i]
+        out[2 * i] += x * l
+        out[2 * i + 1] += x * r
+        let both = x * (l + r)
+        to_room[i] += both * room
+        to_chorus[i] += both * chorus
+    }
+    v.left = left
+    v.right = right
+}
+
+/// Reads a block of the sample, with a curve through four values. Returns whether there is more.
+priv fn Note.read(mut v: Note, bank: Bank, step: u64, mut made: [f64]) -> bool {
+    let mode = v.plain[MODES] & 3
+    let loops = v.loop_end > v.loop_start + 1 && (mode == 1 || mode == 3 && v.shape.stage != .Release)
+    let end = (if loops { v.loop_end } else { v.end }) << 32
+    let length = (v.loop_end - std.num.min(v.loop_start, v.loop_end)) << 32
+    let at = v.at
+    for i in 0..made.len() {
+        if at >= end {
+            if !loops {
+                for rest in i..made.len() { made[rest] = 0.0 }
+                return false
+            }
+            while at >= end { at -= length }
+        }
+        let place = at >> 32
+        let x = (at & 0xffffffff).to_f64() / 4294967296.0
+        let a = bank.value(place - 1)
+        let b = bank.value(place)
+        let c = bank.value(place + 1)
+        let d = bank.value(place + 2)
+        made[i] = b + 0.5 * x * (c - a + x * (2.0 * a - 5.0 * b + 4.0 * c - d + x * (3.0 * (b - c) + d - a)))
+        at += step
+    }
+    v.at = at
+    true
+}

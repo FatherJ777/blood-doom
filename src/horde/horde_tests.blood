@@ -1,0 +1,97 @@
+namespace boom.horde
+
+test "the platform can be climbed from every side and corner, and the walls cannot" {
+    assert floor_at(0, 0) == 8 && height(8) == HEIGHT
+    for step in 0..STEPS { assert height(floor_at(0, TOP + step * DEPTH + 1)) == HEIGHT - (step + 1) * RISE }
+    assert floor_at(0, TOP + STEPS * DEPTH + 1) == 0
+    // Along any way up, no step is higher than one.
+    for (x, y) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1), (2, 1), (-1, 3)] {
+        let last: i32 = 0
+        for far in 0i32..700 {
+            let floor = height(floor_at((700 - far) * x, (700 - far) * y))
+            assert floor - last <= RISE
+            last = floor
+        }
+        assert last == HEIGHT
+    }
+    assert RISE <= 24 && height(floor_at(BLOCK + 1, -BLOCK - 1)) == BLOCK_HEIGHT
+}
+
+test "a chain makes kills worth more, up to a limit" {
+    assert factor(boom.Run { chain: 9 }) == 1
+    assert factor(boom.Run { chain: 10 }) == 2
+    assert factor(boom.Run { chain: 5000 }) == MOST_CHAIN
+}
+
+test "the numbers of a run repeat with its seed" {
+    let a = boom.Run { seed: 7 }
+    let b = boom.Run { seed: 7 }
+    for _ in 0..100 { assert draw_number(mut a, 1000) == draw_number(mut b, 1000) }
+}
+
+test "every wave has a monster in DOOM II, and each kind comes" {
+    let r = boom.Run {}
+    let there: [play.Kind; 12] = [.Possessed, .Shotguy, .Troop, .Sergeant, .Shadows, .Bruiser, .Chaingunner, .Head, .HellKnight, .Revenant, .Mancubus, .Arachnotron]
+    for kind in there { r.pictures.insert(play.looks_as(kind)) }
+    let seen: Vec<bool> = Vec.filled(12, false)
+    for wave in 1u64..=40 {
+        r.wave = wave
+        let share: u64 = 0
+        for entry in ENTRIES { if fits(r, entry) {
+            share += entry.share
+            for i in 0u64..12 { if there[i] == entry.kind { seen[i] = true } }
+        } }
+        assert share > 0
+    }
+    assert seen.all({ each => each })
+}
+
+test "the waves after the twentieth get stronger until only cyberdemons are left" {
+    let r = boom.Run { seed: 7 }
+    for (_, kind, _, _) in PARTS { r.pictures.insert(play.looks_as(kind)) }
+    let last: u64 = 0
+    let seen: Set<u64> = Set.new()
+    let before: u64 = 99
+    for wave in SIZES.len() + 1..80 {
+        r.wave = wave
+        plan(mut r)
+        assert budget(wave) >= last && r.size > 0 && r.size <= MOST_ALIVE && r.cybers <= 1000
+        last = budget(wave)
+        let (first, second) = themes(r.seed, wave)
+        assert first != before && (first == second) == (wave < PAIRS)
+        before = first
+        seen.insert(first)
+    }
+    assert r.size == MOST_ALIVE && r.cybers == 1000 && pick_planned(mut r) == .Cyberdemon
+    assert seen.len() == TITLES.len()
+}
+
+test "each run has other themes, and a seed always the same" {
+    let same: u64 = 0
+    for wave in 21u64..41 {
+        assert themes(3, wave) == themes(3, wave)
+        if themes(3, wave) == themes(4, wave) { same += 1 }
+    }
+    assert same < 10
+}
+
+test "once the arena is full of cyberdemons, each wave is still harder than the one before" {
+    let full = full_wave()
+    assert full == 49 && budget(full - 1) < MOST_ALIVE * CYBER_COST && budget(full) == MOST_ALIVE * CYBER_COST
+    for wave in 1..full { assert toughness(wave) == 1000 && haste(wave) == 100 }
+    for wave in full..full + 60 {
+        // The player gets no stronger, and the monsters do.
+        assert power(wave) == power(full - 1)
+        assert toughness(wave) * 100 >= toughness(wave - 1) * 112 && haste(wave) >= haste(wave - 1)
+    }
+    assert haste(full) == 104 && haste(100) == 200
+    // No wave is too late for the sums.
+    assert toughness(100000) >= toughness(200) && haste(100000) == 200 && power(100000) == power(full)
+}
+
+test "the first twenty waves are as strong as ever, and so is the player in them" {
+    for wave in 1u64..=20 {
+        assert power(wave) == ([1i32, 2, 3, 4])[(wave - 1) / 5]
+        assert toughness(wave) == 1000 && haste(wave) == 100
+    }
+}

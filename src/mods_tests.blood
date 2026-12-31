@@ -1,0 +1,138 @@
+namespace boom
+
+/// A ZIP file with stored files, without the sums that nothing here checks.
+priv fn zip_of(files: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    for (name, data) in files {
+        let start = out.len().to_u32()
+        for (target, whole) in [(false, false), (true, true)] {
+            let head = std.bytes.Bytes.new()
+            head.push_u32_le(if whole { 0x02014b50 } else { 0x04034b50 })
+            if whole { head.push_u16_le(20) }
+            for value in [20u16, 0, 0, 0, 0] { head.push_u16_le(value) }
+            for value in [0u32, data.len().to_u32(), data.len().to_u32()] { head.push_u32_le(value) }
+            head.push_u16_le(name.len().to_u16())
+            head.push_u16_le(0)
+            if whole {
+                for value in [0u16, 0, 0] { head.push_u16_le(value) }
+                head.push_u32_le(0)
+                head.push_u32_le(start)
+            }
+            head.push_str(name)
+            if target { list.push_bytes(head) } else { out.push_bytes(head) }
+        }
+        out.push_bytes(data)
+    }
+    let at = out.len().to_u32()
+    out.push_bytes(list)
+    out.push_u32_le(0x06054b50)
+    for value in [0u16, 0, files.len().to_u16(), files.len().to_u16()] { out.push_u16_le(value) }
+    out.push_u32_le(list.len().to_u32())
+    out.push_u32_le(at)
+    out.push_u16_le(0)
+    out.into_vec()
+}
+
+test "a mod is known by what is in it, also in a ZIP file" {
+    provide { std.sys.MemFs } {
+        let looks = add_on(["TROOA1"])
+        std.sys.Fs.write("looks.wad", looks)?
+        std.sys.Fs.write("looks.zip", zip_of([("readme.txt", [1]), ("a/looks.wad", looks.clone())]))?
+        std.sys.Fs.write("walls.wad", add_on(["TEXTURE1"]))?
+        std.sys.Fs.write("map.zip", zip_of([("map.wad", add_on(["MAP01"]))]))?
+        std.sys.Fs.write("pack.pk3", zip_of([("voxels/TROOA.kvx", [1])]))?
+        std.sys.Fs.write("pack.zip", zip_of([("pack.pk3", zip_of([("voxels/TROOA.kvx", [1])]))]))?
+        std.sys.Fs.write("brutal.pk3", zip_of([("DECORATE", [1])]))?
+        std.sys.Fs.write("fast.deh", [1])?
+        std.sys.Fs.write("fast.zip", zip_of([("fast.deh", [7, 8])]))?
+        std.sys.Fs.write("udmf.wad", add_on(["MAP01", "TEXTMAP"]))?
+        let kinds: Vec<ModKind> = [look_at_mod(path).kind for path in ["looks.wad", "looks.zip", "walls.wad", "map.zip", "pack.pk3", "pack.zip", "brutal.pk3", "fast.deh", "fast.zip", "udmf.wad", "missing.zip"]]
+        assert kinds == [ModKind.Data, .Data, .Data, .Levels, .Voxels, .Voxels, .Useless, .Patch, .Patch, .Useless, .Useless]
+        assert !look_at_mod("looks.zip").rules && look_at_mod("walls.wad").rules
+        assert mod_bytes("looks.zip", [".wad"])? == looks && mod_bytes("fast.zip", PATCH_ENDINGS)? == [7, 8]
+        assert mod_bytes("looks.wad", [".wad"])? == looks
+        assert look_at("map.zip").family == .Maps && look_at("map.zip").name == "map" && look_at("map.zip").path == "map.zip"
+    }
+}
+
+test "of two versions in a ZIP file the larger one counts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a.zip", zip_of([("SMALL.WAD", [1]), ("large.wad", [1, 2, 3]), ("x.txt", [1, 2, 3, 4])]))?
+        assert mod_bytes("a.zip", [".wad"])? == [1, 2, 3]
+        let none: Option<Vec<u8>> = try mod_bytes("a.zip", [".deh"])
+        assert none is .None
+    }
+}
+
+test "what lies in the folder for mods is on, and a tick is kept" {
+    provide { std.sys.MemFs } {
+        for folder in ["mods", "voxels", "wads"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write("mods/looks.wad", add_on(["TROOA1"]))?
+        std.sys.Fs.write("mods/walls.wad", add_on(["TEXTURE1"]))?
+        std.sys.Fs.write("mods/map.wad", add_on(["MAP01"]))?
+        std.sys.Fs.write("voxels/old.pk3", zip_of([("TROOA.kvx", [1])]))?
+        std.sys.Fs.write("wads/faces.wad", add_on(["STFST01"]))?
+        std.sys.Fs.write("wads/levels.wad", add_on(["MAP01"]))?
+        let library = Library { home: "", shipped: "" }
+        assert [m.name.clone() for m in find_mods(library, false)] == ["looks", "map", "old", "walls"]
+        assert [m.name.clone() for m in find_mods(library, true)] == ["faces", "looks", "map", "old", "walls"]
+        assert [m.on for m in find_mods(library, true)] == [false, true, false, true, false]
+        tick(mut library, [("mods/looks.wad", false), ("wads/Faces.wad", true), ("mods/walls.wad", true)])
+        library.ticks = read_ticks(small_text("mods.txt"))
+        let mods = find_mods(library, false)
+        assert [m.on for m in mods] == [true, false, false, true, true]
+        let on = ticked(mods, false, [])
+        assert on.files == ["wads/faces.wad", "mods/walls.wad"] && on.packs == ["voxels/old.pk3"] && on.rules == ["mods/walls.wad"]
+        // The shareware game takes no WAD files, but shows voxels.
+        assert ticked(mods, true, []).files.is_empty() && ticked(mods, true, []).rules.is_empty() && ticked(mods, true, []).packs.len() == 1
+        assert set_apart(Options { files: ["a.wad"], mods: on.files, ruling: on.rules }) == ["a.wad", "mods/walls.wad"]
+        assert drop_ticks(mut library, Options { mods: ["wads/faces.wad"] }) && !drop_ticks(mut library, Options {})
+        assert read_ticks(small_text("mods.txt")).lookup("faces.wad") == .Some(false)
+    }
+}
+
+test "levels in the folder for mods can be chosen like those in the other one, and mods are not games" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("mods")?
+        std.sys.Fs.write("doom2.wad", game(["MAP01"]))?
+        std.sys.Fs.write("mods/map.zip", zip_of([("map.wad", add_on(["MAP01"]))]))?
+        std.sys.Fs.write("mods/looks.wad", add_on(["TROOA1"]))?
+        std.sys.Fs.write("mods/brutal.pk3", zip_of([("DECORATE", [1])]))?
+        let names: Vec<str> = [found.name.clone() for found in find_games("", "", Choice { iwad: "doom2.wad" })]
+        assert names == ["DOOM II", "map"]
+    }
+}
+
+test "a dropped mod is copied and ticked, and never takes the place of another file" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        for folder in ["mods", "down"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write("doom2.wad", game(["MAP01"]))?
+        std.sys.Fs.write("doom1.wad", game(["E1M1"]))?
+        std.sys.Fs.write("mods/looks.wad", add_on(["TROOB1"]))?
+        std.sys.Fs.write("down/looks.wad", add_on(["TROOA1"]))?
+        std.sys.Fs.write("down/map.wad", add_on(["MAP01"]))?
+        assert are_mods(["down/looks.wad"]) && !are_mods(["down/map.wad"]) && !are_mods(["doom2.wad"]) && !are_mods([])
+        let library = Library { home: "", shipped: "" }
+        // The shareware game takes none, so the other one plays.
+        assert take_mods(mut library, Choice { iwad: "doom1.wad" }, ["down/looks.wad"])? == Choice { iwad: "doom2.wad" }
+        assert std.sys.Fs.read("mods/looks.wad")? == add_on(["TROOB1"]) && std.sys.Fs.read("mods/looks-2.wad")? == add_on(["TROOA1"])
+        assert library.ticks.lookup("looks-2.wad") == .Some(true)
+        // The same file again changes nothing.
+        assert take_mods(mut library, Choice { iwad: "doom2.wad", files: ["x.wad"] }, ["down/looks.wad"])? == Choice { iwad: "doom2.wad", files: ["x.wad"] }
+        assert !std.sys.Fs.exists("mods/looks-3.wad")?
+        std.sys.Fs.remove("doom2.wad")?
+        assert (try take_mods(mut library, Choice { iwad: "doom1.wad" }, ["down/looks.wad"])) is .Err(_)
+    }
+}
+
+test "the folder for mods is beside the one for WAD files" {
+    provide { std.sys.MemFs } {
+        assert mods_folder("top/game/") == "top/game/mods"
+        std.sys.Fs.make_dir_all("top/game")?
+        std.sys.Fs.make_dir_all("top/wads")?
+        assert mods_folder("top/game/") == "top/game/../mods"
+        std.sys.Fs.make_dir_all("top/game/mods")?
+        assert mods_folder("top/game/") == "top/game/mods"
+    }
+}

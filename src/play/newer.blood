@@ -1,0 +1,182 @@
+namespace play
+
+// What the engines after 1993 have added to things, frames and weapons: MBF, MBF21 and DSDHacked. Without a mod that
+// uses them every list of it is empty, and the rules are those of 1993. See "Newer mods" in `docs/dehacked.md`.
+
+// The flags of MBF21, as its patches number them.
+pub const LOW_GRAVITY: u32 = 0x1
+pub const SHORT_RANGE: u32 = 0x2
+pub const UNBLAMED: u32 = 0x4
+pub const NO_BLAST: u32 = 0x8
+pub const FORCES_BLAST: u32 = 0x10
+pub const EAGER: u32 = 0x20
+pub const HALF_RANGE: u32 = 0x40
+pub const NO_GRUDGE: u32 = 0x80
+pub const LONG_CLAWS: u32 = 0x100
+pub const BOSS: u32 = 0x200
+pub const MAP07_FIRST: u32 = 0x400
+pub const MAP07_SECOND: u32 = 0x800
+pub const E1M8_BOSS: u32 = 0x1000
+pub const E2M8_BOSS: u32 = 0x2000
+pub const E3M8_BOSS: u32 = 0x4000
+pub const E4M6_BOSS: u32 = 0x8000
+pub const E4M8_BOSS: u32 = 0x10000
+pub const RIPS: u32 = 0x20000
+pub const LOUD: u32 = 0x40000
+// States of a moment, which no patch names: a mine that is live, and one that has just begun to fall.
+pub const ARMED: u32 = 0x1000000
+/// Something under it or around it has pushed it since its last move.
+pub const CARRIED: u32 = 0x4000000
+pub const WORKED: u32 = 0x2000000
+// Those of MBF, where its patches have them among the older ones.
+pub const TOUCHY: u32 = 0x10000000
+pub const BOUNCES: u32 = 0x20000000
+pub const FRIEND: u32 = 0x40000000
+pub const SEE_THROUGH: u32 = 0x80000000
+
+/// The flags above of one object. A save of 1993's rules has no room for them, so `SavedMore` has them.
+@derive(Copy, Eq)
+pub struct Traits { pub bits: u32 = 0 }
+
+impl Kept for Traits {
+    fn pack(x: Traits, mut out: buf<u8>) { let _ = x }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Traits fails { std.Malformed } { Traits {} }
+}
+
+@inline
+pub fn Mobj.has(m: Mobj, bits: u32) -> bool { m.traits.bits & bits != 0 }
+
+/// What newer engines know of a kind beside `KindInfo`.
+@derive(Copy, Eq, play.Kept)
+pub struct KindMore {
+    pub traits: u32 = 0
+    /// Those of one group, unless it is 0, never turn on each other, or never hurt each other with blasts.
+    pub feud_group: i32 = 0
+    pub blast_group: i32 = 0
+    /// Missiles of one group do not hurt it. At 0 the kind counts, and below 0 everybody is hurt.
+    pub missile_group: i32 = 0
+    /// Of fast monsters, if it is not -1.
+    pub fast_speed: i32 = -1
+    pub reach: i32 = 4194304
+    pub rip_sound: Option<Sound> = .None
+    /// What it leaves when it dies.
+    pub drops: Option<Kind> = .None
+    /// Where the dead come back: after how many tics at the earliest, and how much luck of 256 it then takes each time.
+    pub back_after: i32 = 420
+    pub back_luck: i32 = 4
+}
+
+/// The group of the baron's and the hell knight's missiles.
+pub const BARONS: i32 = 1
+
+/// What the kinds of 1993 have of it.
+pub fn usual_more(kind: Kind) -> KindMore {
+    match kind {
+        .Possessed | .SsGuard => KindMore { drops: .Some(.Clip) }
+        .Shotguy => KindMore { drops: .Some(.Shotgun) }
+        .Chaingunner => KindMore { drops: .Some(.Chaingun) }
+        .Bruiser => KindMore { traits: E1M8_BOSS, missile_group: BARONS }
+        .HellKnight => KindMore { missile_group: BARONS }
+        .Archvile => KindMore { traits: SHORT_RANGE | UNBLAMED | NO_GRUDGE }
+        .Cyberdemon => KindMore { traits: NO_BLAST | EAGER | HALF_RANGE | LOUD | E2M8_BOSS | E4M6_BOSS }
+        .Mastermind => KindMore { traits: NO_BLAST | HALF_RANGE | LOUD | E3M8_BOSS | E4M8_BOSS }
+        .Revenant => KindMore { traits: HALF_RANGE | LONG_CLAWS }
+        .Skull => KindMore { traits: HALF_RANGE }
+        .Mancubus => KindMore { traits: MAP07_FIRST }
+        .Arachnotron => KindMore { traits: MAP07_SECOND }
+        .Troopshot | .Headshot | .Bruisershot => KindMore { fast_speed: 20 * UNIT }
+        _ => KindMore {}
+    }
+}
+
+pub fn Tables.more(t: Tables, kind: Kind) -> KindMore { if t.more.is_empty() { usual_more(kind) } else { t.more[kind.index()] } }
+
+/// What newer engines know of a state.
+@derive(Copy, Eq, play.Kept)
+pub struct StateMore {
+    /// For its action. States, kinds and sounds are their rows in the tables, counted from 1. 0 is none.
+    pub args: [i32; 8] = [0; 8]
+    /// Half as long with fast monsters.
+    pub fast: bool = false
+}
+
+/// What newer engines know of a weapon.
+@derive(Copy, Eq, play.Kept)
+pub struct WeaponMore {
+    pub traits: u32 = 0
+    /// What a shot uses, or -1 for what it always did.
+    pub shot: i32 = -1
+}
+
+// The flags of a weapon.
+pub const PUSHES_NOBODY: u32 = 1
+pub const SILENT: u32 = 2
+pub const FRESH_PRESS: u32 = 4
+pub const FEARED_CLOSE: u32 = 8
+pub const LEFT_FOR_AMMO: u32 = 16
+pub const NOT_FOR_AMMO: u32 = 32
+
+pub fn usual_weapon_more(weapon: Weapon) -> WeaponMore {
+    match weapon {
+        .Fist => WeaponMore { traits: FEARED_CLOSE | LEFT_FOR_AMMO | NOT_FOR_AMMO }
+        .Pistol => WeaponMore { traits: LEFT_FOR_AMMO }
+        .Missile | .Bfg => WeaponMore { traits: FRESH_PRESS }
+        .Chainsaw => WeaponMore { traits: PUSHES_NOBODY | FEARED_CLOSE | NOT_FOR_AMMO }
+        _ => WeaponMore {}
+    }
+}
+
+pub fn Tables.weapon_more(t: Tables, weapon: Weapon) -> WeaponMore {
+    if t.weapon_more.is_empty() { usual_weapon_more(weapon) } else { t.weapon_more[weapon.index()] }
+}
+
+/// Flags as DeHackEd numbers them.
+pub fn flags_of(bits: u32) -> Flags {
+    Flags {
+        special: bits & 1 != 0
+        solid: bits & 2 != 0
+        shootable: bits & 4 != 0
+        no_sector: bits & 8 != 0
+        no_blockmap: bits & 0x10 != 0
+        ambush: bits & 0x20 != 0
+        just_hit: bits & 0x40 != 0
+        just_attacked: bits & 0x80 != 0
+        spawn_ceiling: bits & 0x100 != 0
+        no_gravity: bits & 0x200 != 0
+        dropoff: bits & 0x400 != 0
+        pickup: bits & 0x800 != 0
+        no_clip: bits & 0x1000 != 0
+        float: bits & 0x4000 != 0
+        missile: bits & 0x10000 != 0
+        dropped: bits & 0x20000 != 0
+        shadow: bits & 0x40000 != 0
+        no_blood: bits & 0x80000 != 0
+        corpse: bits & 0x100000 != 0
+        in_float: bits & 0x200000 != 0
+        count_kill: bits & 0x400000 != 0
+        count_item: bits & 0x800000 != 0
+        skull_fly: bits & 0x1000000 != 0
+        nodeathmatch: bits & 0x2000000 != 0
+    }
+}
+
+/// The other way round.
+pub fn Flags.bits(f: Flags) -> u32 {
+    let out: u32 = 0
+    for (set, bit) in [
+        (f.special, 0u32), (f.solid, 1), (f.shootable, 2), (f.no_sector, 3), (f.no_blockmap, 4), (f.ambush, 5), (f.just_hit, 6)
+        (f.just_attacked, 7), (f.spawn_ceiling, 8), (f.no_gravity, 9), (f.dropoff, 10), (f.pickup, 11), (f.no_clip, 12)
+        (f.float, 14), (f.missile, 16), (f.dropped, 17), (f.shadow, 18), (f.no_blood, 19), (f.corpse, 20), (f.in_float, 21)
+        (f.count_kill, 22), (f.count_item, 23), (f.skull_fly, 24), (f.nodeathmatch, 25)
+    ] { if set { out |= 1u32 << bit } }
+    out
+}
+
+/// The speed of a kind, which can be another one with fast monsters.
+priv fn speed_of(g: Game, kind: Kind) -> i32 {
+    if g.pace.missiles {
+        let fast = g.tables.more(kind).fast_speed
+        if fast != -1 { return fast }
+    }
+    g.tables.kind(kind).speed
+}

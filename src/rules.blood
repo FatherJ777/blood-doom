@@ -1,0 +1,59 @@
+namespace boom
+
+// The rules that a person chooses for new games in a window. Scripted runs keep to v1.9: there the options for monsters
+// last only for the game that starts with the program, and a loaded save takes those of the last game.
+
+/// What stands before the rules at the end of a save file. Files from before have nothing there.
+priv const RULES_MARK: str = "rules"
+
+/// The rules of the next new game. One that a typed code starts goes on with those of the running game.
+priv fn next_rules(a: App, typed: bool) -> Extras {
+    if !a.menu.live { return Extras {} }
+    if typed { return a.extras }
+    Extras { nomonsters: a.menu.rules.nomonsters, fast: a.menu.rules.fast, respawn: a.menu.rules.respawn }
+}
+
+priv fn use_rules(mut g: play.Game, rules: Extras) {
+    g.nomonsters = rules.nomonsters
+    g.fast = rules.fast
+    g.respawn = rules.respawn
+}
+
+/// The rules for a save that is being loaded: those it was played with, and on top those of the options if it is the
+/// save of `-loadgame`.
+priv fn loaded_rules(mut a: App, saved: Extras) -> Extras {
+    let first = std.mem.take(mut a.loads_first)
+    if !a.menu.live { return a.extras }
+    if !first { return saved }
+    Extras {
+        nomonsters: saved.nomonsters || a.extras.nomonsters
+        fast: saved.fast || a.extras.fast
+        respawn: saved.respawn || a.extras.respawn
+    }
+}
+
+/// What a save file has after its content.
+priv fn rules_tail(rules: Extras, level_rewound: bool = false, game_rewound: bool = false) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(RULES_MARK)
+    out.push_byte((if rules.nomonsters { 1u8 } else { 0 }) | (if rules.fast { 2u8 } else { 0 }) | (if rules.respawn { 4u8 } else { 0 })
+        | (if level_rewound { 8u8 } else { 0 }) | (if game_rewound { 16u8 } else { 0 }))
+    out
+}
+
+/// The rules at the end of a save file, or none if it has no such end. `read_save` has found the file whole.
+priv fn saved_rules(data: [u8]) -> Extras {
+    let bits = saved_bits(data)
+    Extras { nomonsters: bits & 1 != 0, fast: bits & 2 != 0, respawn: bits & 4 != 0 }
+}
+
+/// Whether the level of a save was rewound before, and whether its game was.
+priv fn saved_rewinds(data: [u8]) -> (bool, bool) { (saved_bits(data) & 8 != 0, saved_bits(data) & 16 != 0) }
+
+priv fn saved_bits(data: [u8]) -> u8 {
+    let head = SLOT_NAME_SIZE + SAVE_VERSION.len()
+    if data.len() < head + 16 { return 0 }
+    let end = head + 16 + std.bytes.load_u64_le(data, head)
+    if data.len() != end + RULES_MARK.len() + 1 || data[end..data.len() - 1] != std.bytes.of_str(RULES_MARK) { return 0 }
+    data[data.len() - 1]
+}

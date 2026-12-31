@@ -1,0 +1,82 @@
+namespace boom
+
+// What horde mode keeps and shows while somebody plays. Its rules are in `src/horde`, see `docs/horde.md`.
+
+pub struct Run {
+    /// Changes the numbers that it draws. Each run gets another one.
+    pub seed: u64 = 1
+    pub draws: u64 = 0
+    /// The first letters of the pictures that the WAD files have.
+    pub pictures: Set<u32> = Set.new()
+    /// The tic of the level that it has seen last.
+    pub seen: i32 = 0
+    pub wave: u64 = 0
+    /// The one that a run starts with.
+    pub first: u64 = 1
+    /// Monsters of this wave, and those that have not come yet.
+    pub size: u64 = 0
+    pub coming: u64 = 0
+    /// For the waves after the twentieth: what comes with which share, how many of a thousand are cyberdemons instead, and
+    /// what the wave is called.
+    pub plan: Vec<(play.Kind, u64)> = []
+    pub cybers: u64 = 0
+    pub titles: Vec<str> = []
+    /// Whether the last wave ended because its time was up.
+    pub late: bool = false
+    pub alive: u64 = 0
+    /// Tics until the next wave, or 0 while one runs. Then how long that has run.
+    pub pause: i32 = 0
+    pub lasted: i32 = 0
+    pub points: u64 = 0
+    pub best: u64 = 0
+    /// How often the player has gone back in this run. Then it is no best result.
+    pub rewinds: u64 = 0
+    pub kills: u64 = 0
+    /// Kills shortly after each other, and the tics that are left for the next one.
+    pub chain: u64 = 0
+    pub chain_left: i32 = 0
+    /// The place for the next thing that comes while a wave runs.
+    pub place: u64 = 0
+    pub supplies: Vec<Supply> = []
+    pub over: bool = false
+    /// The wave that the player wants to jump to, or 0.
+    pub jump: u64 = 0
+    /// Whether the use key was down in the last tic, and what it is called.
+    pub used: bool = false
+    pub use_key: str = ""
+    /// How many of this wave have died, by anybody.
+    pub felled: u64 = 0
+    /// Whether all monsters decide at the same time, see `play.think_at_once`.
+    pub thinks: bool = false
+    /// Whether it shows both ways to think beside each other, and whether this is the moment for the copy.
+    pub compares: bool = false
+    pub forks: bool = false
+    /// So many tics both games still stand still.
+    pub hold: i32 = 0
+    /// What the player would have lost, and after how many tics all were dead, or 0.
+    pub hurt: i64 = 0
+    pub cleared: i32 = 0
+    /// Half the width of the arena.
+    pub half: i32 = 0
+    /// The last tics took so many microseconds, smoothed.
+    pub step: u64 = 0
+    /// How many processors the program uses.
+    pub cores: u64 = 1
+    /// Lines at the top of the picture, and large ones in its middle.
+    pub top: Vec<str> = []
+    pub middle: Vec<str> = []
+    /// A small line below those.
+    pub hint: str = ""
+    /// Lines of the counter, at the right.
+    pub counter: Vec<str> = []
+}
+
+@derive(Copy)
+pub struct Supply {
+    pub id: play.MobjId
+    pub number: i32
+    pub x: i32
+    pub y: i32
+    /// Its place on the platform.
+    pub place: u64
+}

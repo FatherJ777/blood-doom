@@ -1,0 +1,138 @@
+namespace play
+
+/// A text of all that can change in a level.
+priv fn all_of(g: Game) -> std.bytes.Bytes {
+    let out: buf<u8> = std.buf.new()
+    for m in g.mobjs { m.pack(mut out) }
+    for s in g.level.sides { s.pack(mut out) }
+    for p in g.players { p.pack(mut out) }
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(out.view_of())
+    for s in g.level.sectors { text.push_str("${s.floor} ${s.ceiling} ${s.floor_flat.lump} ${s.light} ${s.special} ${slot_number(s.mobjs)} ${slot_number(s.noise)} ${s.mover is .Some(_)}\n") }
+    for line in g.level.lines { text.push_str("${line.special} ") }
+    for first in g.level.blockmap.mobjs { text.push_str("${slot_number(first)} ") }
+    text.push_str("${g.random} ${g.level.time} ${g.level.kills} ${g.order.len()} ${g.doors.len()} ${g.floors.len()} ${g.lifts.len()} ${g.ceilings.len()} ${g.leftovers.range} ${g.last_floor}")
+    text
+}
+
+priv fn slot_number(id: Option<MobjId>) -> i64 { if id is .Some(one) { one.index.to_i64() } else { -1 } }
+
+/// What the first player does in a tic: walks in curves, shoots and uses things.
+priv fn wander(tic: i32) -> [Command; 4] {
+    let c = Command { forward: if tic % 90 < 60 { 25 } else { -20 }, turn: if tic % 70 < 35 { 700 } else { -400 }, buttons: if tic % 50 < 20 { 1 } else if tic % 50 == 30 { 2 } else { 0 } }
+    [c, Command {}, Command {}, Command {}]
+}
+
+priv fn crowded_room() -> Game fails { Error } {
+    let g = Game { skill: 4 }
+    start(mut g, [thing(1), [100, 100, 0, 3004, 7], [160, 60, 0, 3001, 7], [60, 160, 0, 2035, 7]], 3)?
+    g
+}
+
+test "going back gives every earlier state exactly, and the same goes on from there" {
+    let g = crowded_room()?
+    let m = Moments {}
+    let states: Vec<std.bytes.Bytes> = []
+    for i in 0i32..200 {
+        if g.level.time % 4 == 0 {
+            let gone = provide { std.tasks.PoolTasks } { m.keep(mut g, 1000, std.u64.MAX) }
+            assert gone == 0
+            states.push(all_of(g))
+        }
+        tic(mut g, wander(i))
+        g.sounds.clear()
+    }
+    let end = all_of(g)
+    for i in 0..30 {
+        m.put(mut g)
+        assert all_of(g).view_of() == states[states.len() - 1 - i].view_of()
+        assert m.back()
+    }
+    m.put(mut g)
+    let time = g.level.time
+    assert time == 196 - 30 * 4
+    for i in time..200 {
+        tic(mut g, wander(i))
+        g.sounds.clear()
+    }
+    assert all_of(g).view_of() == end.view_of()
+    // Kept again from there on.
+    m.settle()
+    let _ = provide { std.tasks.PoolTasks } { m.keep(mut g, 1000, std.u64.MAX) }
+    tic(mut g, wander(200))
+    assert m.newest() == .Some(200)
+    m.put(mut g)
+    assert all_of(g).view_of() == end.view_of()
+}
+
+test "the oldest moments go first, and one always stays" {
+    let g = crowded_room()?
+    let m = Moments {}
+    for i in 0i32..40 {
+        let _ = provide { std.tasks.PoolTasks } { m.keep(mut g, 10, std.u64.MAX) }
+        tic(mut g, wander(i))
+    }
+    assert m.len() == 10 && m.oldest() == .Some(30) && m.newest() == .Some(39)
+    let gone = provide { std.tasks.PoolTasks } { m.keep(mut g, 10, 1) }
+    assert gone == 10 && m.len() == 1 && m.newest() == .Some(40)
+    let left = m.bytes
+    for i in 40i32..60 {
+        let _ = provide { std.tasks.PoolTasks } { m.keep(mut g, 100, std.u64.MAX) }
+        tic(mut g, wander(i))
+    }
+    while m.back() {}
+    assert m.len() == 1 && m.bytes == left
+}
+
+test "returning after going back gives the later states exactly, any number of times" {
+    let g = crowded_room()?
+    let m = Moments.new()
+    let states: Vec<std.bytes.Bytes> = []
+    for i in 0i32..120 {
+        if i % 4 == 0 {
+            let _ = provide { std.tasks.PoolTasks } { m.keep(mut g, 1000, std.u64.MAX) }
+            states.push(all_of(g))
+        }
+        // Something new, as a shot would be.
+        if i % 7 == 0 { let _ = spawn_mobj(mut g, 50 << 16, 50 << 16, .Puff) }
+        tic(mut g, wander(i))
+        g.sounds.clear()
+    }
+    let bytes = m.bytes
+    for steps in [5u64, 1, 29] {
+        for _ in 0..steps { assert m.back() }
+        assert m.left_ahead() == steps
+        for i in 0..steps {
+            m.put(mut g)
+            assert all_of(g).view_of() == states[states.len() - 1 - steps + i].view_of()
+            assert m.forward()
+        }
+        assert !m.forward() && m.bytes == bytes
+        m.put(mut g)
+        assert all_of(g).view_of() == states[states.len() - 1].view_of()
+    }
+}
+
+test "going back and forward gives every state of a crowd that fills several pages, and grows" {
+    let g = crowded_room()?
+    for i in 0i32..2060 { spawn_mobj(mut g, (i % 40) << 16, (i / 40) << 16, .Possessed) }
+    let m = Moments {}
+    let states: Vec<std.bytes.Bytes> = []
+    for i in 0i32..24 {
+        for _ in 0i32..(if i % 3 == 0 { 20 } else { 0 }) { spawn_mobj(mut g, 60 << 16, 60 << 16, .Rocket) }
+        provide { std.tasks.PoolTasks } { let _ = m.keep(mut g, 1000, std.u64.MAX) }
+        states.push(all_of(g))
+        tic(mut g, wander(i))
+        g.sounds.clear()
+    }
+    for i in 1..24u64 {
+        assert m.back()
+        m.put(mut g)
+        assert all_of(g).view_of() == states[23 - i].view_of()
+    }
+    for i in 1..24u64 {
+        assert m.forward()
+        m.put(mut g)
+        assert all_of(g).view_of() == states[i].view_of()
+    }
+}

@@ -1,0 +1,187 @@
+namespace patch
+
+// Reads `UMAPINFO` lumps: blocks such as
+//
+//     MAP MAP01 { levelname = "Entry" next = "MAP02" intertext = "First line", "Second line" }
+
+/// The names that this format has for the monsters, in the order of the original's list.
+priv const MONSTERS: [str; 31] = [
+    "DoomPlayer", "ZombieMan", "ShotgunGuy", "Archvile", "ArchvileFire", "Revenant", "RevenantTracer", "RevenantTracerSmoke"
+    "Fatso", "FatShot", "ChaingunGuy", "DoomImp", "Demon", "Spectre", "Cacodemon", "BaronOfHell", "BaronBall", "HellKnight"
+    "LostSoul", "SpiderMastermind", "Arachnotron", "Cyberdemon", "PainElemental", "WolfensteinSS", "CommanderKeen"
+    "BossBrain", "BossEye", "BossTarget", "SpawnShot", "SpawnFire", "ExplosiveBarrel"
+]
+priv const OTHER_THING: str = "Deh_Actor_"
+
+@derive(Eq)
+priv enum Token {
+    Word { text: str }
+    Quoted { text: str }
+    Mark { sign: u8 }
+}
+
+/// Cuts a text into words, texts in quotes and signs. Comments are as in C.
+priv fn tokens(data: [u8]) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let c = data[at]
+        if c <= ' ' {
+            at += 1
+        } else if c == '/' && at + 1 < data.len() && data[at + 1] == '/' {
+            while at < data.len() && data[at] != '\n' { at += 1 }
+        } else if c == '/' && at + 1 < data.len() && data[at + 1] == '*' {
+            at += 2
+            while at + 1 < data.len() && !(data[at] == '*' && data[at + 1] == '/') { at += 1 }
+            at += 2
+        } else if c == '"' {
+            at += 1
+            let text = std.bytes.Bytes.new()
+            while at < data.len() && data[at] != '"' {
+                if data[at] == '\\' && at + 1 < data.len() {
+                    at += 1
+                    text.push_byte(if data[at] == 'n' { '\n' } else { data[at] })
+                } else if data[at] != '\r' {
+                    text.push_byte(data[at])
+                }
+                at += 1
+            }
+            at += 1
+            out.push(.Quoted(printable(text.into_vec())))
+        } else if c is '{' | '}' | '=' | ',' {
+            out.push(.Mark(c))
+            at += 1
+        } else {
+            let start = at
+            while at < data.len() && data[at] > ' ' && !(data[at] is '{' | '}' | '=' | ',' | '"') { at += 1 }
+            out.push(.Word(printable(data[start..at].to_vec())))
+        }
+    }
+    out
+}
+
+/// Only the letters that the game can show.
+priv fn printable(data: Vec<u8>) -> str {
+    std.text.from_utf8([if c == '\n' || c >= ' ' && c < 127 { c } else { '?' } for c in data]) catch { _ => "" }
+}
+
+priv fn Token.text(t: Token) -> str {
+    match t {
+        .Word { text } | .Quoted { text } => text.clone()
+        .Mark { .. } => ""
+    }
+}
+
+/// Adds what a lump says to the tables. A later block about a map takes the place of an earlier one.
+pub fn read_levels(mut t: play.Tables, data: [u8]) {
+    let all = tokens(data)
+    let at: u64 = 0
+    while at + 2 < all.len() {
+        if std.text.ascii_lower_str(all[at].text()) != "map" || all[at + 2] != Token.Mark('{') {
+            at += 1
+            continue
+        }
+        let name = std.text.ascii_upper_str(all[at + 1].text())
+        let info = play.LevelInfo { name: name.clone(), label: "$name: " }
+        at += 3
+        while at < all.len() && all[at] != Token.Mark('}') {
+            let key = std.text.ascii_lower_str(all[at].text())
+            at += 1
+            if key == "" || at >= all.len() || all[at] != Token.Mark('=') { continue }
+            at += 1
+            let values: Vec<Token> = []
+            while at < all.len() && !(all[at] is .Mark { .. }) {
+                values.push(all[at].clone())
+                at += 1
+                if at >= all.len() || all[at] != Token.Mark(',') { break }
+                at += 1
+            }
+            if !values.is_empty() { set_value(mut t, mut info, key, values) }
+        }
+        t.levels.retain { one => one.name != name }
+        t.levels.push(move info)
+    }
+}
+
+priv fn set_value(mut t: play.Tables, mut l: play.LevelInfo, key: str, values: Vec<Token>) {
+    let first = values[0].text()
+    let clears = values[0] is .Word { .. } && std.text.ascii_lower_str(first) == "clear"
+    let yes = std.text.ascii_lower_str(first) == "true"
+    let lump = std.text.ascii_upper_str(first)
+    match key {
+        "levelname" => l.title = first
+        "label" => l.label = if clears { "" } else { "$first: " }
+        "author" => l.author = first
+        "levelpic" => l.picture = lump
+        "skytexture" => l.sky = lump
+        "music" => l.music = lump
+        "exitpic" => l.exit_picture = lump
+        "enterpic" => l.enter_picture = lump
+        "interbackdrop" => l.text_floor = lump
+        "intermusic" => l.text_music = lump
+        "next" => l.next = lump
+        "nextsecret" => l.secret_next = lump
+        "intertext" => l.text = .Some(if clears { "" } else { joined(values) })
+        "intertextsecret" => l.secret_text = .Some(if clears { "" } else { joined(values) })
+        "partime" => l.par = whole(first)
+        "nointermission" => l.skips_results = yes
+        "endgame" => {
+            l.goes_on = !yes
+            l.ending = if yes { .Some(.Usual) } else { .None }
+        }
+        "endbunny" => if yes { l.ending = .Some(.Bunny) }
+        "endcast" => if yes { l.ending = .Some(.Cast) }
+        "endpic" => {
+            l.ending = .Some(.Picture)
+            l.end_picture = lump
+        }
+        "episode" => {
+            if clears {
+                t.episodes.clear()
+                t.own_episodes = true
+            } else if values.len() >= 2 {
+                let sign = if values.len() > 2 { std.text.ascii_upper_str(values[2].text()) } else { "" }
+                let title = values[1].text()
+                if sign == "" { sign = std.text.ascii_upper_str(title) }
+                t.episodes.push(play.Episode { map: l.name.clone(), picture: lump, title, key: if sign == "" { ' ' } else { sign.byte(0) } })
+            }
+        }
+        "bossaction" => {
+            if clears {
+                l.bosses = .Some([])
+            } else if values.len() >= 3 {
+                let rules = l.bosses.clone() ?? []
+                let .Some(kind) = kind_named(t, first) else {
+                    t.notes.push("${l.name}: the monster $first of a boss rule is not known here")
+                    return
+                }
+                let special = whole(values[1].text()) ?? 0
+                let tag = whole(values[2].text()) ?? 0
+                // Without a tag only the ends of a level have a meaning.
+                if tag != 0 || special is 11 | 51 | 52 | 124 | 197 | 198 { rules.push(play.BossRule { kind, special, tag }) }
+                l.bosses = .Some(rules)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn joined(values: Vec<Token>) -> str { std.text.join([value.text() for value in values], "\n") }
+
+priv fn whole(text: str) -> Option<i32> {
+    let number = std.num.parse_i64(text) catch { _ => return .None }
+    if number < 0 || number > 0x7fff { .None } else { .Some(number.to_i32()) }
+}
+
+priv fn kind_named(t: play.Tables, name: str) -> Option<play.Kind> {
+    let place = MONSTERS.find_index({ known => std.text.ascii_lower_str(known) == std.text.ascii_lower_str(name) })
+    if place is .None && std.text.ascii_lower_str(name).starts_with(std.text.ascii_lower_str(OTHER_THING)) {
+        let number = std.num.parse_u64(name[OTHER_THING.len()..]) catch { _ => return .None }
+        if number == 0 { return .None }
+        place = .Some(number - 1)
+    }
+    let .Some(at) = place else { return .None }
+    if at < play.THINGS.len() { return .Some(play.THINGS[at]) }
+    let added = t.added_kinds.find_index({ number => number.to_u64() == at + 1 }) ?? return .None
+    .Some(play.Numbered.of(play.KINDS.len() + added))
+}

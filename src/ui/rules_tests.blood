@@ -1,0 +1,39 @@
+namespace ui
+
+test "the rules come between the skill and the game, and one key goes past them" {
+    let m = Menu.new()
+    m.live = true
+    ask(mut m, [.Escape, .Enter, .Enter, .Enter])?
+    assert m.page == .Rules && m.item == 0 && m.open
+    assert ask(mut m, [.Enter])?.contains(.NewGame { episode: 1, map: 1, skill: 3 }) && !m.open
+    // The rules stay for the next game, and the pointer begins at the first row again.
+    ask(mut m, [.Escape, .Enter, .Enter, .Enter, .Down, .Enter, .Down, .Right])?
+    assert m.page == .Rules && m.rules == Rules { fast: true, respawn: true }
+    ask(mut m, [.Left, .Backspace])?
+    assert m.page == .Skill && m.item == 2 && m.rules == Rules { fast: true }
+    ask(mut m, [.Enter])?
+    assert m.item == 0
+}
+
+test "Nightmare has two rules in any case, and asks after them" {
+    let m = Menu.new()
+    m.live = true
+    ask(mut m, [.Escape, .Enter, .Enter, .Character('N'), .Enter, .Down, .Enter, .Down, .Right, .Down, .Right])?
+    assert m.rules == Rules { nomonsters: true }
+    ask(mut m, [.Up, .Up, .Up, .Enter])?
+    assert m.prompt == .Some(.Nightmare)
+    assert ask(mut m, [.Character('Y')])?.contains(.NewGame { episode: 1, map: 1, skill: 5 })
+}
+
+test "without a window a skill starts the game" {
+    let m = Menu.new()
+    assert ask(mut m, [.Escape, .Enter, .Enter, .Enter])?.contains(.NewGame { episode: 1, map: 1, skill: 3 })
+}
+
+test "the hints fit on the screen" {
+    let w = letters()
+    let l = Letters.new(w)?
+    for hint in [HINTS[0], HINTS[1], HINTS[2], HINTS[3], NO_RULES, RULES_STAY] {
+        for line in hint.split("\n") { assert text_width(l, w, line)? <= draw.WIDTH }
+    }
+}

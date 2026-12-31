@@ -1,0 +1,74 @@
+namespace boom.horde
+
+// The comparison of both ways to think: a whole wave is laid out at once, and then the program makes a copy of the game.
+// From there on only the way of thinking differs. The player stands still in both, so both can get the same commands.
+
+/// Smaller waves show little.
+priv const LEAST_COMPARED: u64 = 10
+/// Both stand still for so long, for a look at them.
+priv const LOOK: i32 = 4 * TICS
+/// Everything that somebody has by then, but nothing that turns the player towards a monster when it hits one.
+priv const ARMS: [play.Weapon; 6] = [.Shotgun, .Chaingun, .Missile, .Supershotgun, .Plasma, .Bfg]
+/// Tics for the change of the weapon.
+priv const READY: u64 = 60
+/// The player stands on the open floor beside the platform, which is in the way of some, and looks at it.
+priv const SPOT: i32 = 1100
+priv const SOUTHWEST: u32 = 0xa0000000
+/// More tries than the largest wave needs.
+priv const TRIES: u64 = 2000
+
+priv fn act_compared(mut g: play.Game, mut r: boom.Run) needs { std.tasks.Tasks } {
+    if r.size == 0 {
+        lay_out(mut g, mut r)
+        return
+    }
+    if r.hold > 0 {
+        r.hold -= 1
+        return
+    }
+    keep_still(mut g)
+    r.lasted += 1
+    count_deaths(mut g, mut r)
+    if g.level.time % TICS == 0 { r.alive = play.rouse_crowd(mut g) }
+    play.tidy_crowd(mut g)
+    r.hurt = g.crowd.hurt
+    if r.cleared == 0 && r.felled >= r.size { r.cleared = r.lasted }
+    if r.thinks { play.think_at_once(mut g, HALF) } else { g.crowd.ways.clear() }
+}
+
+/// Brings all of a wave before the first tic, and asks for the copy.
+priv fn lay_out(mut g: play.Game, mut r: boom.Run) needs { std.tasks.Tasks } {
+    play.place_player(mut g, SPOT << 16, SPOT << 16, SOUTHWEST)
+    play.equip_player(mut g, ARMS)
+    // The weapon that needs no pictures of DOOM II.
+    let first: play.Weapon = if r.pictures.contains(std.bytes.load_u32_le(b"PLSG", 0)) { .Plasma } else { .Chaingun }
+    // Until that is in hand, while the arena is still empty.
+    for i in 0..READY {
+        play.tic(mut g, [play.Command {}; 4])
+        if i == 0 { play.choose_weapon(mut g, 0, first) }
+    }
+    r.wave = std.num.max(r.first, LEAST_COMPARED) - 1
+    r.pause = 1
+    rest(mut g, mut r)
+    for _ in 0..TRIES { if r.coming > 0 { bring(mut g, mut r) } }
+    r.size -= r.coming
+    r.coming = 0
+    r.half = HALF
+    // The maps show the floors that this measures.
+    play.think_at_once(mut g, HALF)
+    g.crowd.ways.clear()
+    r.hold = LOOK
+    r.forks = true
+    keep_still(mut g)
+}
+
+/// The player cannot die, run out of ammunition or be pushed away.
+priv fn keep_still(mut g: play.Game) {
+    g.players[0].god = true
+    for i in 0u64..4 { g.players[0].ammo[i] = g.players[0].max_ammo[i] }
+    let .Some(body) = g.players[0].mobj else { return }
+    let at = body.index.to_u64()
+    g.mobjs[at].momx = 0
+    g.mobjs[at].momy = 0
+    g.mobjs[at].momz = 0
+}

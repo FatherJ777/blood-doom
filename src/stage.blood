@@ -1,0 +1,86 @@
+namespace boom
+
+// What stays from one game to the next. A new window for each game would show the desktop for a moment, and Windows can
+// give the focus to another program in between. So the window, the controller and the sound stay open until the program
+// ends, and the last picture stays on the screen while the next game loads.
+
+priv struct Stage {
+    /// Nothing before the first game, and while a game has it.
+    priv window: Option<sdl.Window> = .None
+    priv pad: Option<sdl.Pad> = .None
+    priv speaker: Option<sdl.Speaker> = .None
+    /// From `Player`: who has the focus and the mouse, and how the picture fills the screen. SDL only tells the changes.
+    priv focused: bool = false
+    priv pad_counts: bool = false
+    priv attention: Attention = Attention {}
+    priv captured: bool = false
+    priv mode: sdl.Mode = .Borderless
+    /// Whether the controller was used last.
+    priv by_pad: bool = false
+}
+
+/// Opens the window before the first game loads, which takes a second or more. Whoever starts the program sees at once that
+/// it does, and Windows lets a new window come to the front as long as nobody has done anything else since. Only
+/// there, as other systems see to that themselves.
+priv fn open_early(mut stage: Stage, settings: Settings, options: Options) needs { sdl.Sdl, sdl.Copier, sdl.Calls, std.tasks.Tasks } fails { sdl.Error } {
+    if !IS_WINDOWS || stage.window is .Some(_) || options.hidden || options.frames != 0 || options.size != "" { return }
+    stage.mode = sdl.mode_of(if options.windowed { 1 } else { number_of(settings, .Windowed) })
+    let window = sdl.open(stage.mode, (0, 0), false, number_of(settings, .Card) != 0)?
+    window.arrive()
+    stage.window = .Some(move window)
+    arrive(mut stage.attention, sdl.now())
+    sdl.come_first()
+}
+
+/// Gives a game the window and the controller. The first one opens them.
+priv fn enter_stage(mut stage: Stage, mut p: Player, mut a: App, options: Options) -> (sdl.Window, sdl.Pad) needs { sdl.Sdl, sdl.Copier, sdl.Calls, std.tasks.Tasks } fails { Error, sdl.Error } {
+    let kept = std.mem.take(mut stage.window)
+    let .Some(window) = move kept else {
+        let window = sdl.open(p.mode, forced_size(options.size)?, options.hidden, a.menu.has(.Card) && !IN_PAGE)?
+        sdl.come_first()
+        return (move window, sdl.find_pads())
+    }
+    errdefer sdl.close(window)
+    window.start_again()?
+    sdl.forget_input()
+    p.focused = stage.focused
+    p.pad_counts = stage.pad_counts
+    p.attention = stage.attention.clone()
+    p.captured = stage.captured
+    p.free_since = sdl.now()
+    // The loop changes it if the settings of this game want something else.
+    p.mode = stage.mode
+    let pad = std.mem.take(mut stage.pad) ?? sdl.find_pads()
+    // Its event came long ago.
+    a.menu.playstation = pad.is_playstation()
+    a.menu.adaptive = pad.is_adaptive()
+    a.rewind.by_pad = stage.by_pad
+    a.menu.by_pad = stage.by_pad
+    (move window, move pad)
+}
+
+/// Takes them back when a game ends.
+priv fn leave_stage(mut stage: Stage, move window: sdl.Window, move pad: sdl.Pad, p: Player, a: App) needs { sdl.Sdl } {
+    // The next game sets them anew, and after the last one they must not stay stiff.
+    if p.pad.feel.pulls is .Some(_) { pad.set_triggers(trigger_bytes(.Loose), trigger_bytes(.Loose)) }
+    stage.window = .Some(move window)
+    stage.pad = .Some(move pad)
+    stage.focused = p.focused
+    stage.pad_counts = p.pad_counts
+    stage.attention = p.attention.clone()
+    stage.captured = p.captured
+    stage.mode = p.mode
+    stage.by_pad = a.rewind.by_pad
+}
+
+/// Closes all of it, once.
+priv fn close_stage(mut stage: Stage) needs { sdl.Sdl } {
+    let kept = std.mem.take(mut stage.pad)
+    if kept is .Some(pad) { pad.close() }
+    let window = std.mem.take(mut stage.window)
+    if window is .Some(open) {
+        let _ = sdl.hold_front(false)
+        sdl.close(open)
+    }
+    stage.speaker = .None
+}

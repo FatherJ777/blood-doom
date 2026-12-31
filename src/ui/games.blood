@@ -1,0 +1,116 @@
+namespace ui
+
+// The page of the menus with the games and add-ons that somebody has. The program finds them, see src/games.blood.
+
+/// A game or an add-on.
+pub struct GameRow {
+    pub label: str
+    /// A word beside the name, and a line about it.
+    pub value: str = ""
+    pub hint: str = ""
+    /// Whether it can play, and whether it does now.
+    pub can: bool = true
+    pub plays: bool = false
+}
+
+/// The most rows at the same time.
+priv const GAME_ROWS: u64 = 11
+/// The most letters of a name. The words beside it need the rest.
+priv const GAME_LETTERS: u64 = 18
+
+priv const FOLDER_LABEL: str = "Open WADs folder"
+/// Below the line about a row.
+priv const ADD_YOUR_OWN: str = "PUT YOUR OWN .WAD FILES IN THE WADS FOLDER"
+
+pub fn Menu.game_items(m: Menu) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..m.games.len() {
+        let row: view GameRow = m.games[i]
+        let label = if row.label.len() > GAME_LETTERS { "${short(row.label)}..." } else { row.label.clone() }
+        out.push(text_row(label, row.value, .Play { index: i }))
+    }
+    out.push(text_row(FOLDER_LABEL, "", .OpenFolder))
+    out
+}
+
+/// The start of a name, up to a whole letter.
+priv fn short(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if out.len() >= GAME_LETTERS - 2 { break }
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+/// Takes the files that the program has found. The pointer goes to the one that plays when the page has just opened, and
+/// otherwise stays on its row.
+pub fn Menu.list_games(mut m: Menu, rows: Vec<GameRow>) {
+    let before: Option<str> = if m.item < m.games.len() { .Some(m.games[m.item].label.clone()) } else { .None }
+    let fresh = m.games.is_empty()
+    m.games = rows.clone()
+    for i in 0..rows.len() {
+        let same = before is .Some(label) && label == rows[i].label
+        if fresh && rows[i].plays || !fresh && same { m.item = i }
+    }
+    m.item = std.num.min(m.item, m.games.len())
+}
+
+/// Whether the page is open, whose files can change while another program has the focus.
+pub fn Menu.shows_games(m: Menu) -> bool { m.open && m.page == .Games }
+
+/// Opens the page without a sound, for somebody who has not chosen a game yet.
+pub fn Menu.show_games(mut m: Menu) { m.show(.Games) }
+
+/// Starts the game of a row, or asks first if one runs.
+pub fn Menu.play_row(mut m: Menu, index: u64, playing: Playing) {
+    if index >= m.games.len() || !m.games[index].can {
+        m.sound(.Oof)
+    } else if m.games[index].plays {
+        m.show(.Main)
+    } else if playing != .Nobody {
+        m.ask(.LeaveGame { index })
+    } else {
+        m.wishes.push(.Play { index })
+    }
+}
+
+/// The rows of the page with the replays.
+pub fn Menu.replay_items(m: Menu) -> Vec<Item> {
+    if m.replays.is_empty() { return [text_row("No replays yet", "", .Go(.Main))] }
+    [text_row(if m.replays[i].label.len() > GAME_LETTERS { "${short(m.replays[i].label)}..." } else { m.replays[i].label.clone() }, m.replays[i].value, .Replay { index: i }) for i in 0..m.replays.len()]
+}
+
+pub fn Menu.list_replays(mut m: Menu, rows: Vec<GameRow>) {
+    m.replays = rows.clone()
+    m.item = 0
+}
+
+/// Plays a replay, or asks first if a run would end.
+pub fn Menu.replay_row(mut m: Menu, index: u64, playing: Playing) {
+    if index >= m.replays.len() || !m.replays[index].can {
+        m.sound(.Oof)
+    } else if playing != .Nobody {
+        m.ask(.LeaveRun { index })
+    } else {
+        m.wishes.push(.Replay { index })
+        m.open = false
+    }
+}
+
+/// Shows a text of any length until somebody presses a key.
+pub fn Menu.tell(mut m: Menu, text: str) {
+    let lines: Vec<str> = []
+    let line = ""
+    for word in std.text.ascii_upper_str(text).split(" ") {
+        if line != "" && line.len() + word.len() >= NOTICE_LETTERS { lines.push(std.mem.take(mut line)) }
+        line = if line == "" { word.clone() } else { "$line $word" }
+    }
+    lines.push(line)
+    lines.push("")
+    lines.push("PRESS ANY KEY")
+    m.notice = lines
+    m.ask(.Notice)
+}
+
+priv const NOTICE_LETTERS: u64 = 38

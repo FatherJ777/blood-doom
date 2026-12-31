@@ -1,0 +1,53 @@
+namespace boom
+
+test "a run says which game it belongs to, behind its end, and stays the same demo" {
+    let r = RaceRun { on: true }
+    r.bytes = play.demo_header(play.Game { skill: 4 }, 1, 1, [0, 0, 0])
+    keep_command(mut r, play.Command { forward: 50 }, 0)
+    r.bytes.push_byte(play.LAST_BYTE)
+    let plain = r.bytes.clone().into_vec()
+    let options = Options { iwad: "C:\\Some Folder\\doom2.wad", files: ["/home/me/My Maps.wad", "b.wad"] }
+    let file = labelled(plain, options, true, false)
+    let demo = read_demo("run", file)?
+    assert demo.commands.len() == 1 && demo_length(demo) == plain.len() && file[..plain.len()] == plain
+    assert game_of(file, plain.len()) == ["doom2.wad", "My Maps.wad", "b.wad"]
+    // No folder of the player gets out.
+    for i in 0..file.len() - 4 { assert file[i..i + 4] != b"home" && file[i..i + 4] != b"Some" }
+    assert game_of(plain, plain.len()).is_empty()
+    assert is_game(game_of(file, plain.len()), Choice { iwad: "x/DOOM2.WAD", files: ["my maps.wad", "B.wad"] })
+    assert !is_game(game_of(file, plain.len()), Choice { iwad: "x/doom2.wad" })
+}
+
+test "a damaged end of a run names no game" {
+    let file = labelled([128], Options { iwad: "doom.wad" }, false, false)
+    for end in 0..file.len() { let _ = game_of(file[..end], 1) }
+    file[5] = 255
+    file[9] = 255
+    assert game_of(file, 1).is_empty()
+}
+
+test "files of ghosts tell level, difficulty and time, and keep their names" {
+    assert ghost_file("FAST ONE", "E1M4", 4, 592) == "E1M4-UV-0m16s91 FAST ONE.lmp"
+    assert ghost_file("E1M4-UV-0m16s91", "E1M4", 4, 592) == "E1M4-UV-0m16s91.lmp"
+    assert ghost_file("E1M4-UV-0m16s91 FAST ONE", "E1M4", 4, 592) == "E1M4-UV-0m16s91 FAST ONE.lmp"
+    assert read_ghost("E1M4-UV-0m16s91 FAST ONE.lmp", "E1M4") == .Some(("FAST ONE", 4, 592))
+    assert read_ghost("E1M4-NM-0m16s91.lmp", "E1M4") == .Some(("E1M4-NM-0m16s91", 5, 592))
+    assert read_ghost("E1M4-UV-0m16s91 FAST ONE.lmp", "E1M5") is .None
+    assert read_ghost("lv01-005.lmp", "E1M4") is .None
+}
+
+test "a name for a file is one that every system takes" {
+    assert safe_name("  MY RUN ") == "MY RUN" && safe_name("../A:B") == "AB" && safe_name("CON") == "CON-RUN" && safe_name("COM1") == "COM1-RUN" && safe_name("") == ""
+}
+
+test "a run tells the rules of its mods, and does not go with others" {
+    let options = Options { iwad: "doom2.wad", ruling: ["/home/me/My Mod.deh"] }
+    let modded = labelled([128], options, true, false, 77)
+    let plain = labelled([128], options, true, false)
+    assert wrong_rules(modded, 1, 77) == "" && wrong_rules(plain, 1, 0) == ""
+    assert wrong_rules(modded, 1, 0).contains("My Mod.deh") && !wrong_rules(modded, 1, 0).contains("home")
+    assert wrong_rules(modded, 1, 78) != "" && wrong_rules(plain, 1, 77) != ""
+    // Nobody knows about the demos of other programs.
+    assert wrong_rules([128], 1, 77) == ""
+    assert game_of(modded, 1) == ["doom2.wad"]
+}

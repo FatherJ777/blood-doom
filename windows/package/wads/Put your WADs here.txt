@@ -1,0 +1,4 @@
+Put games and levels here: DOOM.WAD, DOOM2.WAD or add-on levels. A .zip works as it is.
+Then press Esc in the game and choose "Change Game".
+
+Mods, such as voxel packs, go in the folder "mods".

@@ -1,0 +1,104 @@
+namespace play
+
+/// A tic before which the monsters think.
+priv fn share_tic(mut g: Game, commands: [Command; 4]) needs { std.tasks.Tasks } {
+    share_thinking(mut g)
+    tic(mut g, commands)
+}
+
+test "with shared thinking going back gives every earlier state too, and the same goes on from there" {
+    let g = crowded_room()?
+    use_shared_thinking(mut g, true)
+    let m = Moments {}
+    let states: Vec<std.bytes.Bytes> = []
+    for i in 0i32..200 {
+        if g.level.time % 4 == 0 {
+            let _ = provide { std.tasks.PoolTasks } { m.keep(mut g, 1000, std.u64.MAX) }
+            states.push(all_of(g))
+        }
+        provide { std.tasks.PoolTasks } { share_tic(mut g, wander(i)) }
+        g.sounds.clear()
+    }
+    let end = all_of(g)
+    for i in 0..30 {
+        m.put(mut g)
+        assert all_of(g).view_of() == states[states.len() - 1 - i].view_of()
+        assert m.back()
+    }
+    m.put(mut g)
+    for i in g.level.time..200 {
+        provide { std.tasks.PoolTasks } { share_tic(mut g, wander(i)) }
+        g.sounds.clear()
+    }
+    assert all_of(g).view_of() == end.view_of()
+}
+
+test "a monster takes the free way that it has thought of, and nobody else's place" {
+    let g = Game { skill: 4 }
+    start(mut g, [thing(1), [100, 100, 0, 3002, 7]], 0)?
+    use_shared_thinking(mut g, true)
+    g.mobjs[0].flags.shootable = true
+    g.mobjs[1].target = .Some(PLAYER_BODY)
+    set_mobj_state(mut g, OTHER_BODY, g.tables.kind(.Sergeant).see)
+    g.mobjs[1].tics = 1
+    provide { std.tasks.PoolTasks } { share_thinking(mut g) }
+    let .Some(t) = thought_of(g, 1) else { fail Error.MissingMap }
+    assert t.plan == .Go && t.x == g.mobjs[1].x
+    let (x, y) = (t.x + 10 * STEP_X[t.way.index()], t.y + 10 * STEP_Y[t.way.index()])
+    assert !is_taken_since(g, OTHER_BODY, x, y)
+    // Somebody comes first.
+    let other = spawn_mobj(mut g, x, y, .Sergeant)
+    assert is_taken_since(g, OTHER_BODY, x, y)
+    assert follow_thought(mut g, OTHER_BODY) && g.mobjs[1].x == t.x && g.mobjs[1].y == t.y
+    remove_mobj(mut g, other)
+}
+
+test "a step over a teleporter is taken as in v1.9, and leads to its destination" {
+    let g = Game { skill: 4 }
+    start(mut g, [thing(1), [24, 100, 0, 3002, 7], [100, 32, 0, 14, 7]], 0)?
+    use_shared_thinking(mut g, true)
+    g.level.lines[0].special = 97
+    g.level.lines[0].back_sector = .Some(g.level.lines[0].front_sector)
+    g.level.lines[0].back = .Some(g.level.lines[0].front)
+    g.level.lines[0].flags = TWO_SIDED
+    // It stands close to the line, and the player does not stand in its way.
+    unlink(mut g, OTHER_BODY)
+    g.mobjs[1].x = 4 * UNIT
+    g.mobjs[1].y = 32 * UNIT
+    link(mut g, OTHER_BODY)
+    unlink(mut g, PLAYER_BODY)
+    let (plan, _) = weigh_step(g, 1, .West, 10)
+    assert plan == .Try
+    g.crowd.minds.thought = g.level.time
+    g.crowd.minds.thoughts = [Thought { at: 1, plan: .Try, way: .West, steps: 3, x: g.mobjs[1].x, y: g.mobjs[1].y }]
+    g.crowd.minds.own = [0, 1]
+    assert follow_thought(mut g, OTHER_BODY)
+    assert g.mobjs[1].x == 100 * UNIT && g.mobjs[1].y == 32 * UNIT
+}
+
+test "the grid knows walls, steps, doors and what is too low" {
+    let g = Game { skill: 4 }
+    start(mut g, [thing(1)], 0)?
+    let l = g.level.clone()
+    assert !lets_through(l, l.lines[0])
+    l.sectors.push(l.sectors[0].clone())
+    l.lines[0].back_sector = .Some(SectorId { index: 1 })
+    l.lines[0].flags = TWO_SIDED
+    assert lets_through(l, l.lines[0])
+    l.sectors[1].floor = 24 * UNIT
+    assert lets_through(l, l.lines[0])
+    l.sectors[1].floor = 25 * UNIT
+    assert !lets_through(l, l.lines[0])
+    // A closed door stops nobody who can open it.
+    l.sectors[1].floor = 0
+    l.sectors[1].ceiling = 0
+    assert !lets_through(l, l.lines[0])
+    l.lines[0].special = 1
+    assert lets_through(l, l.lines[0])
+}
+
+test "without the rule nobody thinks" {
+    let g = crowded_room()?
+    provide { std.tasks.PoolTasks } { share_thinking(mut g) }
+    assert g.crowd.minds.thoughts.is_empty() && thought_of(g, 1) is .None
+}

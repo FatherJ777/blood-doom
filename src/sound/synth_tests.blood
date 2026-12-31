@@ -1,0 +1,115 @@
+namespace sound
+
+priv fn push_chunk(mut out: std.bytes.Bytes, name: [u8], data: [u8]) {
+    out.push_bytes(name)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn numbers(list: Vec<u16>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for number in list { out.push_u16_le(number) }
+    out
+}
+
+/// A bank with one instrument: a wave of 441 hertz at key 69 that goes on until the key is up.
+priv fn small_bank() -> Vec<u8> {
+    let wave = std.bytes.Bytes.new()
+    for i in 0..1100 { wave.push_u16_le((20000.0 * std.f64.sin(i.to_f64() * std.f64.PI / 50.0)).to_i16().to_u16()) }
+    let nothing: [u8; 20] = [0; 20]
+    let presets = std.bytes.Bytes.new()
+    let instruments = std.bytes.Bytes.new()
+    for i in 0u16..2 {
+        presets.push_bytes(nothing)
+        for number in [0u16, 0, i, 0, 0, 0, 0, 0, 0] { presets.push_u16_le(number) }
+        instruments.push_bytes(nothing)
+        instruments.push_u16_le(i)
+    }
+    let samples = std.bytes.Bytes.new()
+    samples.push_bytes(nothing)
+    for number in [0u32, 1050, 100, 1000, 44100] { samples.push_u32_le(number) }
+    for number in [69u16, 0, 1] { samples.push_u16_le(number) }
+    let none: [u8; 10] = [0; 10]
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(0)
+    out.push_str("sfbk")
+    push_chunk(mut out, b"smpl", wave.view_of())
+    push_chunk(mut out, b"phdr", presets.view_of())
+    push_chunk(mut out, b"pbag", numbers([0, 0, 1, 0]).view_of())
+    push_chunk(mut out, b"pmod", none)
+    push_chunk(mut out, b"pgen", numbers([41, 0]).view_of())
+    push_chunk(mut out, b"inst", instruments.view_of())
+    push_chunk(mut out, b"ibag", numbers([0, 0, 2, 0]).view_of())
+    push_chunk(mut out, b"imod", none)
+    push_chunk(mut out, b"igen", numbers([54, 1, 53, 0]).view_of())
+    push_chunk(mut out, b"shdr", samples.view_of())
+    out.into_vec()
+}
+
+/// A tenth of a second of the left side.
+priv fn listen(mut s: Synth) -> Vec<i32> {
+    let sums = Vec.filled(2 * 74 * BLOCK, 0i32)
+    for block in 0u64..74 { s.play(mut sums, 2 * BLOCK * block, false) }
+    [sums[2 * i] for i in 0..74 * BLOCK]
+}
+
+/// How often it goes from below zero to above.
+priv fn rises(sums: Vec<i32>) -> u64 {
+    let count: u64 = 0
+    for i in 1..sums.len() {
+        if sums[i - 1] < 0 && sums[i] >= 0 { count += 1 }
+    }
+    count
+}
+
+priv fn loudest(sums: Vec<i32>) -> i32 {
+    let peak = 0
+    for sum in sums { peak = std.num.max(peak, sum.abs()) }
+    peak
+}
+
+test "a key plays its pitch, the bend changes it, and it ends with the key" {
+    let s = Synth.new(Bank.from_file(small_bank())?, 8)
+    s.start(9)
+    s.event(.On { channel: 0, note: 69, velocity: 127 })
+    let count = rises(listen(mut s))
+    assert count >= 43 && count <= 45
+    // The highest bend is almost two semitones.
+    s.event(.Bend { channel: 0, low: 127, high: 127 })
+    count = rises(listen(mut s))
+    assert count >= 48 && count <= 51
+    s.event(.Off { channel: 0, note: 69 })
+    listen(mut s)
+    assert s.voices.is_empty()
+}
+
+test "an octave higher has twice the pitch, and a lower volume is softer" {
+    let s = Synth.new(Bank.from_file(small_bank())?, 8)
+    s.start(9)
+    s.event(.On { channel: 3, note: 81, velocity: 127 })
+    let sums = listen(mut s)
+    let count = rises(sums)
+    assert count >= 87 && count <= 90
+    s.event(.Control { channel: 3, number: 7, value: 50 })
+    listen(mut s)
+    assert loudest(listen(mut s)) * 3 < loudest(sums)
+}
+
+test "a pause is silent, and the notes are still there afterwards" {
+    let s = Synth.new(Bank.from_file(small_bank())?, 8)
+    s.start(9)
+    s.event(.On { channel: 0, note: 69, velocity: 127 })
+    listen(mut s)
+    let sums = Vec.filled(4 * BLOCK, 0i32)
+    s.play(mut sums, 0, true)
+    s.play(mut sums, 2 * BLOCK, true)
+    for i in 2 * BLOCK..4 * BLOCK { assert sums[i] == 0 }
+    assert loudest(listen(mut s)) > 100
+}
+
+test "a file that is no bank, or a broken one, is refused" {
+    assert (try Bank.from_file(std.bytes.of_str("RIFF1234WAVEfmt "))).err() == .Some(.NotABank)
+    let whole = small_bank()
+    assert (try Bank.from_file(whole[..whole.len() - 200].to_vec())).err() == .Some(.Broken)
+}

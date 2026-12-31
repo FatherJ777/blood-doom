@@ -1,0 +1,93 @@
+namespace play
+
+// Boom's teleports without fog and sound. A player who goes through one between two places that look alike sees nothing.
+
+/// Takes an object to the first destination of a line. It keeps its height above the floor, and turns as much as the
+/// destination is turned from the line.
+@overflow(wrap)
+priv fn teleport_quietly(mut g: Game, id: MobjId, line: u64) -> bool {
+    let at = id.index.to_u64()
+    if g.mobjs[at].flags.missile { return false }
+    let .Some(goal) = destination(g, g.level.lines[line].tag) else { return false }
+    let to: view Mobj = g.mobjs[goal.index.to_u64()]
+    let one: view Line = g.level.lines[line]
+    let turn = math.angle(0, 0, one.dx, one.dy) - to.angle + QUARTER_TURN
+    let above = g.mobjs[at].z - g.mobjs[at].floor
+    if !appear(mut g, id, to.x, to.y) { return false }
+    let floor = g.mobjs[at].floor
+    turn_all(mut g, id, turn, floor + above)
+    true
+}
+
+/// How often the place behind a line is moved by the smallest step until it is on the right side.
+priv const MOST_NUDGES: i32 = 10
+
+/// Takes an object to the first other line with the tag of a line, to the same place on it, as if they were one line.
+/// With `turned` it comes out in front of the other line instead of behind it.
+@overflow(wrap)
+priv fn teleport_to_line(mut g: Game, id: MobjId, from: LineId, turned: bool) -> bool {
+    let at = id.index.to_u64()
+    if g.mobjs[at].flags.missile { return false }
+    let start: view Line = g.level.lines[from.index.to_u64()]
+    for other in tagged_lines(g.level, start.tag) {
+        if other == from { continue }
+        let end: view Line = g.level.lines[other.index.to_u64()]
+        let .Some(back) = end.back_sector else { continue }
+        let way = line_vector(g.level, start)
+        let exit = line_vector(g.level, end)
+        let part = if math.magnitude(way.dx) > math.magnitude(way.dy) { math.divide(g.mobjs[at].x - way.x, way.dx) }
+            else { math.divide(g.mobjs[at].y - way.y, way.dy) }
+        let turn = math.angle(0, 0, exit.dx, exit.dy) - math.angle(0, 0, way.dx, way.dy)
+        if turned { part = UNIT - part } else { turn += HALF_TURN }
+        let x = exit.x + exit.dx - math.multiply(part, exit.dx)
+        let y = exit.y + exit.dy - math.multiply(part, exit.dy)
+
+        let is_player = g.mobjs[at].player is .Some(player) && g.players[player.to_u64()].mobj == .Some(id)
+        let front_floor = g.level.sectors[end.front_sector.index.to_u64()].floor
+        let back_floor = g.level.sectors[back.index.to_u64()].floor
+        let steps_down = front_floor < back_floor
+        let above = g.mobjs[at].z - g.mobjs[at].floor
+        // Where a step leads down, a player starts on its upper side.
+        let on_back = turned || is_player && steps_down
+        for _ in 0..MOST_NUDGES {
+            if is_behind(exit, x, y) == on_back { break }
+            if math.magnitude(exit.dx) > math.magnitude(exit.dy) { y -= if exit.dx < 0 != on_back { -1 } else { 1 } }
+            else { x += if exit.dy < 0 != on_back { -1 } else { 1 } }
+        }
+        if !appear(mut g, id, x, y) { return false }
+        turn_all(mut g, id, turn, above + (if steps_down { back_floor } else { front_floor }))
+        return true
+    }
+    false
+}
+
+/// Puts an object to another place, unless something is in the way there.
+priv fn appear(mut g: Game, id: MobjId, x: i32, y: i32) -> bool {
+    if !clear_destination(mut g, id, x, y, false) { return false }
+    let at = id.index.to_u64()
+    let sector = sector_at(g.level, x, y)
+    unlink(mut g, id)
+    g.mobjs[at].x = x
+    g.mobjs[at].y = y
+    g.mobjs[at].sector = sector
+    g.mobjs[at].floor = g.level.sectors[sector.index.to_u64()].floor
+    g.mobjs[at].ceiling = g.level.sectors[sector.index.to_u64()].ceiling
+    link(mut g, id)
+    true
+}
+
+/// Turns an object and its momentum, and sets its height. The eyes of a player go along.
+@overflow(wrap)
+priv fn turn_all(mut g: Game, id: MobjId, turn: u32, z: i32) {
+    let at = id.index.to_u64()
+    let cosine = math.cosine(table_index(turn))
+    let sine = math.SINE[table_index(turn)]
+    let momx = g.mobjs[at].momx
+    let momy = g.mobjs[at].momy
+    let moved = z - g.mobjs[at].z
+    g.mobjs[at].z = z
+    g.mobjs[at].angle += turn
+    g.mobjs[at].momx = math.multiply(momx, cosine) - math.multiply(momy, sine)
+    g.mobjs[at].momy = math.multiply(momy, cosine) + math.multiply(momx, sine)
+    if g.mobjs[at].player is .Some(player) && g.players[player.to_u64()].mobj == .Some(id) { g.players[player.to_u64()].view_z += moved }
+}

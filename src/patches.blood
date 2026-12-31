@@ -1,0 +1,60 @@
+namespace boom
+
+// Where patches of DeHackEd come from: files with a tick or after `-deh`, and lumps in WAD files. What they say is read
+// in src/patch, and docs/dehacked.md tells about all of it.
+
+priv const PATCH_LUMP: [u8; 8] = b"DEHACKED"
+priv const LEVELS_LUMP: [u8; 8] = b"UMAPINFO"
+/// Gets what does not work in the patches of the last game, beside the settings.
+priv const PATCH_NOTES: str = "mod-notes.txt"
+
+/// The game with the patches of all mods. A test or a list takes only those that its command line names, as v1.9 knows
+/// no such lumps.
+priv fn patched(mut w: wad.Wad, options: Options) -> play.Tables needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let lumps: Vec<u64> = if w.relaxed { [i for i in 0..w.lumps.len() if w.lumps[i].name == PATCH_LUMP] } else { [] }
+    if lumps.is_empty() && options.patches.is_empty() && options.deh.is_empty() { return with_levels(w, play.Tables {}) }
+    let work = patch.Work.new()
+    for lump in lumps {
+        let place = w.lumps[lump].file
+        let .Ok(data) = try w.bytes(lump) else { continue }
+        // The files are the game, then the mods, then the levels.
+        let name = if place == 0 { file_name(options.iwad) } else if place <= options.mods.len() { file_name(options.mods[place - 1]) }
+            else if place - 1 - options.mods.len() < options.files.len() { file_name(options.files[place - 1 - options.mods.len()]) } else { "a WAD file" }
+        work.apply(name, data)
+    }
+    for path in options.patches { work.apply(file_name(path), mod_bytes(path, PATCH_ENDINGS)?) }
+    for path in options.deh { work.apply(file_name(path), mod_bytes(path, PATCH_ENDINGS)?) }
+    let made = work.finish()
+    w.patched = true
+    let tables = made.tables.clone()
+    for (old, new) in made.lumps {
+        // Without the new one the old one still sounds better than nothing.
+        if w.find(std.bytes.of_str(new)) is .Some(_) { w.renamed.push((old.clone(), new.clone())) } else {
+            tables.notes.push("The sound or track $new is in none of the files, so $old stays")
+        }
+    }
+    with_levels(w, tables)
+}
+
+/// The tables with what the files say about their levels.
+priv fn with_levels(w: wad.Wad, tables: play.Tables) -> play.Tables {
+    if !w.relaxed { return tables.clone() }
+    let out = tables.clone()
+    for i in 0..w.lumps.len() {
+        if w.lumps[i].name == LEVELS_LUMP { patch.read_levels(mut out, w.bytes(i) catch { _ => continue }) }
+    }
+    out
+}
+
+/// Writes down what does not work in the mods of this game. Tells the player only if that is news.
+priv fn tell_notes(mut m: ui.Menu, notes: Vec<str>, home: str) needs { std.sys.Fs } {
+    let path = "$home$PATCH_NOTES"
+    if notes.is_empty() {
+        if exists(path) { let _ = try std.sys.Fs.remove(path) }
+        return
+    }
+    let text = "What does not work in your DeHackEd mods. All the rest of them does.\n\n${std.text.join(notes, "\n")}\n"
+    if exists(path) && (std.sys.Fs.read_text(path) catch { _ => "" }) == text { return }
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    m.tell(if notes.len() == 1 { notes[0].clone() } else { "${notes.len()} things in your mods do not work here. The file $PATCH_NOTES lists them" })
+}

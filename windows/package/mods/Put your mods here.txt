@@ -1,0 +1,7 @@
+Put mods here: voxel packs (.pk3), and .wad files with new pictures, sounds or music.
+A .zip works as it is. To turn one off or on, press Esc in the game and choose "Mods".
+
+A good first one is Voxel Doom II by Cheello, which shows the monsters as solid 3D models:
+https://www.moddb.com/mods/voxel-doom-ii/addons/voxel-doom-ii-with-parallax-textures
+
+Games and levels, such as DOOM2.WAD, go in the folder "wads".

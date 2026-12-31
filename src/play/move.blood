@@ -1,0 +1,639 @@
+namespace play
+
+// The rules are those of docs/behaviour/movement.md.
+
+/// The most that an object moves on an axis in a tic. Above half of it, a move is made in two parts.
+priv const MOST_MOMENTUM: i32 = 30 << 16
+/// Below this, a player without a command stops.
+priv const STOP_SPEED: i32 = 4096
+/// What the floor leaves of the momentum in each tic.
+priv const FRICTION: i32 = 59392
+/// The highest step that an object climbs.
+priv const MOST_STEP: i32 = 24 << 16
+/// A slide stops this part of its move before the wall.
+priv const WALL_GAP: i32 = 2048
+/// With more special lines in one test than this, the reference overwrites values of its own.
+priv const MOST_SPECIALS: u64 = 20
+/// What a fall gains in a tic.
+priv const GRAVITY: i32 = 1 << 16
+/// What a floating monster rises or sinks in a tic.
+priv const FLOAT_SPEED: i32 = 4 << 16
+
+/// What an object touches at a place, up to the first thing that blocks it.
+@derive(Copy)
+priv struct Place {
+    priv free: bool = true
+    priv sector: SectorId
+    /// The highest floor and the lowest ceiling that the object touches.
+    priv floor: i32
+    priv ceiling: i32
+    /// The lowest floor that it touches.
+    priv lowest: i32
+    /// The lines behind which the highest floor and the lowest ceiling are, if not in the sector itself.
+    priv step: Option<LineId> = .None
+    priv edge: Option<LineId> = .None
+}
+
+/// Moves an object by its momentum, then slows it down.
+@overflow(wrap)
+priv fn move_sideways(mut g: Game, id: MobjId) {
+    let at = id.index.to_u64()
+    if g.mobjs[at].momx == 0 && g.mobjs[at].momy == 0 {
+        // A wall has stopped its charge in the last tic.
+        end_charge(mut g, id)
+        return
+    }
+    let dx = std.num.clamp(g.mobjs[at].momx, -MOST_MOMENTUM, MOST_MOMENTUM)
+    let dy = std.num.clamp(g.mobjs[at].momy, -MOST_MOMENTUM, MOST_MOMENTUM)
+    g.mobjs[at].momx = dx
+    g.mobjs[at].momy = dy
+    // As in v1.9, a long move to the west or south stays whole. The halves of an odd one differ.
+    let half = MOST_MOMENTUM / 2
+    if dx > half || dy > half || g.level.boom && (dx < -half || dy < -half) {
+        move_or_slide(mut g, id, dx / 2, dy / 2)
+        // Also after a missile has exploded, which is an ordinary object then.
+        if !g.mobjs[at].removed { move_or_slide(mut g, id, dx >> 1, dy >> 1) }
+    } else {
+        move_or_slide(mut g, id, dx, dy)
+    }
+
+    if g.mobjs[at].removed || g.mobjs[at].flags.missile || g.mobjs[at].flags.skull_fly { return }
+    if g.mobjs[at].z > g.mobjs[at].floor || slides_off(g, g.mobjs[at]) { return }
+    let command = Command {}
+    if g.mobjs[at].player is .Some(player) { command = movement(g.players[player.to_u64()]) }
+    // A body without a player's will goes on with a floor that carries it, however slow that is, while the player walks.
+    let is_doll = g.level.boom && g.mobjs[at].player is .Some(player) && g.players[player.to_u64()].mobj != .Some(id)
+    if is_doll && !g.mobjs[at].has(CARRIED) { command = Command {} }
+    if can_stop(g.mobjs[at], command) {
+        g.mobjs[at].momx = 0
+        g.mobjs[at].momy = 0
+        if g.mobjs[at].player is .Some(player) {
+            stand_still(mut g, player.to_u64())
+            if !is_doll { slow_steps(mut g.level.steps[player.to_u64()], 0) }
+        }
+    } else {
+        let (friction, _) = ground_under(g.level, g.mobjs[at])
+        g.mobjs[at].momx = math.multiply(g.mobjs[at].momx, friction)
+        g.mobjs[at].momy = math.multiply(g.mobjs[at].momy, friction)
+        if g.mobjs[at].player is .Some(player) && !is_doll { slow_steps(mut g.level.steps[player.to_u64()], FRICTION) }
+    }
+}
+
+/// Steps against a wall bob no more than the way along it.
+priv fn hold_steps(mut s: Steps, dx: i32, dy: i32) {
+    if s.x.abs() > dx.abs() { s.x = dx }
+    if s.y.abs() > dy.abs() { s.y = dy }
+}
+
+priv fn slow_steps(mut s: Steps, friction: i32) {
+    s.x = math.multiply(s.x, friction)
+    s.y = math.multiply(s.y, friction)
+}
+
+/// Ends the walk of the body that a player controls, even if another body of theirs has stopped.
+priv fn stand_still(mut g: Game, player: u64) {
+    let .Some(id) = g.players[player].mobj else { return }
+    if g.mobjs[id.index.to_u64()].state is .Some(.PlayRun1) | .Some(.PlayRun2) | .Some(.PlayRun3) | .Some(.PlayRun4) {
+        set_mobj_state(mut g, id, .Some(.Play))
+    }
+}
+
+/// A corpse that hangs over an edge keeps its speed until it is slow.
+priv fn slides_off(g: Game, m: Mobj) -> bool {
+    let slow = UNIT / 4
+    m.flags.corpse && (m.momx > slow || m.momx < -slow || m.momy > slow || m.momy < -slow)
+        && m.floor != g.level.sectors[m.sector.index.to_u64()].floor
+}
+
+priv fn can_stop(m: Mobj, command: Command) -> bool {
+    m.momx > -STOP_SPEED && m.momx < STOP_SPEED && m.momy > -STOP_SPEED && m.momy < STOP_SPEED
+        && command.forward == 0 && command.side == 0
+}
+
+@overflow(wrap)
+priv fn move_or_slide(mut g: Game, id: MobjId, dx: i32, dy: i32) {
+    let at = id.index.to_u64()
+    let x = g.mobjs[at].x + dx
+    let y = g.mobjs[at].y + dy
+    if try_move(mut g, id, x, y).free { return }
+    if g.mobjs[at].player is .Some(_) {
+        slide(mut g, id)
+    } else if g.barrier is .Some(wall) && (g.mobjs[at].has(BOUNCES) || slips(g, g.mobjs[at])) {
+        bounce_off(mut g, id, wall)
+    } else if g.mobjs[at].flags.missile {
+        stop_missile(mut g, id)
+    } else {
+        g.mobjs[at].momx = 0
+        g.mobjs[at].momy = 0
+    }
+}
+
+/// Whether an object is on ice.
+priv fn slips(g: Game, m: Mobj) -> bool {
+    if !g.level.slides || m.flags.missile || m.z > m.floor { return false }
+    let (friction, _) = ground_under(g.level, m)
+    friction > FRICTION
+}
+
+/// Moves an object to a place if it can be there. If not, the returned place is not free.
+@overflow(wrap)
+priv fn try_move(mut g: Game, id: MobjId, x: i32, y: i32) -> Place {
+    let at = id.index.to_u64()
+    g.last_fits = false
+    let place = known_place(mut g, id, x, y) ?? test_place(mut g, id, x, y)
+    if !place.free { return place }
+    let z = g.mobjs[at].z
+    let height = g.mobjs[at].height
+    let flags: view Flags = g.mobjs[at].flags
+    if !flags.no_clip && place.ceiling - place.floor < height { return Place { free: stays_stuck(g, id, place), ..place } }
+    g.last_fits = true
+    if !flags.no_clip && (place.ceiling - z < height || place.floor - z > MOST_STEP) {
+        return Place { free: stays_stuck(g, id, place), ..place }
+    }
+    // Only what may cross ledges goes where a part of it would hang over a deep one. Horde mode has nothing but steps, and
+    // wide monsters stand on several of them.
+    if !flags.dropoff && !flags.float && !g.crowd.on && !g.mobjs[at].has(CARRIED) && place.floor - place.lowest > MOST_STEP {
+        return Place { free: false, ..place }
+    }
+
+    let old_x = g.mobjs[at].x
+    let old_y = g.mobjs[at].y
+    unlink(mut g, id)
+    g.mobjs[at].floor = place.floor
+    g.mobjs[at].ceiling = place.ceiling
+    g.mobjs[at].x = x
+    g.mobjs[at].y = y
+    g.mobjs[at].sector = place.sector
+    link(mut g, id)
+
+    // From the last one to the first.
+    let left = g.last_specials.len()
+    while left > 0 {
+        left -= 1
+        let special = g.last_specials[left]
+        let line = special.index.to_u64()
+        let vector = line_vector(g.level, g.level.lines[line])
+        let behind = is_behind(vector, old_x, old_y)
+        if behind == is_behind(vector, g.mobjs[at].x, g.mobjs[at].y) { continue }
+        // After a teleport, also a blocked one, the other lines no longer count.
+        if cross_line(mut g, id, special, behind) { break }
+    }
+
+    place
+}
+
+/// Looks at what an object would touch at a place.
+@overflow(wrap)
+priv fn test_place(mut g: Game, id: MobjId, x: i32, y: i32) -> Place {
+    let at = id.index.to_u64()
+    let box = box_around(g.mobjs[at], x, y)
+    let sector = sector_at(g.level, x, y)
+    let place = Place {
+        sector
+        floor: g.level.sectors[sector.index.to_u64()].floor
+        ceiling: g.level.sectors[sector.index.to_u64()].ceiling
+        lowest: g.level.sectors[sector.index.to_u64()].floor
+    }
+
+    g.last_tested = id
+    g.last_floor = place.floor
+    g.last_ceiling = place.ceiling
+    g.last_specials.clear()
+    g.last_specials_spent = false
+    g.lowest_ceiling = .None
+    g.barrier = .None
+    if g.mobjs[at].flags.no_clip { return place }
+    let near = blocks_around(box, g.level.blockmap, REACH)
+    for column in near.left..=near.right {
+        for row in near.bottom..=near.top {
+            let objects = search_block(mut g, column, row)
+            while next_object(mut g, mut objects) is .Some(other) {
+                if other != id && blocks_way(mut g, id, other, x, y) { return Place { free: false, ..place } }
+            }
+        }
+    }
+
+    let barred = if g.mobjs[at].flags.missile { 0 } else if g.mobjs[at].player is .Some(_) || g.level.boom && g.mobjs[at].has(FRIEND) { IMPASSABLE }
+        else { IMPASSABLE | PLAYERS_ONLY }
+    let touched = blocks_around(box, g.level.blockmap, 0)
+    // Several blocks can list a line. A second look would change the last opening.
+    let seen: Vec<LineId> = []
+    for column in touched.left..=touched.right {
+        for row in touched.bottom..=touched.top {
+            let .Some(block) = block_number(mut g, column, row) else { continue }
+            for line_id in g.level.blockmap.blocks[block] {
+                let line: view Line = g.level.lines[line_id.index.to_u64()]
+                // A line that the box misses counts as looked at too, because the box can change. Only one that it
+                // meets is looked up, which keeps crowded blocks fast.
+                let is_near = touches(g.level, line, box)
+                if is_near && seen.contains(line_id) { continue }
+                seen.push(line_id)
+                if !is_near { continue }
+                if line.back_sector is .None || line.flags & barred != 0 || g.level.boom && stops_more(g.mobjs[at], line.flags) {
+                    let back = line.back_sector
+                    if g.level.boom && lets_go(g, id, line, x, y) {
+                        if back is .None { continue }
+                    } else {
+                        g.barrier = .Some(line_id)
+                        return Place { free: false, ..place }
+                    }
+                }
+                let .Some(gap) = opening(mut g, line_id) else { return Place { free: false, ..place } }
+                if gap.top < place.ceiling || gap.bottom > place.floor { g.barrier = .Some(line_id) }
+                if gap.top < place.ceiling {
+                    place.ceiling = gap.top
+                    g.last_ceiling = gap.top
+                    g.lowest_ceiling = .Some(line_id)
+                    place.edge = .Some(line_id)
+                }
+                if gap.bottom > place.floor { place.step = .Some(line_id) }
+                place.floor = std.num.max(place.floor, gap.bottom)
+                g.last_floor = place.floor
+                place.lowest = std.num.min(place.lowest, gap.lowest)
+                if line.special != 0 {
+                    g.last_specials.push(line_id)
+                    // Maps for Boom have more in one place, and Boom has room for all.
+                    if g.level.boom { continue }
+                    // v1.9 has room for 8, and writes this number over other values for each further one. See "More
+                    // than 8 special lines in one test" in docs/behaviour/limits.md.
+                    let number = 29400216 + 62 * line_id.index.to_i32()
+                    let count = g.last_specials.len()
+                    match count {
+                        9 => box.top = number
+                        10 => box.bottom = number
+                        11 => box.left = number
+                        12 => box.right = number
+                        13 => g.hurts = true
+                        14 => g.blocked = false
+                        _ => if count > MOST_SPECIALS && !g.relaxed {
+                            g.refused = "an object touches more than $MOST_SPECIALS special lines"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    place
+}
+
+/// Whether a player who is already in a wall may move on by the rules of Boom: out of it, but not further in. This keeps
+/// them from being stuck where a teleport or a floor has put them.
+@overflow(wrap)
+priv fn lets_go(g: Game, id: MobjId, line: Line, x: i32, y: i32) -> bool {
+    let m: view Mobj = g.mobjs[id.index.to_u64()]
+    if !is_own_body(g, id) || !touches(g.level, line, box_around(m, m.x, m.y)) { return false }
+    line.back_sector is .Some(_) || math.multiply(x - m.x, line.dy) > math.multiply(y - m.y, line.dx)
+}
+
+/// Whether a player is already in the way of a ceiling that is too low, or of a step that is too high. Then Boom takes
+/// the move as done, so they do not slide, but they stay where they are.
+priv fn stays_stuck(g: Game, id: MobjId, place: Place) -> bool {
+    if !g.level.boom || !is_own_body(g, id) { return false }
+    let m: view Mobj = g.mobjs[id.index.to_u64()]
+    let box = box_around(m, m.x, m.y)
+    for id in [place.step, place.edge] {
+        if id is .Some(line) && !touches(g.level, g.level.lines[line.index.to_u64()], box) { return false }
+    }
+    true
+}
+
+/// Whether a player looks through the eyes of a body. The start of another player can stand in the map as a second one.
+priv fn is_own_body(g: Game, id: MobjId) -> bool {
+    g.mobjs[id.index.to_u64()].player is .Some(player) && g.players[player.to_u64()].mobj == .Some(id)
+}
+
+/// What an object would cover at a place.
+@overflow(wrap)
+priv fn box_around(m: Mobj, x: i32, y: i32) -> Bounds {
+    Bounds { top: y + m.radius, bottom: y - m.radius, left: x - m.radius, right: x + m.radius }
+}
+
+/// A walk through the objects of a block. The next one is looked up when the one before has been dealt with.
+priv struct Search {
+    priv first: Option<MobjId>
+    priv last: Option<MobjId> = .None
+    /// How many steps it may still take. A crusher adds blood on the way, which must not count.
+    priv left: u64
+}
+
+priv fn search_block(mut g: Game, column: i32, row: i32) -> Search {
+    let first: Option<MobjId> = .None
+    if block_number(mut g, column, row) is .Some(block) { first = g.level.blockmap.mobjs[block] }
+    Search { first, left: g.mobjs.len() + 1 }
+}
+
+/// Once a trace has changed the size of the blockmap, an object can follow itself.
+priv fn next_object(mut g: Game, mut s: Search) -> Option<MobjId> {
+    if s.left == 0 {
+        g.refused = "a trace has changed the map's blocks, and an object is in one of them twice"
+        return .None
+    }
+    s.left -= 1
+    s.last = if s.last is .Some(id) { g.mobjs[id.index.to_u64()].block_next } else { s.first }
+    s.last
+}
+
+/// Whether another object is in the way of an object at a place. An item there is picked up.
+priv fn blocks_way(mut g: Game, id: MobjId, other: MobjId, x: i32, y: i32) -> bool {
+    if !overlaps(g, id, other, x, y) { return false }
+    let at = other.index.to_u64()
+    let mover: view Flags = g.mobjs[id.index.to_u64()].flags
+    if mover.missile || mover.skull_fly {
+        let flags: view Flags = g.mobjs[at].flags
+        if !flags.solid && !flags.special && !flags.shootable { return false }
+        if mover.missile { return stops_missile(mut g, id, other) }
+        bash(mut g, id, other)
+        return true
+    }
+    if g.mobjs[at].has(TOUCHY) && mover.solid && g.mobjs[at].health > 0 && g.mobjs[at].kind != g.mobjs[id.index.to_u64()].kind {
+        damage_mobj(mut g, other, .None, .None, g.mobjs[at].health)
+        return true
+    }
+    // In maps for Boom, what is not solid itself passes.
+    let passes = g.level.boom && !mover.solid
+    if g.mobjs[at].flags.special && g.mobjs[id.index.to_u64()].flags.pickup { touch_item(mut g, other, id) }
+    g.mobjs[at].flags.solid && !passes
+}
+
+/// Whether an object at a place would overlap another one, at any height.
+@overflow(wrap)
+priv fn overlaps(g: Game, id: MobjId, other: MobjId, x: i32, y: i32) -> bool {
+    let m: view Mobj = g.mobjs[other.index.to_u64()]
+    let reach = m.radius + g.mobjs[id.index.to_u64()].radius
+    math.magnitude(m.x - x) < reach && math.magnitude(m.y - y) < reach
+}
+
+/// Whether a box and a line overlap by more than an edge.
+priv fn touches(l: Level, line: Line, box: Bounds) -> bool {
+    if box.right <= line.bounds.left || box.left >= line.bounds.right
+        || box.top <= line.bounds.bottom || box.bottom >= line.bounds.top {
+        return false
+    }
+    let vector = line_vector(l, line)
+    match line.slope {
+        .Flat | .Upright => true
+        .Rising => is_behind(vector, box.left, box.top) != is_behind(vector, box.right, box.bottom)
+        .Falling => is_behind(vector, box.right, box.top) != is_behind(vector, box.left, box.bottom)
+    }
+}
+
+/// Moves a player whose way is blocked up to the wall, then along it.
+@overflow(wrap)
+priv fn slide(mut g: Game, id: MobjId) {
+    let at = id.index.to_u64()
+    for _ in 0..2 {
+        let .Some((fraction, wall)) = nearest_wall(mut g, id) else { break }
+        let part = fraction - WALL_GAP
+        if part > 0 && !move_part(mut g, id, part) { break }
+        let rest = UNIT - fraction
+        if rest <= 0 { return }
+        let way = Vector {
+            x: g.mobjs[at].x
+            y: g.mobjs[at].y
+            dx: math.multiply(g.mobjs[at].momx, rest)
+            dy: math.multiply(g.mobjs[at].momy, rest)
+        }
+        let along = if rebound(g, g.mobjs[at], wall, way) is .Some(back) {
+            start_sound(mut g, .Oof, .Mobj(id))
+            back
+        } else { turn_along(g, wall, way) }
+        g.mobjs[at].momx = along.dx
+        g.mobjs[at].momy = along.dy
+        if g.mobjs[at].player is .Some(player) && g.players[player.to_u64()].mobj == .Some(id) {
+            hold_steps(mut g.level.steps[player.to_u64()], along.dx, along.dy)
+        }
+        if move_part(mut g, id, UNIT) { return }
+    }
+    let x = g.mobjs[at].x
+    let y = g.mobjs[at].y
+    if try_move(mut g, id, x, y + g.mobjs[at].momy).free { return }
+    let _ = try_move(mut g, id, x + g.mobjs[at].momx, y)
+}
+
+/// Moves an object by a part of its momentum, if it can.
+@overflow(wrap)
+priv fn move_part(mut g: Game, id: MobjId, part: i32) -> bool {
+    let m: view Mobj = g.mobjs[id.index.to_u64()]
+    let x = m.x + math.multiply(m.momx, part)
+    let y = m.y + math.multiply(m.momy, part)
+    try_move(mut g, id, x, y).free
+}
+
+/// The first wall that three corners of a player's box meet on their way, and the part before it.
+@overflow(wrap)
+priv fn nearest_wall(mut g: Game, id: MobjId) -> Option<(i32, LineId)> {
+    let m: view Mobj = g.mobjs[id.index.to_u64()]
+    let ahead_x = if m.momx > 0 { m.x + m.radius } else { m.x - m.radius }
+    let behind_x = if m.momx > 0 { m.x - m.radius } else { m.x + m.radius }
+    let ahead_y = if m.momy > 0 { m.y + m.radius } else { m.y - m.radius }
+    let behind_y = if m.momy > 0 { m.y - m.radius } else { m.y + m.radius }
+    let nearest: Option<(i32, LineId)> = .None
+    for (x, y) in [(ahead_x, ahead_y), (behind_x, ahead_y), (ahead_x, behind_y)] {
+        for hit in trace_hits(mut g, trace_between(g.level, x, y, x + m.momx, y + m.momy), false) {
+            let .Line(line) = hit.what else { continue }
+            if !is_wall(mut g, line, id) { continue }
+            if nearest is .Some((best, _)) && best <= hit.fraction { break }
+            nearest = .Some((hit.fraction, line))
+            break
+        }
+    }
+    nearest
+}
+
+/// Whether a line stops the slide of a player. The mark for impassable does not count here.
+@overflow(wrap)
+priv fn is_wall(mut g: Game, id: LineId, player: MobjId) -> bool {
+    let m: view Mobj = g.mobjs[player.index.to_u64()]
+    let line: view Line = g.level.lines[id.index.to_u64()]
+    if line.flags & TWO_SIDED == 0 { return !is_behind(line_vector(g.level, line), m.x, m.y) }
+    let .Some(gap) = opening(mut g, id) else { return true }
+    gap.top - gap.bottom < m.height || gap.top - m.z < m.height || gap.bottom - m.z > MOST_STEP
+}
+
+/// Where a player goes who slips on ice and hits a wall at more than 45 degrees: back, with half the speed.
+@overflow(wrap)
+priv fn rebound(g: Game, m: Mobj, id: LineId, way: Vector) -> Option<Vector> {
+    if !g.level.slides || math.distance(way.dx, way.dy) <= 4 * UNIT || m.z > m.floor { return .None }
+    let (friction, _) = ground_under(g.level, m)
+    if friction <= FRICTION { return .None }
+    let line: view Line = g.level.lines[id.index.to_u64()]
+    let x = math.magnitude(way.dx)
+    let y = math.magnitude(way.dy)
+    match line.slope {
+        .Flat => return if y > x { .Some(Vector { dx: way.dx / 2, dy: -way.dy / 2, ..way }) } else { .None }
+        .Upright => return if x > y { .Some(Vector { dx: -way.dx / 2, dy: way.dy / 2, ..way }) } else { .None }
+        .Rising | .Falling => {}
+    }
+    let wall = math.angle(0, 0, line.dx, line.dy)
+    if is_behind(line_vector(g.level, line), way.x, way.y) { wall += HALF_TURN }
+    let between = math.angle(0, 0, way.dx, way.dy) + 10 - wall
+    if between <= HALF_TURN / 4 || between >= HALF_TURN / 4 * 3 { return .None }
+    let length = math.distance(way.dx, way.dy) / 2
+    let angle = table_index(wall - between)
+    .Some(Vector { dx: math.multiply(length, math.cosine(angle)), dy: math.multiply(length, math.SINE[angle]), ..way })
+}
+
+/// The part of a move that goes along a line.
+@overflow(wrap)
+priv fn turn_along(g: Game, id: LineId, way: Vector) -> Vector {
+    let line: view Line = g.level.lines[id.index.to_u64()]
+    match line.slope {
+        .Flat => return Vector { dy: 0, ..way }
+        .Upright => return Vector { dx: 0, ..way }
+        .Rising | .Falling => {}
+    }
+    let wall = math.angle(0, 0, line.dx, line.dy)
+    if is_behind(line_vector(g.level, line), way.x, way.y) { wall += HALF_TURN }
+    let between = math.angle(0, 0, way.dx, way.dy) - wall
+    // Without this, a rounding error can turn a player around at once.
+    if g.level.boom { between += 10 }
+    if between > HALF_TURN { between += HALF_TURN }
+    let length = math.multiply(math.distance(way.dx, way.dy), math.cosine(table_index(between)))
+    Vector {
+        dx: math.multiply(length, math.cosine(table_index(wall)))
+        dy: math.multiply(length, math.SINE[table_index(wall)])
+        ..way
+    }
+}
+
+/// Moves an object by its vertical momentum, onto the floor and below the ceiling.
+/// Whether a lost soul that hits the floor in its charge flies up again. The Ultimate DOOM and Final DOOM do that.
+priv fn turns_at_the_floor(g: Game) -> bool { g.ultimate || g.final_doom }
+
+@overflow(wrap)
+priv fn move_up_or_down(mut g: Game, id: MobjId) {
+    let at = id.index.to_u64()
+    let floor = g.mobjs[at].floor
+    // In a map for Boom, a body without a player leaves the eyes of the player alone.
+    let has_eyes = g.mobjs[at].player is .Some(owner) && (!g.level.boom || g.players[owner.to_u64()].mobj == .Some(id))
+    if has_eyes && g.mobjs[at].player is .Some(player) && g.mobjs[at].z < floor {
+        // The body is up at once, but the eyes take some time.
+        let p = player.to_u64()
+        g.players[p].view_height -= floor - g.mobjs[at].z
+        g.players[p].delta_view_height = (VIEW_HEIGHT - g.players[p].view_height) >> 3
+    }
+
+    let speed = g.mobjs[at].momz
+    if speed != 0 && g.mobjs[at].has(BOUNCES) {
+        bounce_up_or_down(mut g, id)
+        return
+    }
+    g.mobjs[at].z += speed
+    float_to_target(mut g, id)
+    if g.mobjs[at].z <= floor {
+        if has_eyes && g.mobjs[at].player is .Some(player) && speed < -8 * GRAVITY {
+            g.players[player.to_u64()].delta_view_height = speed >> 3
+            start_sound(mut g, .Oof, .Mobj(id))
+        }
+        // A mistake in v1.9: a charge that falls has stopped by now, so only one that rises turns around.
+        let turned = g.mobjs[at].flags.skull_fly && turns_at_the_floor(g)
+        if turned { g.mobjs[at].momz = -speed }
+        if g.mobjs[at].momz < 0 { g.mobjs[at].momz = 0 }
+        if g.mobjs[at].flags.skull_fly && !turned { g.mobjs[at].momz = -g.mobjs[at].momz }
+        g.mobjs[at].z = floor
+        if speed < 0 && hits_hard(mut g, id) { return }
+        if g.mobjs[at].flags.missile && !g.mobjs[at].flags.no_clip {
+            explode(mut g, id)
+            return
+        }
+    } else if !g.mobjs[at].flags.no_gravity {
+        let pull = if g.mobjs[at].has(LOW_GRAVITY) { GRAVITY / 8 } else { GRAVITY }
+        g.mobjs[at].momz -= if speed == 0 { 2 * pull } else { pull }
+    }
+
+    if g.mobjs[at].z + g.mobjs[at].height > g.mobjs[at].ceiling {
+        if g.mobjs[at].momz > 0 { g.mobjs[at].momz = 0 }
+        if g.mobjs[at].flags.skull_fly { g.mobjs[at].momz = -g.mobjs[at].momz }
+        g.mobjs[at].z = g.mobjs[at].ceiling - g.mobjs[at].height
+        if g.mobjs[at].flags.missile && !g.mobjs[at].flags.no_clip { explode(mut g, id) }
+    }
+}
+
+/// What is left of a fall after a bounce: of something that floats and crosses ledges, that floats, and of all others.
+priv const SPRINGY: i32 = 55705
+priv const FLOATY: i32 = 45875
+priv const DULL: i32 = 29491
+
+/// The same for something that bounces, by the rules of MBF. Its mass pulls it down.
+@overflow(wrap)
+priv fn bounce_up_or_down(mut g: Game, id: MobjId) {
+    let at = id.index.to_u64()
+    let mass = g.tables.kind(g.mobjs[at].kind).mass
+    let speed = g.mobjs[at].momz
+    g.mobjs[at].z += speed
+    let top = g.mobjs[at].ceiling - g.mobjs[at].height
+    if g.mobjs[at].z <= g.mobjs[at].floor {
+        g.mobjs[at].z = g.mobjs[at].floor
+        if speed < 0 {
+            let flags: view Flags = g.mobjs[at].flags
+            let back = -speed
+            if !flags.no_gravity {
+                back = math.multiply(back, if flags.float { if flags.dropoff { SPRINGY } else { FLOATY } } else { DULL })
+                if back <= mass * (GRAVITY / 64) { back = 0 }
+            }
+            g.mobjs[at].momz = back
+            if hits_hard(mut g, id) { return }
+        }
+    } else if g.mobjs[at].z >= top {
+        g.mobjs[at].z = top
+        if speed > 0 {
+            if g.mobjs[at].flags.missile && g.level.sectors[g.mobjs[at].sector.index.to_u64()].ceiling_flat == g.level.sky {
+                remove_mobj(mut g, id)
+                return
+            }
+            g.mobjs[at].momz = -speed
+        }
+    } else if !g.mobjs[at].flags.no_gravity { g.mobjs[at].momz -= mass * (GRAVITY / 256) }
+}
+
+/// Lets a mine that has lain still die of a fall. Returns whether it was one.
+priv fn hits_hard(mut g: Game, id: MobjId) -> bool {
+    let m: view Mobj = g.mobjs[id.index.to_u64()]
+    if !m.has(TOUCHY) || !m.has(ARMED) || m.health <= 0 { return false }
+    damage_mobj(mut g, id, .None, .None, m.health)
+    true
+}
+
+/// Turns something back from a wall. If it can fall, it loses half of what it has across the wall.
+@overflow(wrap)
+priv fn bounce_off(mut g: Game, id: MobjId, wall: LineId) {
+    let at = id.index.to_u64()
+    if g.mobjs[at].flags.missile && g.lowest_ceiling is .Some(line) && is_sky_behind(g.level, line, g.mobjs[at].z) {
+        remove_mobj(mut g, id)
+        return
+    }
+    let line: view Line = g.level.lines[wall.index.to_u64()]
+    let (dx, dy) = ((line.dx >> 16).to_i64(), (line.dy >> 16).to_i64())
+    let length = dx * dx + dy * dy
+    if length == 0 { return }
+    let (momx, momy) = (g.mobjs[at].momx, g.mobjs[at].momy)
+    let along = dx * momx.to_i64() + dy * momy.to_i64()
+    let part = (along / length).to_i32()
+    let x = math.multiply(part, line.dx)
+    let y = math.multiply(part, line.dy)
+    momx = 2 * x - momx
+    momy = 2 * y - momy
+    if !g.mobjs[at].flags.no_gravity {
+        momx = (momx + x) / 2
+        momy = (momy + y) / 2
+    }
+    g.mobjs[at].momx = momx
+    g.mobjs[at].momy = momy
+}
+
+/// Lets a floating monster near its target rise or sink to it.
+@overflow(wrap)
+priv fn float_to_target(mut g: Game, id: MobjId) {
+    let at = id.index.to_u64()
+    let flags: view Flags = g.mobjs[at].flags
+    if !flags.float || flags.skull_fly || flags.in_float { return }
+    let .Some(target) = g.mobjs[at].target else { return }
+    let to = target.index.to_u64()
+    let away = distance_between(g.mobjs[at], g.mobjs[to])
+    let above = g.mobjs[to].z + (g.mobjs[at].height >> 1) - g.mobjs[at].z
+    if above < 0 && away < -3 * above {
+        g.mobjs[at].z -= FLOAT_SPEED
+    } else if above > 0 && away < 3 * above {
+        g.mobjs[at].z += FLOAT_SPEED
+    }
+}

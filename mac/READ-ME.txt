@@ -1,0 +1,55 @@
+BLOOD DOOM
+==========
+
+Move "Blood Doom" to your Applications folder and open it. It needs macOS 15 or newer.
+
+The first time, macOS warns that it cannot check the app, because it is not signed
+with a paid Apple account. To open it anyway:
+  1. Click "Done" in the warning. Do not move the app to the Trash.
+  2. Open System Settings > Privacy & Security and scroll down to "Security".
+  3. Click "Open Anyway" beside "Blood Doom", and confirm with your password.
+The button is only there for about an hour after you tried to open the app.
+You need to do this once.
+
+The game plays the first episode of DOOM, the free shareware game, which is included.
+If you have the WAD file of DOOM or DOOM II, add it like this:
+
+YOUR OWN GAMES AND LEVELS (.wad)
+  Drag the file onto the game window. It plays right away, and the game keeps a copy.
+  Or press Esc, choose "Change Game", then "Open WADs folder", and put the file there.
+  "Change Game" lists everything in that folder.
+
+MODS
+  Drag the file onto the game window. The game keeps a copy and turns it on.
+  Or press Esc, choose "Mods", then "Open mods folder", and put the file there.
+  "Mods" has a tick for each one, to turn it on or off.
+
+  To see the monsters as solid 3D models, download "Voxel Doom II" by Cheello from
+  https://www.moddb.com/mods/voxel-doom-ii/addons/voxel-doom-ii-with-parallax-textures
+  and add it as a mod. It does not matter if Safari has unpacked the file.
+
+If the game fills the screen, Option+Return makes it a window to drag files onto.
+
+  W A S D       move                 Esc            menu
+  Mouse         look                 Tab            map
+  Left click    fire                 fn+F2, fn+F3   save, load
+  Space         open doors           Caps Lock      always run
+  Hold Q        weapon wheel         Option+Return  full screen or window
+  L             modern lighting on or off
+  Hold R        rewind, then E to resume there or Escape to cancel
+
+"Race a Ghost" in the main menu runs a level against your own best time, or against the run of
+a friend: drag their .lmp file onto the game window.
+
+A controller works as soon as it is connected.
+
+Your saves, settings, WADs and mods are in your Library, under Application Support > Blood Doom.
+To update, replace the app. They stay as they are.
+
+Blood Doom is built on Boom by Patrik Votocek: https://github.com/Vrtak-CZ/boom
+The free episode is the shareware version of DOOM, (c) id Software, included unchanged. You may
+copy it and give it away, but not sell or change it: see DOOM-shareware.txt with the licences.
+All credits and licences are inside the app: right-click it, "Show Package Contents", then
+Contents > Resources.
+DOOM is a trademark of id Software LLC. This fan project is not connected with id Software,
+Bethesda or ZeniMax.

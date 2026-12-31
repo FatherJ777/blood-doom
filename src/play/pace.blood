@@ -1,0 +1,45 @@
+namespace play
+
+// The rules are those of "Options" in docs/behaviour/level-start.md.
+
+/// What fast monsters change when a game starts. In v1.9 it outlives the game.
+@derive(Copy)
+pub struct Pace {
+    /// The lengths of the states in which `3002` and `58` walk or are hurt, and of those in which they attack.
+    pub walk: i32 = 2
+    pub attack: i32 = 8
+    /// Whether the missiles of monsters fly at 20 units.
+    pub missiles: bool = false
+    /// The skill of the last game that started.
+    pub skill: i32 = 0
+}
+
+/// Starts another game, `fast` with the option of that name. Lengths of 0 stay for good.
+pub fn Pace.start(mut p: Pace, skill: i32, fast: bool) {
+    if fast || skill == 5 && p.skill != 5 {
+        p.walk /= 2
+        p.attack /= 2
+        p.missiles = true
+    } else if skill != 5 && p.skill == 5 {
+        p.walk *= 2
+        p.attack *= 2
+        p.missiles = false
+    }
+    p.skill = skill
+}
+
+/// The length of a state.
+pub fn state_tics(g: Game, state: StateId) -> i32 {
+    let at = state.index()
+    let own = g.tables.state(state).tics
+    if at < StateId.SargRun1.index() || at > StateId.SargPain2.index() || !g.tables.state_more.is_empty() {
+        // For newer mods each state says whether it goes faster.
+        let is_faster = g.pace.missiles && !g.tables.state_more.is_empty() && g.tables.state_more[at].fast
+        return if is_faster && own > 1 { own / 2 } else { own }
+    }
+    let attacks = at >= StateId.SargAtk1.index() && at <= StateId.SargAtk3.index()
+    if g.tables.states.is_empty() { return if attacks { g.pace.attack } else { g.pace.walk } }
+    // A mod can give each of them another length, which changes as much as the usual one.
+    let (usual, now): (i32, i32) = if attacks { (8, g.pace.attack) } else { (2, g.pace.walk) }
+    if now == usual || own <= 0 { own } else if now < usual { if now == 0 { 0 } else { own / (usual / now) } } else { own * std.num.min(now / usual, 1000) }
+}

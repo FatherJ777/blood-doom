@@ -1,0 +1,248 @@
+namespace zip
+
+// Reads files out of a ZIP file, which is also what a PK3 file is. Only what such packs use: stored and deflated files,
+// without a password, and up to 4 GB.
+
+priv const END_SIZE: u64 = 22
+priv const ENTRY_SIZE: u64 = 46
+priv const LOCAL_SIZE: u64 = 30
+/// A comment at the end can be this long.
+priv const MOST_COMMENT: u64 = 65535
+/// No file that comes out may be larger, whatever the directory says.
+pub const LARGEST: u64 = 512 << 20
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotZip
+    Broken
+    /// Packed in another way, or with a password.
+    Unsupported
+    TooLarge
+}
+
+pub struct Entry {
+    /// With `/` between folders.
+    pub name: str
+    priv method: u16
+    priv locked: bool
+    priv packed: u64
+    pub size: u64
+    priv start: u64
+}
+
+/// The files in it. Folders are not listed.
+pub fn entries(data: [u8]) -> Vec<Entry> fails { Error } {
+    if data.len() < END_SIZE { fail .NotZip }
+    let least = if data.len() > END_SIZE + MOST_COMMENT { data.len() - END_SIZE - MOST_COMMENT } else { 0 }
+    let end = data.len() - END_SIZE
+    while std.bytes.load_u32_le(data, end) != 0x06054b50 {
+        if end == least { fail .NotZip }
+        end -= 1
+    }
+    let count = std.bytes.load_u16_le(data, end + 10).to_u64()
+    let at = std.bytes.load_u32_le(data, end + 16).to_u64()
+    let out: Vec<Entry> = []
+    for _ in 0..count {
+        if at + ENTRY_SIZE > data.len() || std.bytes.load_u32_le(data, at) != 0x02014b50 { fail .Broken }
+        let length = std.bytes.load_u16_le(data, at + 28).to_u64()
+        let after = at + ENTRY_SIZE + length
+        if after > data.len() { fail .Broken }
+        // A name in another alphabet is none that anything here looks for.
+        let name = std.text.from_utf8_slice(data[at + ENTRY_SIZE..after]) catch { _ => "?" }
+        name = name.replace("\\", "/")
+        if !name.ends_with("/") {
+            out.push(Entry {
+                name
+                method: std.bytes.load_u16_le(data, at + 10)
+                locked: std.bytes.load_u16_le(data, at + 8) & 1 != 0
+                packed: std.bytes.load_u32_le(data, at + 20).to_u64()
+                size: std.bytes.load_u32_le(data, at + 24).to_u64()
+                start: std.bytes.load_u32_le(data, at + 42).to_u64()
+            })
+        }
+        at = after + std.bytes.load_u16_le(data, at + 30).to_u64() + std.bytes.load_u16_le(data, at + 32).to_u64()
+    }
+    out
+}
+
+/// The bytes of a file.
+pub fn read(data: [u8], entry: Entry) -> Vec<u8> fails { Error } {
+    if entry.locked { fail .Unsupported }
+    if entry.size > LARGEST { fail .TooLarge }
+    if entry.start + LOCAL_SIZE > data.len() || std.bytes.load_u32_le(data, entry.start) != 0x04034b50 { fail .Broken }
+    // The extra bytes here can differ from those in the directory.
+    let start = entry.start + LOCAL_SIZE + std.bytes.load_u16_le(data, entry.start + 26).to_u64()
+        + std.bytes.load_u16_le(data, entry.start + 28).to_u64()
+    if start + entry.packed > data.len() { fail .Broken }
+    let packed = data[start..start + entry.packed]
+    match entry.method {
+        0 => {
+            if entry.packed != entry.size { fail .Broken }
+            packed.to_vec()
+        }
+        8 => inflate(packed, entry.size)?
+        _ => fail .Unsupported
+    }
+}
+
+/// Extra bits and the least value of each code for a length, then for a distance.
+priv const LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const LENGTHS: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const FAR_BITS: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const FAR: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145
+    8193, 12289, 16385, 24577
+]
+/// The order in which the lengths of the codes for lengths come.
+priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+/// The longest code, in bits.
+priv const LONGEST: u64 = 15
+
+priv struct Bits {
+    priv at: u64 = 0
+    /// The next ones, the lowest first, and how many.
+    priv held: u64 = 0
+    priv count: u64 = 0
+}
+
+/// Makes sure that there are at least 48 bits. After the end come zeros, and `Bits.over` tells.
+@inline
+priv fn Bits.fill(mut b: Bits, data: [u8]) {
+    while b.count <= 56 {
+        if b.at < data.len() { b.held |= data[b.at].to_u64() << b.count }
+        b.at += 1
+        b.count += 8
+    }
+}
+
+/// Takes up to 16 bits.
+@inline
+priv fn Bits.take(mut b: Bits, data: [u8], count: u64) -> u64 {
+    if b.count < count { b.fill(data) }
+    let out = b.held & ((1u64 << count) - 1)
+    b.held >>= count
+    b.count -= count
+    out
+}
+
+/// Whether more was taken than there is.
+priv fn Bits.over(b: Bits, data: [u8]) -> bool { b.at > data.len() + b.count / 8 }
+
+/// For each next 15 bits the symbol times 16 and the length of its code, or 0 for none.
+priv fn table(lengths: [u8]) -> Vec<u16> fails { Error } {
+    let counts: [u32; 16] = [0; 16]
+    for length in lengths { counts[length.to_u64()] += 1 }
+    counts[0] = 0
+    let next: [u32; 16] = [0; 16]
+    let code: u32 = 0
+    for length in 1u64..=LONGEST {
+        code = (code + counts[length - 1]) << 1
+        next[length] = code
+        if code + counts[length] > 1u32 << length.to_u32() { fail .Broken }
+    }
+    let out: Vec<u16> = Vec.filled(1u64 << LONGEST, 0u16)
+    for symbol in 0..lengths.len() {
+        let length = lengths[symbol].to_u64()
+        if length == 0 { continue }
+        let turned: u64 = 0
+        for bit in 0..length { turned |= (next[length].to_u64() >> bit & 1) << (length - 1 - bit) }
+        next[length] += 1
+        while turned < out.len() {
+            out[turned] = (symbol << 4 | length).to_u16()
+            turned += 1u64 << length
+        }
+    }
+    out
+}
+
+@inline
+priv fn Bits.symbol(mut b: Bits, data: [u8], codes: Vec<u16>) -> u64 fails { Error } {
+    if b.count < LONGEST { b.fill(data) }
+    let found = codes[b.held & 0x7fff].to_u64()
+    if found == 0 { fail .Broken }
+    b.held >>= found & 15
+    b.count -= found & 15
+    found >> 4
+}
+
+/// Unpacks deflated data that has `size` bytes in the end.
+pub fn inflate(data: [u8], size: u64) -> Vec<u8> fails { Error } {
+    let out = inflate_most(data, size)?
+    if out.len() != size { fail .Broken }
+    out
+}
+
+/// Unpacks deflated data that has at most `size` bytes in the end.
+pub fn inflate_most(data: [u8], size: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let b = Bits {}
+    loop {
+        let last = b.take(data, 1) == 1
+        match b.take(data, 2) {
+            0 => {
+                let _ = b.take(data, b.count & 7)
+                let count = b.take(data, 16)
+                if b.take(data, 16) ^ 0xffff != count { fail .Broken }
+                for _ in 0..count { out.push(b.take(data, 8).to_u8()) }
+                if b.over(data) || out.len() > size { fail .Broken }
+            }
+            1 => {
+                let lengths: Vec<u8> = []
+                for i in 0u64..288 { lengths.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+                unpack(data, size, mut b, table(lengths)?, table(Vec.filled(30, 5u8))?, mut out)?
+            }
+            2 => {
+                let count = b.take(data, 5) + 257
+                let far_count = b.take(data, 5) + 1
+                let given = b.take(data, 4) + 4
+                let first: Vec<u8> = Vec.filled(19, 0u8)
+                for i in 0..given { first[ORDER[i].to_u64()] = b.take(data, 3).to_u8() }
+                let codes = table(first)?
+                let lengths: Vec<u8> = []
+                while lengths.len() < count + far_count {
+                    let symbol = b.symbol(data, codes)?
+                    if symbol < 16 {
+                        lengths.push(symbol.to_u8())
+                        continue
+                    }
+                    if symbol == 16 && lengths.is_empty() { fail .Broken }
+                    let value: u8 = if symbol == 16 { lengths[lengths.len() - 1] } else { 0 }
+                    let times = if symbol == 16 { 3 + b.take(data, 2) } else if symbol == 17 { 3 + b.take(data, 3) } else { 11 + b.take(data, 7) }
+                    for _ in 0..times { lengths.push(value) }
+                }
+                if lengths.len() > count + far_count { fail .Broken }
+                unpack(data, size, mut b, table(lengths[..count])?, table(lengths[count..])?, mut out)?
+            }
+            _ => fail .Broken
+        }
+        if last { break }
+    }
+    out
+}
+
+/// Unpacks one block with these codes.
+priv fn unpack(data: [u8], size: u64, mut b: Bits, codes: Vec<u16>, far_codes: Vec<u16>, mut out: Vec<u8>) fails { Error } {
+    loop {
+        let symbol = b.symbol(data, codes)?
+        if symbol < 256 {
+            if out.len() >= size { fail .Broken }
+            out.push(symbol.to_u8())
+            continue
+        }
+        if symbol == 256 {
+            if b.over(data) { fail .Broken }
+            return
+        }
+        if symbol > 285 { fail .Broken }
+        let count = LENGTHS[symbol - 257].to_u64() + b.take(data, LENGTH_BITS[symbol - 257].to_u64())
+        let kind = b.symbol(data, far_codes)?
+        if kind > 29 { fail .Broken }
+        let far = FAR[kind].to_u64() + b.take(data, FAR_BITS[kind].to_u64())
+        if far > out.len() || out.len() + count > size { fail .Broken }
+        let from = out.len() - far
+        for i in 0..count {
+            let byte = out[from + i]
+            out.push(byte)
+        }
+    }
+}

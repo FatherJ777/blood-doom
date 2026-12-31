@@ -1,0 +1,236 @@
+namespace boom
+
+/// The bytes of a WAD file with these lumps.
+priv fn file_of(kind: str, lumps: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    for (name, lump) in lumps {
+        list.push_u32_le(12 + data.len().to_u32())
+        list.push_u32_le(lump.len().to_u32())
+        list.push_bytes(wad.lump_name(std.bytes.of_str(name)))
+        data.push_bytes(lump)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(kind)
+    out.push_u32_le(lumps.len().to_u32())
+    out.push_u32_le(12 + data.len().to_u32())
+    out.push_bytes(data)
+    out.push_bytes(list)
+    out.into_vec()
+}
+
+priv fn add_on(names: Vec<str>) -> Vec<u8> { file_of("PWAD", [(name.clone(), []) for name in names]) }
+
+/// A game with some lumps besides those that all have.
+priv fn game(names: Vec<str>) -> Vec<u8> {
+    let all = GAME_LUMPS.to_vec()
+    for name in names { all.push(name.clone()) }
+    file_of("IWAD", [(name.clone(), []) for name in all])
+}
+
+/// One line with a special, as in LINEDEFS.
+priv fn line(special: u8) -> Vec<u8> { [0, 0, 0, 0, 0, 0, special, 0, 0, 0, 0, 0, 0, 0] }
+
+test "a file is known by its lumps" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a.wad", game(["MAP01"]))?
+        std.sys.Fs.write("b.wad", game(["E1M1", "E3M1", "E4M1"]))?
+        std.sys.Fs.write("c.wad", game(["MAP01", "REDTNT2", "CAMO1", "FREEDOOM"]))?
+        std.sys.Fs.write("d.wad", game(["MAP01", "REDTNT2"]))?
+        std.sys.Fs.write("e.wad", game(["E1M1"]))?
+        std.sys.Fs.write("f.wad", add_on(["MAP07"]))?
+        std.sys.Fs.write("g.wad", add_on(["MAP01", "TEXTMAP"]))?
+        std.sys.Fs.write("h.wad", file_of("PWAD", [("E1M1", []), ("LINEDEFS", line(200)), ("E1M2", []), ("LINEDEFS", [0, 0, 0, 0, 0, 0, 2, 8, 0, 0, 0, 0, 0, 0])]))?
+        std.sys.Fs.write("i.wad", file_of("PWAD", [("E1M1", []), ("LINEDEFS", line(141))]))?
+        std.sys.Fs.write("j.wad", game(["MAP01", "M_HTIC"]))?
+        std.sys.Fs.write("k.wad", [1, 2, 3])?
+        // Extras for other engines do no harm beside levels with a patch for this one, as in Eviternity.
+        std.sys.Fs.write("l.wad", add_on(["MAP01", "DEHACKED", "DECORATE", "ZSCRIPT"]))?
+        std.sys.Fs.write("m.wad", add_on(["MAP01", "DECORATE"]))?
+        std.sys.Fs.write("n.wad", add_on(["DEHACKED", "ZSCRIPT"]))?
+        assert [look_at("$name.wad").trouble for name in ["l", "m", "n"]] == [Trouble.Patch, .OtherEngine, .OtherEngine]
+        let names: Vec<str> = [look_at("$name.wad").name.clone() for name in ["a", "b", "c", "d", "e", "f"]]
+        assert names == ["DOOM II", "The Ultimate DOOM", "Freedoom: Phase 2", "TNT: Evilution", "DOOM Shareware", "f"]
+        assert look_at("e.wad").closed && !look_at("b.wad").closed
+        assert !look_at("f.wad").game && look_at("f.wad").family == .Maps
+        let troubles = [look_at("$name.wad").trouble for name in ["a", "g", "h", "i", "j", "k", "missing"]]
+        assert troubles == [Trouble.None, .OtherFormat, .NewerLines, .None, .OtherGame, .NoWad, .NoWad]
+        assert look_at("x.zip").trouble == .Packed && look_at("X.PK3").trouble == .OtherEngine
+    }
+}
+
+test "an add-on goes with the best game of its kind" {
+    let two = Found { path: "2", name: "DOOM II", game: true, rank: 0, family: .Maps }
+    let phase = Found { path: "p", name: "Freedoom: Phase 2", game: true, rank: 13, family: .Maps }
+    let one = Found { path: "1", name: "DOOM", game: true, rank: 2, family: .Episodes }
+    let part = Found { path: "s", name: "DOOM Shareware", game: true, rank: 12, family: .Episodes, closed: true }
+    let maps = Found { path: "m", name: "m", family: .Maps }
+    let episode = Found { path: "e", name: "e", family: .Episodes }
+    let looks = Found { path: "l", name: "l" }
+    assert choice_of([phase.clone(), two.clone(), maps.clone()], 2, "p") == .Some(Choice { iwad: "2", files: ["m"] })
+    assert choice_of([phase.clone(), maps], 1, "") == .Some(Choice { iwad: "p", files: ["m"] })
+    // It keeps the game that plays.
+    assert choice_of([phase.clone(), two.clone(), looks], 2, "p") == .Some(Choice { iwad: "p", files: ["l"] })
+    assert choice_of([two.clone(), part.clone(), episode.clone()], 2, "2") == .None
+    assert choice_of([two.clone(), one, episode.clone()], 2, "2") == .Some(Choice { iwad: "1", files: ["e"] })
+    assert choice_of([two.clone()], 0, "") == .Some(Choice { iwad: "2" }) && choice_of([two.clone()], 1, "") == .None
+    let rows = game_rows([two.clone(), part.clone(), episode.clone()], Choice { iwad: "2" })
+    assert rows[0].plays && rows[0].can && !rows[2].can && rows[2].value == "Needs full DOOM"
+}
+
+test "what somebody drops on the program tells what plays" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a.wad", game(["MAP01"]))?
+        std.sys.Fs.write("f.wad", add_on(["MAP07"]))?
+        std.sys.Fs.write("e.wad", add_on(["E1M1"]))?
+        let all: Vec<Found> = [look_at("a.wad")]
+        assert dropped_choice(all, ["f.wad"])? == Choice { iwad: "a.wad", files: ["f.wad"] }
+        assert dropped_choice([], ["f.wad", "a.wad"])? == Choice { iwad: "a.wad", files: ["f.wad"] }
+        assert (try dropped_choice(all, ["e.wad"])) is .Err(_)
+        assert (try dropped_choice(all, ["nothing.txt"])) is .Err(_)
+        // The files of the last choice have to be there.
+        keep_choice(Library { home: "", shipped: "" }, Choice { iwad: "a.wad", files: ["f.wad"] })
+        assert last_choice(Library { home: "", shipped: "" }) == .Some(Choice { iwad: "a.wad", files: ["f.wad"] })
+        std.sys.Fs.remove("f.wad")?
+        assert last_choice(Library { home: "", shipped: "" }) == .None
+    }
+}
+
+test "Steam names its folders in a list" {
+    let list = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n"
+    assert steam_libraries(list) == ["C:/Program Files (x86)/Steam"]
+}
+
+test "the reason for a stop has no tic" {
+    assert reason("title: tic 22: MAP01: no start") == "MAP01: no start"
+    assert reason("MAP01: no start") == "MAP01: no start"
+}
+
+test "the engine that a file asks for decides whether it plays" {
+    provide { std.sys.MemFs } {
+        for (name, trouble) in [("doom1.9", Trouble.None), ("ID24", .NewerRules), ("mbf21", .None), ("limitremoving", .None)] {
+            let conf = std.bytes.of_str("{ \"type\": \"gameconf\", \"data\": { \"executable\" : \"$name\", \"iwad\": \"doom2.wad\" } }")
+            std.sys.Fs.write("a.wad", file_of("PWAD", [("GAMECONF", conf), ("MAP01", [])]))?
+            assert look_at("a.wad").trouble == trouble && !is_hopeless(trouble)
+        }
+    }
+    assert engine_of("no JSON") == "" && engine_of("{\"executable\": null, \"x\": 1}") == ""
+}
+
+test "files without maps are mods, and not on the page with the games" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("other")?
+        std.sys.Fs.make_dir_all("wads")?
+        std.sys.Fs.write("other/doom2.wad", game(["MAP01"]))?
+        std.sys.Fs.write("other/nerve.wad", add_on(["MAP01"]))?
+        std.sys.Fs.write("other/id1-tex.wad", add_on(["WALL"]))?
+        std.sys.Fs.write("other/looks.wad", add_on(["WALL"]))?
+        std.sys.Fs.write("wads/extras.wad", add_on(["WALL"]))?
+        std.sys.Fs.write("wads/faces.wad", add_on(["STFST01"]))?
+        let names: Vec<str> = [found.name.clone() for found in find_games("", "", Choice { iwad: "other/doom2.wad" })]
+        assert names == ["DOOM II", "nerve"]
+    }
+}
+
+test "the Windows download has its folder for WAD files beside that of the program" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("top/game")?
+        assert wads_folder("top/game/") == "top/game/wads"
+        std.sys.Fs.make_dir_all("top/wads/more")?
+        std.sys.Fs.write("top/wads/more/doom2.wad", game(["MAP01"]))?
+        assert wads_folder("top/game/") == "top/game/../wads"
+        let names: Vec<str> = [found.name.clone() for found in find_games("top/game/", "top/game/", Choice {})]
+        assert names == ["DOOM II"]
+        // The start file of horde mode puts that on the page. Another name after the first words is fine.
+        for (file, there) in [("Play Doom.exe", false), ("Play Horde Mode.txt", false), ("Play Horde Mode (needs Doom II).exe", true), ("Play Horde Mode.exe", true)] {
+            std.sys.Fs.write("top/$file", [1])?
+            let all = find_games("top/game/", "top/game/", Choice {})
+            assert all.any({ found => found.horde }) == there && has_horde("top/game/") == there
+            std.sys.Fs.remove("top/$file")?
+        }
+        // So does a note in the folder of the program, without another start file.
+        std.sys.Fs.write("top/game/horde-mode.txt", [1])?
+        assert find_games("top/game/", "top/game/", Choice {}).any({ found => found.horde })
+        // One in the folder of the program still counts first.
+        std.sys.Fs.make_dir_all("top/game/wads")?
+        assert wads_folder("top/game/") == "top/game/wads"
+    }
+}
+
+test "an app and an AppImage keep things in a folder of the person" {
+    let app = "/Applications/Blood Doom.app/Contents/MacOS/blood-doom"
+    assert shipped_folder(app) == "/Applications/Blood Doom.app/Contents/Resources/"
+    assert shipped_folder("/games/boom") == "/games/" && shipped_folder("") == ""
+    assert is_installed(app, "") && is_installed("/usr/bin/boom", "")
+    assert is_installed("/tmp/.mount_Blood1/usr/bin/boom", "/tmp/.mount_Blood1")
+    // The folder of another AppImage says nothing about a program outside of it.
+    assert !is_installed("/games/boom", "/tmp/.mount_Other") && !is_installed("C:\\Games\\boom.exe", "")
+}
+
+test "the game that comes with an app is found again wherever the app is" {
+    provide { std.sys.MemFs } {
+        for folder in ["home", "one", "two"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write("one/doom1.wad", game(["E1M1"]))?
+        keep_choice(Library { home: "home/", shipped: "one/" }, Choice { iwad: "one/doom1.wad" })
+        std.sys.Fs.write("two/doom1.wad", game(["E1M1"]))?
+        std.sys.Fs.remove("one/doom1.wad")?
+        assert last_choice(Library { home: "home/", shipped: "two/" }) == .Some(Choice { iwad: "two/doom1.wad" })
+        assert last_choice(Library { home: "home/", shipped: "three/" }) == .None
+    }
+}
+
+test "horde mode is chosen like a game, and needs DOOM II" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        std.sys.Fs.write("doom1.wad", game(["E1M1"]))?
+        let library = Library { home: "", shipped: "" }
+        let shareware = Choice { iwad: "doom1.wad" }
+        // Without its start file only somebody who is in it sees it.
+        let playing = Choice { iwad: "doom1.wad", horde: true }
+        assert find_games("", "", shareware).len() == 1
+        let all = find_games("", "", playing)
+        let rows = game_rows(all, shareware)
+        assert rows[1].label == "Horde Mode" && !rows[1].can && rows[1].value == "Needs DOOM II"
+        assert choice_of(all, 1, "doom1.wad") == .None
+        assert (try first_choice(mut library, Options { horde: true })) is .Err(_)
+        std.sys.Fs.write("doom2.wad", game(["MAP01"]))?
+        let more = find_games("", "", playing)
+        let horde = Choice { iwad: "doom2.wad", horde: true }
+        assert [found.name.clone() for found in more] == ["DOOM II", "DOOM Shareware", "Horde Mode"]
+        assert choice_of(more, 2, "doom1.wad") == .Some(horde.clone())
+        // While it plays, the row of DOOM II leads out of it.
+        let now = game_rows(more, horde)
+        assert !now[0].plays && now[0].can && now[2].plays
+        assert choice_of(more, 0, "doom2.wad") == .Some(Choice { iwad: "doom2.wad" })
+        // It is remembered like a game. Its start file opens it whatever was played last, and forgets nothing.
+        keep_choice(library, horde)
+        assert first_choice(mut library, Options {})? == horde
+        keep_choice(library, shareware)
+        assert first_choice(mut library, Options { horde: true })? == horde
+        assert first_choice(mut library, Options {})? == shareware
+    }
+}
+
+test "a dropped folder counts as the files in it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("down/pack/more")?
+        std.sys.Fs.make_dir_all("down/empty")?
+        std.sys.Fs.write("down/pack/more/a.pk3", [1])?
+        std.sys.Fs.write("down/pack/read.txt", [1])?
+        assert dropped_files(["x.wad", "down/pack"])? == ["x.wad", "down/pack/more/a.pk3"]
+        assert (try dropped_files(["down/empty"])) is .Err(_)
+    }
+}
+
+test "an installed program keeps a dropped WAD file in its folder" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        for folder in ["home/wads", "down"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write("home/wads/doom2.wad", game(["MAP01"]))?
+        std.sys.Fs.write("down/map.wad", add_on(["MAP01"]))?
+        let library = Library { home: "home/", shipped: "" }
+        assert drop_on(mut library, Choice {}, ["down/map.wad"])? == Choice { iwad: "home/wads/doom2.wad", files: ["down/map.wad"] }
+        library.keeps = true
+        assert drop_on(mut library, Choice {}, ["down/map.wad"])? == Choice { iwad: "home/wads/doom2.wad", files: ["home/wads/map.wad"] }
+        // The same one again is already there.
+        assert drop_on(mut library, Choice {}, ["home/wads/map.wad"])? == Choice { iwad: "home/wads/doom2.wad", files: ["home/wads/map.wad"] }
+    }
+}

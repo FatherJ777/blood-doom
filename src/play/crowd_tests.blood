@@ -1,0 +1,71 @@
+namespace play
+
+test "the slot of something gone is used again only in a crowd, and not while somebody points at it" {
+    let g = new_game([thing(1), thing(3004)])?
+    let gone = spawn_mobj(mut g, 0, 0, .Clip)
+    remove_mobj(mut g, gone)
+    // Nobody looks for free slots in the game itself.
+    assert spawn_mobj(mut g, 0, 0, .Clip) != gone
+
+    g.crowd.on = true
+    g.last_tested = MobjId { index: 0 }
+    g.players[0].attacker = .Some(gone)
+    find_spare(mut g)
+    find_spare(mut g)
+    assert !g.crowd.spare.contains(gone)
+    g.players[0].attacker = .None
+    // The order of the tic holds it until that has passed it.
+    find_spare(mut g)
+    find_spare(mut g)
+    assert !g.crowd.spare.contains(gone)
+    g.order.clear()
+    find_spare(mut g)
+    find_spare(mut g)
+    assert g.crowd.spare.contains(gone)
+    // It is taken by the next object.
+    g.crowd.spare = [gone]
+    assert spawn_mobj(mut g, 0, 0, .Clip) == gone
+}
+
+test "a tougher crowd has more health, also those that are there, new and raised ones" {
+    let g = Game { skill: 4 }
+    start(mut g, [thing(1), [100, 100, 0, 3002, 7]], 0)?
+    let usual = g.tables.kind(.Sergeant).health
+    g.crowd.on = true
+    g.mobjs[1].health = usual - 50
+    harden_crowd(mut g, 2000, 100)
+    assert g.mobjs[1].health == 2 * (usual - 50) && g.mobjs[0].health == 100
+    harden_crowd(mut g, 3000, 104)
+    assert g.mobjs[1].health == 3 * (usual - 50)
+    let new = spawn_mobj(mut g, 40 * UNIT, 100 * UNIT, .Sergeant).index.to_u64()
+    assert g.mobjs[new].health == 3 * usual
+    // What is no monster stays as it is.
+    let barrel = spawn_mobj(mut g, 40 * UNIT, 40 * UNIT, .Barrel).index.to_u64()
+    assert g.mobjs[barrel].health == g.tables.kind(.Barrel).health
+    g.mobjs[new].health = 0
+    bring_back(mut g, OTHER_BODY, MobjId { index: new.to_u32() }, g.mobjs[1].state, .None)
+    assert g.mobjs[new].health == 3 * usual
+    // However long it goes on, nothing overflows.
+    for tough in [500_000i64, 500_000_000, 500_000_000] { harden_crowd(mut g, tough, 200) }
+    assert g.mobjs[1].health > 0 && g.mobjs[1].health.to_i64() <= MOST_HEALTH
+}
+
+test "monsters in haste are as much faster as they should be, and never stop" {
+    let g = Game { skill: 4 }
+    start(mut g, [thing(1), [100, 100, 0, 3002, 7]], 0)?
+    for haste in [104i32, 120, 150, 200] {
+        g.crowd.haste = haste
+        for length in [2i32, 3, 6, 12] {
+            let sum: i64 = 0
+            for i in 0i32..4000 {
+                g.level.time = i
+                let tics = hurried(g, OTHER_BODY, length)
+                assert tics >= 1 && tics <= length
+                sum += tics.to_i64()
+            }
+            let wanted = 4000 * length.to_i64() * 100 / haste.to_i64()
+            assert (sum - wanted).abs() * 100 <= wanted * 2
+        }
+        assert hurried(g, OTHER_BODY, -1) == -1 && hurried(g, OTHER_BODY, 0) == 0 && hurried(g, OTHER_BODY, 1) == 1
+    }
+}

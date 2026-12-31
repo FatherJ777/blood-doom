@@ -1,0 +1,345 @@
+namespace ui
+
+// The pages of text in the menus, with the options that v1.9 does not have. Only a window shows them.
+//
+// A new option takes a line in `Extra` and one in `EXTRAS` here, and the same place at the end of `Setting` and
+// `NUMBERS` in settings.blood. It shows once `Menu.text_items` puts it on a page, and `Menu.extra` tells its value.
+
+/// The options, in the order of the last settings.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Extra {
+    Sprint
+    Fov
+    Crosshair
+    Stats
+    Autosave
+    StickSpeed
+    Vibration
+    ColourHelp
+    Flashes
+    TextSize
+    HudSize
+    SlowWheel
+    MusicStyle
+    EffectsStyle
+    Echo
+    Headphones
+    VariedPitch
+    Together
+    MouseWalks
+    Windowed
+    HudPlace
+    FrameRate
+    ShowRate
+    Lighting
+    Thinking
+    Counter
+    StartWave
+    Rewind
+    Voxels
+    Shared
+    Card
+    TriggerFeel
+}
+
+/// What the menus say about an option.
+priv struct Choice {
+    priv label: str
+    /// What it is good for, on one line.
+    priv hint: str
+    /// The names of the values from 0 on, or empty for numbers.
+    priv names: str = ""
+    priv least: i32 = 0
+    priv most: i32 = 0
+    priv step: i32 = 1
+}
+
+/// The rule by which all monsters think at the same time. Horde mode has its own, under the same name.
+priv const SHARED_LABEL: str = "Shared thinking"
+
+priv const EXTRAS: [Choice; 32] = [
+    Choice { label: "Always sprint", hint: "SPRINT WITHOUT HOLDING THE KEY.", names: "Off|On" }
+    Choice { label: "Field of view", hint: "HIGHER SHOWS MORE AT THE SIDES.", least: 70, most: 120, step: 5 }
+    Choice { label: "Crosshair", hint: "MARKS THE MIDDLE OF THE VIEW.", names: "Off|Dot|Cross" }
+    Choice { label: "Level stats", hint: "KILLS, ITEMS, SECRETS AND TIME.", names: "Off|On" }
+    Choice { label: "Autosave", hint: "SAVES AT THE START OF EACH LEVEL.", names: "Off|On" }
+    Choice { label: "Stick speed", hint: "HOW FAST THE RIGHT STICK TURNS.", least: 1, most: 10 }
+    Choice { label: "Vibration", hint: "SHAKES WHEN YOU SHOOT OR GET HIT.", names: "Off|Light|Normal|Strong" }
+    Choice { label: "Color blind", hint: "SHIFTS COLORS THAT LOOK ALIKE.", names: "Off|Red-weak|Green-weak|Blue-weak" }
+    Choice { label: "Screen flashes", hint: "RED WHEN HIT, AND BLINKING LIGHTS.", names: "Full|Less|Off" }
+    Choice { label: "Text size", hint: "FOR MENUS AND MESSAGES.", names: "Normal|Large" }
+    Choice { label: "HUD size", hint: "FOR HEALTH, AMMO AND ARMOR.", names: "Normal|Large|Small" }
+    Choice { label: "Slow weapon wheel", hint: "SLOWS THE GAME WHILE YOU PICK.", names: "Off|On" }
+    Choice { label: "Music style", hint: "OLD SOUND CARD, OR REAL SAMPLES.", names: "Sound card|Instruments" }
+    Choice { label: "Effects style", hint: "CLEAN SOUNDS SMOOTHER.", names: "Original|Clean" }
+    Choice { label: "Room echo", hint: "LARGE ROOMS ECHO MORE. HEAVY IS HUGE.", names: "Off|Light|Heavy" }
+    Choice { label: "Headphones", hint: "PLACES SOUNDS AROUND YOUR HEAD.", names: "Off|On" }
+    Choice { label: "Varied pitch", hint: "THE SAME SOUND DIFFERS EACH TIME.", names: "Off|On" }
+    Choice { label: "Sounds at once", hint: "FEWER IS CLOSER TO THE ORIGINAL.", names: "3|8|16|32" }
+    Choice { label: "Mouse walks", hint: "PUSHING THE MOUSE MOVES YOU, AS IN 1993.", names: "Off|On" }
+    Choice { label: "Window mode", hint: "BORDERLESS IS BEST IF OTHER APPS POP UP.", names: if IN_PAGE { "Full screen|Window" } else { "Borderless|Window|Exclusive" } }
+    Choice { label: "HUD position", hint: "BRINGS THE CORNERS CLOSER TO YOU.", names: "Screen edges|Near middle" }
+    Choice { label: "Frame rate", hint: "MONITOR IS SMOOTHEST AND NEVER TEARS.", names: "Monitor|60|90|120|144|165|180|240|360|500|No limit" }
+    Choice { label: "Show frame rate", hint: "PICTURES PER SECOND, AT THE TOP RIGHT.", names: "Off|On" }
+    Choice { label: "Lighting", hint: "GLOWING SHOTS AND SOFT SHADOWS.", names: "Classic|Modern" }
+    Choice { label: SHARED_LABEL, hint: "TOGETHER THEY SURROUND YOU. T SWITCHES.", names: "Off|On" }
+    Choice { label: "Live counter", hint: "DEMONS, THINKING TIME, FRAME RATE.", names: "Off|On" }
+    Choice { label: "Start at wave", hint: "LATER WAVES COME WITH THE WEAPONS.", least: 1, most: 100 }
+    Choice { label: "Rewind", hint: "HOLD ITS KEY TO RUN TIME BACKWARDS.", names: "Off|On" }
+    Choice { label: "Voxel models", hint: "WHAT SHOWS IN 3D. THE REST STAYS FLAT.", names: "Off|Monsters|Everything|Not monsters" }
+    Choice { label: SHARED_LABEL, hint: "MONSTERS THINK TOGETHER TO REACH YOU.", names: "Off|On" }
+    Choice { label: "Drawn by", hint: "THE CARD IS FASTER. LOOKS THE SAME.", names: "Processor|Graphics card" }
+    Choice { label: "Trigger feel", hint: "EACH GUN HAS ITS OWN PULL.", names: "Off|Light|Full" }
+]
+
+/// The options before there are settings.
+priv fn no_extras() -> Vec<i32> { Vec.filled(EXTRAS.len(), 0i32) }
+
+/// Keys that nothing changes.
+priv const OTHER_KEYS: [(str, str); 11] = [
+    ("Map", "Tab")
+    ("Weapons", "1 to 7")
+    ("Always sprint", "Caps lock")
+    ("Pause", "Pause")
+    ("Save", "F2")
+    ("Load", "F3")
+    ("Quick save", "F6")
+    ("Quick load", "F9")
+    ("HUD style", "- and =")
+    ("Brightness", "F11")
+    ("Window", if std.os.target_os() == 1u8 { "Option and Return" } else { "Alt and Enter" })
+]
+
+/// The slider of v1.9 ends at 9.
+priv const FASTEST_MOUSE: i32 = 30
+
+pub fn Menu.extra(m: Menu, extra: Extra) -> i32 { m.extras[extra.index()] }
+
+/// Whether an option with the values off and on is on.
+pub fn Menu.has(m: Menu, extra: Extra) -> bool { m.extra(extra) != 0 }
+
+/// Sets an option to a number of the settings, or the nearest one that it can have.
+pub fn Menu.set_extra(mut m: Menu, extra: Extra, value: i32) {
+    let (least, most) = limits(extra)
+    m.extras[extra.index()] = std.num.clamp(value, least, most)
+}
+
+/// The smallest and the largest value.
+priv fn limits(extra: Extra) -> (i32, i32) {
+    let choice: view Choice = EXTRAS[extra.index()]
+    if choice.names == "" { (choice.least, choice.most) } else { (0, choice.names.split("|").len().to_i32() - 1) }
+}
+
+/// Goes one step up or down. Names go round, numbers stop at their ends.
+pub fn Menu.step_extra(mut m: Menu, extra: Extra, up: bool) {
+    let choice: view Choice = EXTRAS[extra.index()]
+    let (least, most) = limits(extra)
+    let value = m.extra(extra) + if up { choice.step } else { -choice.step }
+    if choice.names != "" { value = if value > most { least } else if value < least { most } else { value } }
+    m.set_extra(extra, value)
+}
+
+/// Goes on to the next value, and from the last one to the first.
+pub fn Menu.turn_extra(mut m: Menu, extra: Extra) {
+    let (least, most) = limits(extra)
+    if m.extra(extra) >= most { m.set_extra(extra, least) } else { m.step_extra(extra, true) }
+}
+
+/// From a full screen to a window, and back to the same kind of full screen.
+pub fn Menu.toggle_window(mut m: Menu) {
+    let now = m.extra(.Windowed)
+    m.set_extra(.Windowed, if now == 1 { m.full_kind } else { 1 })
+    if now != 1 { m.full_kind = now }
+}
+
+priv fn Menu.extra_item(m: Menu, extra: Extra) -> Item {
+    let choice: view Choice = EXTRAS[extra.index()]
+    let value = m.extra(extra)
+    text_row(choice.label, if choice.names == "" { "$value" } else { choice.names.split("|")[value.to_u64()].clone() }, .Extra(extra))
+}
+
+/// A row of text, to which its first letter brings the pointer.
+priv fn text_row(label: str, value: str, act: Act) -> Item {
+    let first = label.byte(0)
+    let letter = if first >= 'a' && first <= 'z' { first - 32 } else { first }
+    Item { label: label.clone(), value: value.clone(), letter, act }
+}
+
+/// Whether a page consists of rows of text.
+priv fn is_text(page: Page) -> bool { page is .Display | .Video | .Hud | .Gameplay | .Access | .Controls | .Keys | .Rules | .Audio | .Pad | .Others | .Games | .Replays | .Horde | .HordeStart | .Race | .Ghosts | .Mods }
+
+priv const SKILL_NAMES: [str; 5] = ["Too young to die", "Not too rough", "Hurt me plenty", "Ultra-Violence", "Nightmare"]
+
+/// The title of a page of text.
+pub fn skill_name(skill: i32) -> str { SKILL_NAMES[std.num.clamp(skill, 1, 5).to_u64() - 1].clone() }
+
+priv fn page_title(page: Page) -> str {
+    match page {
+        .Display => "Display"
+        .Video => "Screen Setup"
+        // Small capitals, so it reads HUD.
+        .Hud => "Hud"
+        .Gameplay => "Gameplay"
+        .Others => "More Keys"
+        .Games => "Change Game"
+        .Mods => "Mods"
+        .Replays => "Replays"
+        .Horde => "Horde Settings"
+        .HordeStart => "Horde Mode"
+        .Race => "Race a Ghost"
+        .Ghosts => "Ghosts"
+        .Access => "Accessibility"
+        .Controls => "Controls"
+        .Audio => "Sound"
+        .Keys => "Keys"
+        .Pad => "Controller"
+        .Rules => RULES_LABEL
+        _ => ""
+    }
+}
+
+/// The rows of pixels between two items.
+priv fn row_height(page: Page) -> u64 { if is_text(page) { 12 } else { ROW } }
+
+/// The rows of the open page of text.
+pub fn Menu.text_items(m: Menu) -> Vec<Item> {
+    match m.page {
+        .Display => {
+            [
+            text_row("Screen setup", "", .Go(.Video))
+            // The picture has its value, see `Shown`.
+            text_row("Brightness", "", .Gamma)
+            m.extra_item(.Fov)
+            m.extra_item(.Lighting)
+            if m.has_voxels { m.extra_item(.Voxels) } else { text_row(EXTRAS[Extra.Voxels.index()].label, "Add a pack", .Go(.Mods)) }
+            text_row("HUD", "", .Go(.Hud))
+            ]
+        }
+        // What lies over the picture.
+        .Hud => {
+            // The picture has the values of the style and the messages, see `Shown`.
+            let out = [text_row("HUD style", "", .Size), m.extra_item(.HudSize)]
+            // Up to 16:9 both places are the same.
+            if m.wide { out.push(m.extra_item(.HudPlace)) }
+            out.push(m.extra_item(.Crosshair))
+            out.push(m.extra_item(.Stats))
+            out.push(text_row("Messages", "", .Messages))
+            out
+        }
+        .Gameplay => [m.extra_item(.Shared), m.extra_item(.Autosave), m.extra_item(.Rewind), m.extra_item(.SlowWheel)]
+        // The size of the HUD is on both pages, as people look for it on either.
+        .Access => [m.extra_item(.ColourHelp), m.extra_item(.Flashes), m.extra_item(.TextSize), m.extra_item(.HudSize)]
+        .Video => {
+            let out = [
+            m.extra_item(.Windowed)
+            text_row("Aspect ratio", m.shape, .Shape)
+            text_row("Resolution", if m.size < m.sizes.len() { m.sizes[m.size].clone() } else { "" }, .Rows)
+            m.extra_item(.FrameRate)
+            ]
+            // A web page has no choice.
+            if !IN_PAGE { out.push(m.extra_item(.Card)) }
+            // In horde mode it belongs to the live counter.
+            if !m.horde { out.push(m.extra_item(.ShowRate)) }
+            out
+        }
+        .Horde => {
+            let out = [m.extra_item(.Thinking), m.extra_item(.Counter), m.extra_item(.Rewind)]
+            if m.wave > 0 { out.push(text_row("Jump to wave", "${m.jump}", .JumpTo)) }
+            out
+        }
+        .HordeStart => [
+            text_row("Start game", "", .Start)
+            m.extra_item(.StartWave)
+            text_row("Difficulty", SKILL_NAMES[std.num.clamp(m.skill, 1, 5).to_u64() - 1], .Difficulty)
+            m.extra_item(.Thinking)
+            text_row("Compare thinking", "", .Compare)
+            rule_row("Fast monsters", m.rules.fast, .Fast, m.skill)
+            rule_row("Monsters respawn", m.rules.respawn, .Respawn, m.skill)
+        ]
+        .Others if m.horde => {
+            let out = [text_row(SHARED_LABEL, "T", .Go(.Controls)), text_row("Skip the wait", "Use", .Go(.Controls))]
+            for (action, keys) in OTHER_KEYS { if !action.contains("oad") && !action.contains("ave") { out.push(text_row(action, keys, .Go(.Controls))) } }
+            out
+        }
+        .Others => [text_row(action, keys, .Go(.Controls)) for (action, keys) in OTHER_KEYS]
+        .Controls => {
+            let out = [
+            text_row("Change keys", "", .Go(.Keys))
+            text_row("More keys", "", .Go(.Others))
+            text_row(PAD_LABEL, "", .Go(.Pad))
+            m.extra_item(.Sprint)
+            text_row("Mouse speed", "${m.sensitivity}", .MouseSpeed)
+            m.extra_item(.MouseWalks)
+            m.extra_item(.StickSpeed)
+            m.extra_item(.Vibration)
+            ]
+            if m.adaptive { out.push(m.extra_item(.TriggerFeel)) }
+            // Horde mode has no page for gameplay.
+            if m.horde { out.push(m.extra_item(.SlowWheel)) }
+            out
+        }
+        .Audio => {
+            // The picture has their values, see `Shown`.
+            let out = [text_row("Effects volume", "", .Effects), text_row("Music volume", "", .Music)]
+            if m.instruments { out.push(m.extra_item(.MusicStyle)) }
+            for extra in [Extra.EffectsStyle, .Echo, .Headphones, .VariedPitch, .Together] { out.push(m.extra_item(extra)) }
+            out
+        }
+        .Keys => {
+            let out: Vec<Item> = []
+            for i in 0..m.bindings.len() {
+                let (action, key) = m.bindings[i].clone()
+                out.push(text_row(action, if m.binding == .Some(i) { "Press a key" } else { key }, .Bind { index: i }))
+            }
+            out.push(text_row("Reset all keys", "", .ResetKeys))
+            out
+        }
+        .Rules => {
+            let out = m.rules.items(m.skill)
+            out.push(m.extra_item(.Shared))
+            out
+        }
+        .Pad => pad_items(m.playstation)
+        .Games => m.game_items()
+        .Mods => m.mod_items()
+        .Race => m.race_items()
+        .Ghosts => m.ghost_items()
+        .Replays => m.replay_items()
+        _ => []
+    }
+}
+
+/// One line about a row, or nothing.
+priv fn hint(act: Act) -> str {
+    match act {
+        .Extra(extra) => EXTRAS[extra.index()].hint.clone()
+        .Size => "THE STATUS BAR, OR NUMBERS IN THE CORNERS."
+        .Messages => "TELLS WHAT YOU PICK UP."
+        .Effects => "SHOTS, DOORS AND MONSTERS."
+        .Music => "THE TRACK OF EACH LEVEL."
+        .MouseSpeed => "HOW FAST THE MOUSE TURNS."
+        .Shape => "FULL FILLS THE WHOLE MONITOR."
+        .Go(.Video) => "WINDOW, RESOLUTION AND FRAME RATE."
+        .Go(.Hud) => "HEALTH AND AMMO, CROSSHAIR, MESSAGES."
+        .Go(.Keys) => "CHOOSE THE KEYS OF THE KEYBOARD."
+        .Go(.Others) => "MAP, WEAPONS, QUICK SAVE AND MORE."
+        .Start => "EVER LARGER WAVES, UNTIL THEY GET YOU."
+        .Compare => "1993 AND SHARED, SIDE BY SIDE."
+        .JumpTo => "LEFT AND RIGHT CHOOSE, ENTER JUMPS THERE."
+        .Go(.Main) => "EVERY RUN IS KEPT HERE BY ITSELF."
+        .Difficulty => "NIGHTMARE: FAST, AND THEY COME BACK."
+        .Rule(.Fast) => "THEY ATTACK FASTER."
+        .Rule(.Respawn) => "DEAD MONSTERS COME BACK."
+        .RaceStart => "BE FIRST AT THE EXIT. YOUR BEST RUN IS KEPT."
+        .RaceLevel => "FROM ITS START, WITH A PISTOL."
+        .RaceSkill => "SPEEDRUNNERS MOSTLY USE ULTRA-VIOLENCE."
+        .ExportRun => "MAKES ONE FILE TO SEND TO A FRIEND."
+        .OpenGhosts => "TO ADD A RUN, DROP IT ON THE GAME."
+        .Go(.Mods) => "DROP A VOXEL PACK ON THE GAME."
+        .OpenMods => "WHAT YOU PUT THERE SHOWS UP HERE."
+        .OpenFolder => "WHAT YOU PUT THERE SHOWS UP HERE."
+        .Gamma => "F11 DOES THIS TOO."
+        .Go(.Pad) => "WHAT EACH BUTTON DOES."
+        _ => ""
+    }
+}

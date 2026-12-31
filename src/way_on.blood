@@ -1,0 +1,71 @@
+namespace boom
+
+// What a mod changes about the way from one level to the next, see `play.LevelInfo`. Without such a mod nothing here
+// has a part in it.
+
+/// What follows the level that has ended.
+priv struct WayOn {
+    /// Whether the mod says anything about it.
+    priv on: bool = false
+    /// The next level, or nothing for the usual one.
+    priv next: str = ""
+    priv ending: Option<play.Ending> = .None
+    priv end_picture: str = ""
+    /// The text between, if the mod decides about it.
+    priv text: Option<str> = .None
+    priv floor: str = ""
+    priv music: str = ""
+    priv skips_results: bool = false
+    priv goes_on: bool = false
+}
+
+priv fn way_on(w: wad.Wad, g: play.Game, exit: play.Exit) -> WayOn {
+    let info = g.tables.level_info(g.level.name) ?? return WayOn {}
+    let secret = exit == .Secret
+    let next = if secret && info.secret_next != "" { info.secret_next } else { info.next }
+    // Without that level the game would stop.
+    if next != "" && w.find(std.bytes.of_str(next)) is .None { next = "" }
+    WayOn {
+        on: true
+        next
+        ending: info.ending
+        goes_on: info.goes_on
+        end_picture: info.end_picture
+        text: if secret { info.secret_text } else { info.text }
+        floor: info.text_floor
+        music: info.text_music
+        skips_results: info.skips_results && info.ending is .Some(_)
+    }
+}
+
+/// Whether there is no level after this one in the original's order, and the mod does not name one either.
+priv fn is_last(w: wad.Wad, g: play.Game, way: WayOn) -> bool {
+    if way.ending is .Some(_) { return true }
+    if way.next != "" || way.goes_on { return false }
+    let at = map_number(g.level.name)
+    if g.doom2 { ends_game(w, at.map) } else { at.map == 8 }
+}
+
+/// Begins the text and the end that a mod wants after the results. Returns whether there is any.
+priv fn start_own_finale(mut a: App, mut s: Screen, w: wad.Wad, g: play.Game) -> bool fails { sound.LumpError } {
+    let way = a.way.clone()
+    let at = map_number(g.level.name)
+    let ending = way.ending
+    if ending is .None && is_last(w, g, way) { ending = .Some(.Usual) }
+    let usual = g.doom2 && has_story(w, at.map, if way.next == "" { a.intermission.next } else { 0 })
+    if ending is .None && (if way.text is .Some(text) { text == "" } else { !usual }) { return false }
+    a.finale.start(g, at.episode, at.map, g.doom2 && ends_game(w, at.map))
+    a.finale.follow(w, way.text, way.floor, ending, way.end_picture, !g.doom2 && at.map == 8 || usual)
+    let music = if way.music != "" { wad.lump_name(std.bytes.of_str(way.music)) } else if g.doom2 { b"D_READ_M" } else { b"D_VICTOR" }
+    a.sounds.play_track(w, music, true)?
+    s.started = true
+    true
+}
+
+/// The sky of a level.
+priv fn sky_of_level(art: draw.Art, g: play.Game, map: str) -> play.TextureId fails { draw.ArtError } {
+    if g.tables.level_info(map) is .Some(info) {
+        if info.sky != "" && play.find_texture(art.names, wad.lump_name(std.bytes.of_str(info.sky))) is .Some(sky) { return sky }
+    }
+    art.sky(map)?
+}

@@ -1,0 +1,468 @@
+namespace boom
+
+// docs/behaviour/files.md describes the file and what each setting does.
+
+/// The settings that are numbers, in the order of the file.
+@derive(Copy, Eq, std.arena.Ordinal)
+priv enum Setting {
+    MouseSensitivity
+    SfxVolume
+    MusicVolume
+    ShowMessages
+    KeyRight
+    KeyLeft
+    KeyUp
+    KeyDown
+    KeyStrafeLeft
+    KeyStrafeRight
+    KeyFire
+    KeyUse
+    KeyStrafe
+    KeySpeed
+    UseMouse
+    MouseFire
+    MouseStrafe
+    MouseForward
+    UseJoystick
+    JoystickFire
+    JoystickStrafe
+    JoystickUse
+    JoystickSpeed
+    ScreenBlocks
+    DetailLevel
+    Channels
+    MusicDevice
+    SoundDevice
+    SoundPort
+    SoundInterrupt
+    SoundDma
+    MidiPort
+    Gamma
+    Resolution
+    Shape
+    KeyWheel
+    KeyLighting
+    KeyRewind
+    // From here on they are those of `ui.Extra`, in the same order.
+    Sprint
+    Fov
+    Crosshair
+    Stats
+    Autosave
+    StickSpeed
+    Vibration
+    ColourHelp
+    Flashes
+    TextSize
+    HudSize
+    SlowWheel
+    MusicStyle
+    EffectsStyle
+    Echo
+    Headphones
+    VariedPitch
+    Together
+    MouseWalks
+    Windowed
+    HudPlace
+    FrameRate
+    ShowRate
+    Lighting
+    Thinking
+    Counter
+    StartWave
+    Rewind
+    Voxels
+    Shared
+    Card
+    TriggerFeel
+}
+
+/// Their names in the file, and their defaults.
+priv const NUMBERS: [(str, i32); 70] = [
+    ("mouse_sensitivity", 5)
+    ("sfx_volume", 8)
+    ("music_volume", 8)
+    ("show_messages", 1)
+    ("key_right", 77)
+    ("key_left", 75)
+    ("key_up", 72)
+    ("key_down", 80)
+    ("key_strafeleft", 51)
+    ("key_straferight", 52)
+    ("key_fire", 29)
+    ("key_use", 57)
+    ("key_strafe", 56)
+    ("key_speed", 54)
+    ("use_mouse", 1)
+    ("mouseb_fire", 0)
+    ("mouseb_strafe", 1)
+    ("mouseb_forward", 2)
+    ("use_joystick", 0)
+    ("joyb_fire", 0)
+    ("joyb_strafe", 1)
+    ("joyb_use", 3)
+    ("joyb_speed", 2)
+    ("screenblocks", 10)
+    ("detaillevel", 0)
+    ("snd_channels", 3)
+    ("snd_musicdevice", 0)
+    ("snd_sfxdevice", 0)
+    ("snd_sbport", 544)
+    ("snd_sbirq", 5)
+    ("snd_sbdma", 1)
+    ("snd_mport", 816)
+    ("usegamma", 0)
+    ("resolution", 0)
+    ("screen_shape", 0)
+    ("key_weapon_wheel", 16)
+    ("key_lighting", 38)
+    ("key_rewind", 19)
+    ("always_sprint", 0)
+    ("field_of_view", 90)
+    ("crosshair", 0)
+    ("level_stats", 0)
+    ("autosave", 1)
+    ("stick_speed", 5)
+    ("vibration_level", 2)
+    ("colour_help", 0)
+    ("screen_flashes", 0)
+    ("text_size", 0)
+    ("hud_size", 0)
+    ("wheel_slow_motion", 1)
+    ("music_style", 1)
+    ("effects_style", 1)
+    ("room_echo", 1)
+    ("headphones", 0)
+    ("varied_pitch", 0)
+    ("sounds_at_once", 3)
+    ("mouse_walks", 0)
+    ("windowed", 0)
+    ("hud_place", 0)
+    ("frame_rate", 0)
+    ("show_frame_rate", 0)
+    ("modern_lighting", 0)
+    ("demons_think_at_once", 1)
+    ("horde_counter", 1)
+    ("horde_start_wave", 1)
+    ("rewind", 1)
+    ("voxel_models", 2)
+    ("shared_thinking", 0)
+    ("graphics_card", 0)
+    ("trigger_feel", 2)
+]
+
+/// `chatmacro0` to `chatmacro9`, which follow the numbers. The words are Boom's own.
+priv const TEXTS: [str; 10] = [
+    "Hello."
+    "Ready."
+    "Follow me."
+    "Wait for me."
+    "Behind you!"
+    "I need health."
+    "I need ammo."
+    "Found a key."
+    "Well played."
+    "Thanks."
+]
+
+/// The most characters of a name, and of a value that v1.9 has room for.
+priv const NAME_SIZE: u64 = 79
+priv const VALUE_SIZE: u64 = 99
+/// So many sounds never play at once, so more channels make no difference.
+priv const MOST_CHANNELS: i32 = 1000
+
+/// All settings as they are in the file, whether they mean something or not.
+priv struct Settings {
+    priv numbers: Vec<i32> = default_numbers()
+    /// Not always in UTF-8.
+    priv texts: Vec<Vec<u8>> = []
+}
+
+priv fn default_numbers() -> Vec<i32> { [number for (_, number) in NUMBERS] }
+
+priv fn default_settings() -> Settings { Settings { texts: [std.bytes.of_str(text) for text in TEXTS] } }
+
+priv fn number_of(s: Settings, setting: Setting) -> i32 { s.numbers[setting.index()] }
+
+priv fn put_number(mut s: Settings, setting: Setting, value: i32) { s.numbers[setting.index()] = value }
+
+/// Reads a file. A zero byte ends a name or a value. As in v1.9 it is one stream of characters, so a name without a value takes the next line.
+priv fn read_settings(data: [u8]) -> Settings {
+    let settings = default_settings()
+    let last: i32 = 0
+    let at: u64 = 0
+    loop {
+        at = after_space(data, at)
+        let start = at
+        while at < data.len() && at - start < NAME_SIZE && !is_space(data[at]) { at += 1 }
+        let end = at
+        at = after_space(data, at)
+        let from = at
+        while at < data.len() && data[at] != '\n' { at += 1 }
+        if at == from { return settings }
+        let to = if data[at - 1] == '\r' { at - 1 } else { at }
+        // A longer value overwrites the name in v1.9.
+        let name = if to - from > VALUE_SIZE { data[start..start] } else { before_zero(data[start..end]) }
+        read_setting(mut settings, name, before_zero(data[from..to]), mut last)
+    }
+}
+
+/// `last` is the last number that stood without quotation marks, whatever its name. It counts again if there is
+/// none here.
+priv fn read_setting(mut s: Settings, name: [u8], value: [u8], mut last: i32) {
+    let is_text = value.len() > 0 && value[0] == '"'
+    if number_in(value) is .Some(read) { last = read }
+    let end = value.len()
+    // As the reference does with numbers in quotation marks and texts without them, which are nothing in v1.9.
+    while end > 0 && (value[end - 1] < ' ' || value[end - 1] > '~') { end -= 1 }
+    let quoted = end > 1 && value[0] == '"' && value[end - 1] == '"'
+    let inner = if quoted { value[1..end - 1] } else { value[..end] }
+    for i in 0..NUMBERS.len() {
+        if name == std.bytes.of_str(NUMBERS[i].0) {
+            s.numbers[i] = number_in(inner) ?? last
+        }
+    }
+    for i in 0..TEXTS.len() {
+        // v1.9 drops the last character of a text without looking at it. The others have to fit when they are written
+        // with quotation marks.
+        let text = if is_text {
+            value[1..std.num.max(value.len() - 1, 1)]
+        } else {
+            inner[..std.num.min(inner.len(), VALUE_SIZE - 2)]
+        }
+        if name == std.bytes.of_str("chatmacro$i") { s.texts[i] = text.to_vec() }
+    }
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c >= '\t' && c <= '\r' }
+
+priv fn before_zero(text: [u8]) -> [u8] from { text } {
+    for at in 0..text.len() {
+        if text[at] == 0 { return text[..at] }
+    }
+    text
+}
+
+priv fn after_space(data: [u8], start: u64) -> u64 {
+    let at = start
+    while at < data.len() && is_space(data[at]) { at += 1 }
+    at
+}
+
+/// The number at the start of a value: hexadecimal, octal or decimal, of which the low 32 bits count.
+@overflow(wrap)
+priv fn number_in(value: [u8]) -> Option<i32> {
+    let marked = has_hex_mark(value, 0)
+    let at = after_space(value, if marked { 2 } else { 0 })
+    let negative = at < value.len() && value[at] == '-'
+    if at < value.len() && (value[at] == '-' || value[at] == '+') { at += 1 }
+    let base: i32 = if marked { 16 } else { 10 }
+    if has_hex_mark(value, at) {
+        base = 16
+        at += 2
+    } else if base == 10 && at < value.len() && value[at] == '0' {
+        base = 8
+    }
+    let first = at
+    let result: i32 = 0
+    while at < value.len() {
+        let digit = match value[at] {
+            c if c >= '0' && c <= '9' => c - '0'
+            c if c >= 'a' && c <= 'f' => c - 'a' + 10
+            c if c >= 'A' && c <= 'F' => c - 'A' + 10
+            _ => 16
+        }
+        if digit.to_i32() >= base { break }
+        result = result * base + digit.to_i32()
+        at += 1
+    }
+    if at == first { .None } else { .Some(if negative { -result } else { result }) }
+}
+
+priv fn has_hex_mark(value: [u8], at: u64) -> bool {
+    at + 1 < value.len() && value[at] == '0' && (value[at + 1] == 'x' || value[at + 1] == 'X')
+}
+
+/// The whole file, as v1.9 writes it.
+priv fn settings_file(s: Settings) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..NUMBERS.len() { out.push_str("${NUMBERS[i].0}\t\t${s.numbers[i]}\n") }
+    for i in 0..TEXTS.len() {
+        out.push_str("chatmacro$i\t\t\"")
+        out.push_bytes(s.texts[i])
+        out.push_str("\"\n")
+    }
+    out
+}
+
+/// The settings for somebody who plays for the first time: the keys of today, and a mouse whose other buttons do nothing.
+priv fn first_settings() -> Settings {
+    let s = default_settings()
+    for (setting, _, number) in BINDINGS { put_number(mut s, setting, number) }
+    put_number(mut s, .MouseStrafe, -1)
+    put_number(mut s, .MouseForward, -1)
+    s
+}
+
+/// The settings in a file, or the defaults if there is none. Those with which v1.9 cannot play are an error.
+priv fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
+    let data: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+    let s = read_settings(data)
+    if refused_settings(s).get_cloned(0) is .Some(setting) {
+        fail Error { message: "$path: ${NUMBERS[setting.index()].0} cannot be ${number_of(s, setting)}" }
+    }
+    s
+}
+
+/// Those with numbers with which v1.9 cannot play.
+priv fn refused_settings(s: Settings) -> Vec<Setting> {
+    let refused = [
+        // v1.9 looks at 8 times the volume, in 32 bits.
+        (Setting.SfxVolume, !is_volume(number_of(s, .SfxVolume)))
+        (Setting.MusicVolume, !is_volume(number_of(s, .MusicVolume)))
+        (Setting.ScreenBlocks, number_of(s, .ScreenBlocks) > draw.LARGEST_VIEW.to_i32())
+        (Setting.Channels, number_of(s, .Channels) < 0)
+    ]
+    [setting for (setting, wrong) in refused if wrong]
+}
+
+priv fn is_volume(setting: i32) -> bool { setting.wrapping_mul(8) >= 0 && setting.wrapping_mul(8) <= 120 }
+
+/// Replaces the settings file as a whole, so that a crash costs nothing. Like the reference it follows a link, and
+/// leaves a file alone that it may not read or write.
+priv fn write_settings(path: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(path)?
+    std.sys.Fs.close(std.sys.Fs.open(target, .ReadWriteCreate)?)?
+    std.sys.Fs.write(target, settings_file(s).into_vec())?
+}
+
+/// The settings that only horde mode has. They have a file of their own, and all others are those of the game.
+priv const HORDE_SETTINGS: [Setting; 3] = [.Thinking, .Counter, .StartWave]
+
+/// The settings of somebody who plays. A damaged file must not keep the game from starting, as nobody would know what to
+/// mend: what v1.9 cannot play with gets its first value, and a file that names nothing, as after a power cut, counts as none.
+priv fn kept_settings(path: str) -> Settings needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return first_settings() }
+    if !data.any({ c => c > ' ' }) { return first_settings() }
+    let s = read_settings(data)
+    for setting in refused_settings(s) { put_number(mut s, setting, number_of(default_settings(), setting)) }
+    s
+}
+
+/// Loads the settings from a file, with those of `HORDE_SETTINGS` from another one if this is horde mode, which names it.
+/// Somebody who has only played horde mode has only its file, which then counts for all.
+priv fn load_both(path: str, own: str, other: str) -> Settings needs { std.sys.Fs } {
+    let s = if std.sys.Fs.exists(path) ?? true { kept_settings(path) } else if other != "" && exists(other) { kept_settings(other) } else { first_settings() }
+    if own != "" && exists(own) {
+        let kept = kept_settings(own)
+        for setting in HORDE_SETTINGS { put_number(mut s, setting, number_of(kept, setting)) }
+    }
+    s
+}
+
+/// Writes them to where `load_both` finds them. What else is in either file stays as it is.
+priv fn write_both(path: str, own: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if own == "" {
+        write_settings(path, s)?
+        return
+    }
+    let horde = if exists(own) { read_settings(std.sys.Fs.read(own)?) } else { s.clone() }
+    for setting in HORDE_SETTINGS { put_number(mut horde, setting, number_of(s, setting)) }
+    write_settings(own, horde)?
+    let game = s.clone()
+    let before = if exists(path) { read_settings(std.sys.Fs.read(path)?) } else { default_settings() }
+    for setting in HORDE_SETTINGS { put_number(mut game, setting, number_of(before, setting)) }
+    write_settings(path, game)?
+}
+
+/// The program at its start, with what the settings say about sounds, keys and the mouse.
+priv fn new_app(s: Settings) -> App {
+    let channels = std.num.min(number_of(s, .Channels), MOST_CHANNELS).to_u64()
+    // Of a larger volume only the low bits count, see `is_volume`.
+    let mixer = sound.Mixer.new(channels, number_of(s, .MusicVolume).to_u8())
+    let a = App { settings: s.clone(), sounds: sound.Channels.new(channels), mixer }
+    a.sounds.setting = number_of(s, .SfxVolume)
+    a.sounds.track_setting = number_of(s, .MusicVolume)
+    a.menu.sensitivity = number_of(s, .MouseSensitivity)
+    for i in 0..a.menu.extras.len() { a.menu.set_extra(std.arena.Ordinal.of(i), s.numbers[Setting.Sprint.index() + i]) }
+    a.menu.set_extra(.Echo, echo_of(number_of(s, .Echo)))
+    take_keys(mut a)
+    a
+}
+
+/// The heavy echo in the file. 2 was a strong one of earlier versions, which people did not choose anew.
+priv const HEAVY_ECHO: i32 = 3
+
+/// The value of the menu for a number of the file. All but the heavy one are the light one at most.
+priv fn echo_of(number: i32) -> i32 { if number == HEAVY_ECHO { 2 } else { std.num.min(number, 1) } }
+
+priv const KEYS: [Setting; 13] = [
+    .KeyRight, .KeyLeft, .KeyUp, .KeyDown, .KeyStrafeLeft, .KeyStrafeRight, .KeyFire, .KeyUse, .KeyStrafe, .KeySpeed
+    .KeyWheel, .KeyLighting, .KeyRewind
+]
+priv const BUTTONS: [Setting; 3] = [.MouseFire, .MouseStrafe, .MouseForward]
+
+/// The key that a PC keyboard gives this number.
+priv fn key_numbered(number: i32) -> Option<Key> {
+    match number {
+        1 => .Some(.Escape)
+        11 => .Some(.Digit(0))
+        12 | 74 => .Some(.Minus)
+        13 => .Some(.Equals)
+        14 => .Some(.Backspace)
+        15 => .Some(.Tab)
+        26 => .Some(.LeftBracket)
+        27 => .Some(.RightBracket)
+        29 => .Some(.Ctrl)
+        39 => .Some(.Semicolon)
+        40 => .Some(.Quote)
+        41 => .Some(.Backquote)
+        42 | 54 => .Some(.Shift)
+        43 => .Some(.Backslash)
+        51 => .Some(.Comma)
+        52 => .Some(.Period)
+        53 => .Some(.Slash)
+        56 => .Some(.Alt)
+        55 | 58 | 70 | 71 | 73 | 76 | 78 | 79 | 81 | 82 | 83 | 126 => .Some(.Numbered(number.to_u8()))
+        57 => .Some(.Space)
+        72 => .Some(.Up)
+        75 => .Some(.Left)
+        77 => .Some(.Right)
+        80 => .Some(.Down)
+        87 => .Some(.Function(11))
+        _ if number >= 2 && number <= 10 => .Some(.Digit(number.to_u8() - 1))
+        _ if number >= 16 && number <= 25 => .Some(.Letter(b"qwertyuiop"[(number - 16).to_u64()]))
+        _ if number >= 30 && number <= 38 => .Some(.Letter(b"asdfghjkl"[(number - 30).to_u64()]))
+        _ if number >= 44 && number <= 50 => .Some(.Letter(b"zxcvbnm"[(number - 44).to_u64()]))
+        _ if number >= 59 && number <= 68 => .Some(.Function(number.to_u8() - 58))
+        // `enter`, `pause` and `f12` are among them. They always do something else, and never reach the controls.
+        _ => .None
+    }
+}
+
+/// The settings as the menus and other keys have left them.
+priv fn current_settings(a: App, s: Screen) -> Settings {
+    let now = a.settings.clone()
+    put_number(mut now, .MouseSensitivity, a.menu.sensitivity)
+    put_number(mut now, .SfxVolume, a.sounds.setting)
+    put_number(mut now, .MusicVolume, a.sounds.track_setting)
+    put_number(mut now, .ShowMessages, s.line.setting)
+    put_number(mut now, .ScreenBlocks, s.size)
+    // Another number than 1 stays, unless the detail has changed.
+    if s.low_detail != (number_of(now, .DetailLevel) != 0) { put_number(mut now, .DetailLevel, if s.low_detail { 1 } else { 0 }) }
+    put_number(mut now, .Gamma, s.colours.gamma)
+    put_number(mut now, .Resolution, s.resolution)
+    put_number(mut now, .Shape, s.shape.to_i32())
+    for i in 0..a.menu.extras.len() { now.numbers[Setting.Sprint.index() + i] = a.menu.extras[i] }
+    if a.menu.extra(.Echo) == 2 { put_number(mut now, .Echo, HEAVY_ECHO) }
+    now
+}
+
+/// What the `config` line of a trace says.
+priv fn config(s: Settings) -> str {
+    let detail = if number_of(s, .DetailLevel) != 0 { "low" } else { "high" }
+    let shown = "size=${number_of(s, .ScreenBlocks)} detail=$detail gamma=${number_of(s, .Gamma)}"
+    let heard = "channels=${number_of(s, .Channels)} sfx=${number_of(s, .SfxVolume)} music=${number_of(s, .MusicVolume)}"
+    "$shown $heard mouse=${number_of(s, .MouseSensitivity)} messages=${number_of(s, .ShowMessages)}"
+}

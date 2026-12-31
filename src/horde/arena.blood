@@ -1,0 +1,290 @@
+namespace boom.horde
+
+// The arena as the lumps of a map, made for the pictures of the WAD files that are there. It is a square with a platform
+// in the middle, steps all the way around it as on a pyramid, and four blocks.
+//
+// All of it lies on a grid of lines, which are not equally far apart. Each cell has one floor.
+
+/// Half the width of the arena, and of the platform on top.
+pub const HALF: i32 = 3584
+pub const TOP: i32 = 192
+/// How high the platform and the walls are, and each step, and how deep that is.
+pub const HEIGHT: i32 = 192
+priv const WALL: i32 = 512
+priv const RISE: i32 = 24
+priv const DEPTH: i32 = 48
+/// Where the blocks begin and end, from the middle.
+priv const BLOCK: i32 = 1536
+priv const BLOCK_END: i32 = 1728
+priv const BLOCK_HEIGHT: i32 = 256
+
+priv const STEPS: i32 = 7
+
+/// Floors, from the arena over the steps to the platform, and the blocks last.
+priv const FLOORS: u64 = 10
+
+priv struct Arena {
+    priv grid: Vec<i32> = []
+    /// The floor of each cell, row by row from the south.
+    priv floors: Vec<u64> = []
+    priv vertices: Vec<(i32, i32)> = []
+    priv known: Map<(i32, i32), u64> = Map.new()
+    priv lines: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv sides: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv segs: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv leaves: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv nodes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The line of an edge of a cell, by its cell and side.
+    priv edges: Map<(u64, u64, u64), (u64, u64)> = Map.new()
+    priv line_count: u64 = 0
+    priv side_count: u64 = 0
+    priv seg_count: u64 = 0
+    priv leaf_count: u64 = 0
+    priv node_count: u64 = 0
+    priv wall: str = ""
+    priv step: str = ""
+}
+
+/// The floor at a place in the middle of a cell.
+priv fn floor_at(x: i32, y: i32) -> u64 {
+    let a = std.num.max(x, -x)
+    let b = std.num.max(y, -y)
+    let along = std.num.max(a, b)
+    if along < TOP { return 8 }
+    let step = (along - TOP) / DEPTH
+    if step < STEPS { return (STEPS - step).to_u64() }
+    if a > BLOCK && a < BLOCK_END && b > BLOCK && b < BLOCK_END { return 9 }
+    0
+}
+
+priv fn height(floor: u64) -> i32 { if floor == 9 { BLOCK_HEIGHT } else { floor.to_i32() * RISE } }
+
+priv fn Arena.vertex(mut a: Arena, x: i32, y: i32) -> u64 {
+    if a.known.lookup((x, y)) is .Some(at) { return at }
+    a.vertices.push((x, y))
+    a.known.insert((x, y), a.vertices.len() - 1)
+    a.vertices.len() - 1
+}
+
+priv fn push_name(mut to: std.bytes.Bytes, name: str) { to.push_bytes(wad.lump_name(std.bytes.of_str(name))) }
+
+priv fn Arena.side(mut a: Arena, floor: u64, outer: bool) -> u64 {
+    // Each step starts its picture anew at its lower edge.
+    for _ in 0..2 { a.sides.push_u16_le(0) }
+    push_name(mut a.sides, "-")
+    push_name(mut a.sides, if outer { "-" } else { a.step.clone() })
+    push_name(mut a.sides, if outer { a.wall.clone() } else { "-" })
+    a.sides.push_u16_le(floor.to_u16())
+    a.side_count += 1
+    a.side_count - 1
+}
+
+/// The corners of a side of a cell, clockwise, so that the cell is on its right: 0 south, 1 west, 2 north, 3 east.
+priv fn Arena.corners(a: Arena, column: u64, row: u64, side: u64) -> (i32, i32, i32, i32) {
+    let (west, east, south, north) = (a.grid[column], a.grid[column + 1], a.grid[row], a.grid[row + 1])
+    match side {
+        0 => (east, south, west, south)
+        1 => (west, south, west, north)
+        2 => (west, north, east, north)
+        _ => (east, north, east, south)
+    }
+}
+
+/// Lines go where two floors meet, and around the arena.
+priv fn Arena.add_lines(mut a: Arena) {
+    let cells = a.grid.len() - 1
+    for row in 0..cells {
+        for column in 0..cells {
+            let floor = a.floors[row * cells + column]
+            for side in 0u64..4 {
+                if a.edges.contains((column, row, side)) { continue }
+                let outer = side == 0 && row == 0 || side == 1 && column == 0 || side == 2 && row + 1 == cells || side == 3 && column + 1 == cells
+                let (x1, y1, x2, y2) = a.corners(column, row, side)
+                let beside: (u64, u64, u64) = (column, row, side)
+                if !outer {
+                    beside = match side {
+                        0 => (column, row - 1, 2)
+                        1 => (column - 1, row, 3)
+                        2 => (column, row + 1, 0)
+                        _ => (column + 1, row, 1)
+                    }
+                    if a.floors[beside.1 * cells + beside.0] == floor { continue }
+                }
+                let from = a.vertex(x1, y1)
+                let to = a.vertex(x2, y2)
+                let front = a.side(floor, outer)
+                let back: u64 = if outer { 65535 } else { a.side(a.floors[beside.1 * cells + beside.0], false) }
+                // Two-sided lines have flag 4, and solid ones 1.
+                for value in [from, to, if outer { 1 } else { 4 }, 0, 0, front, back] { a.lines.push_u16_le(value.to_u16()) }
+                a.edges.insert((column, row, side), (a.line_count, 0))
+                if !outer { a.edges.insert(beside, (a.line_count, 1)) }
+                a.line_count += 1
+            }
+        }
+    }
+}
+
+/// Divides cells until each part has one floor. Returns the number of the node or of the leaf.
+/// Every cut has a line on it, so that each leaf has one too and is known by its floor.
+priv fn Arena.divide(mut a: Arena, west: u64, east: u64, south: u64, north: u64) -> u16 {
+    let best: Option<(bool, u64)> = .None
+    let nearest: i32 = i32.MAX
+    for upright in [true, false] {
+        let (first, last) = if upright { (west, east) } else { (south, north) }
+        let middle = (a.grid[first] + a.grid[last]) / 2
+        for at in first + 1..last {
+            let far = if a.grid[at] > middle { a.grid[at] - middle } else { middle - a.grid[at] }
+            if far < nearest && a.has_line(west, east, south, north, upright, at) {
+                nearest = far
+                best = .Some((upright, at))
+            }
+        }
+    }
+    let .Some((upright, at)) = best else { return a.leaf(west, east, south, north) }
+    let place = a.grid[at]
+    // What is right of the cut comes first: the east of one that goes north, the south of one that goes east.
+    let (right, left) = if upright {
+        (a.divide(at, east, south, north), a.divide(west, at, south, north))
+    } else {
+        (a.divide(west, east, south, at), a.divide(west, east, at, north))
+    }
+    let long = a.grid[a.grid.len() - 1] - a.grid[0]
+    for value in if upright { [place, a.grid[0], 0i32, long] } else { [a.grid[0], place, long, 0i32] } { a.nodes.push_u16_le((value & 0xffff).to_u16()) }
+    let boxes: [(u64, u64, u64, u64); 2] = if upright { [(at, east, south, north), (west, at, south, north)] } else { [(west, east, south, at), (west, east, at, north)] }
+    for (w, e, s, n) in boxes {
+        for edge in [n, s, w, e] { a.nodes.push_u16_le((a.grid[edge] & 0xffff).to_u16()) }
+    }
+    a.nodes.push_u16_le(right)
+    a.nodes.push_u16_le(left)
+    a.node_count += 1
+    (a.node_count - 1).to_u16()
+}
+
+/// Whether two floors meet somewhere on a cut.
+priv fn Arena.has_line(a: Arena, west: u64, east: u64, south: u64, north: u64, upright: bool, at: u64) -> bool {
+    let cells = a.grid.len() - 1
+    if upright {
+        for row in south..north { if a.floors[row * cells + at] != a.floors[row * cells + at - 1] { return true } }
+    } else {
+        for column in west..east { if a.floors[at * cells + column] != a.floors[(at - 1) * cells + column] { return true } }
+    }
+    false
+}
+
+priv fn Arena.leaf(mut a: Arena, west: u64, east: u64, south: u64, north: u64) -> u16 {
+    let first = a.seg_count
+    for side in 0u64..4 {
+        let (from, to) = if side % 2 == 0 { (west, east) } else { (south, north) }
+        for i in from..to {
+            let (column, row) = match side {
+                0 => (i, south)
+                1 => (west, i)
+                2 => (i, north - 1)
+                _ => (east - 1, i)
+            }
+            let .Some((line, back)) = a.edges.lookup((column, row, side)) else { continue }
+            let (x1, y1, x2, y2) = a.corners(column, row, side)
+            let start = a.vertex(x1, y1)
+            let end = a.vertex(x2, y2)
+            let angle: u64 = match side {
+                0 => 0x8000
+                1 => 0x4000
+                2 => 0
+                _ => 0xc000
+            }
+            for value in [start, end, angle, line, back, 0] { a.segs.push_u16_le(value.to_u16()) }
+            a.seg_count += 1
+        }
+    }
+    a.leaves.push_u16_le((a.seg_count - first).to_u16())
+    a.leaves.push_u16_le(first.to_u16())
+    a.leaf_count += 1
+    (0x8000 + a.leaf_count - 1).to_u16()
+}
+
+/// The first of some names that is there.
+priv fn pick(there: Set<u64>, names: [str]) -> str {
+    for name in names { if there.contains(std.bytes.load_u64_le(wad.lump_name(std.bytes.of_str(name)), 0)) { return name.clone() } }
+    names[0].clone()
+}
+
+/// Puts the arena in place of the first map.
+pub fn add_arena(mut w: wad.Wad) fails { wad.Error } {
+    let walls: Set<u64> = Set.new()
+    for texture in w.textures()? { walls.insert(std.bytes.load_u64_le(texture.name, 0)) }
+    let flats: Set<u64> = Set.new()
+    for lump in w.lumps { if lump.size == 4096 { flats.insert(std.bytes.load_u64_le(lump.name, 0)) } }
+
+    let a = Arena { wall: pick(walls, ["STONE2", "BROWN1"]), step: pick(walls, ["STEP2", "BROWN1"]) }
+    let marks: Set<i32> = Set.new()
+    for mark in [HALF, TOP, BLOCK, BLOCK_END] {
+        marks.insert(mark)
+        marks.insert(-mark)
+    }
+    for step in 1..=STEPS {
+        marks.insert(TOP + step * DEPTH)
+        marks.insert(-TOP - step * DEPTH)
+    }
+    for x in -HALF..=HALF { if marks.contains(x) { a.grid.push(x) } }
+    let cells = a.grid.len() - 1
+    for row in 0..cells {
+        for column in 0..cells { a.floors.push(floor_at((a.grid[column] + a.grid[column + 1]) / 2, (a.grid[row] + a.grid[row + 1]) / 2)) }
+    }
+    a.add_lines()
+    let _ = a.divide(0, cells, 0, cells)
+
+    let things = std.bytes.Bytes.new()
+    // One player, who looks north, for all skills.
+    for value in [0u16, 0, 90, 1, 7] { things.push_u16_le(value) }
+    let vertices = std.bytes.Bytes.new()
+    for (x, y) in a.vertices {
+        vertices.push_u16_le((x & 0xffff).to_u16())
+        vertices.push_u16_le((y & 0xffff).to_u16())
+    }
+    let sectors = std.bytes.Bytes.new()
+    let ground = pick(flats, ["FLOOR7_1", "MFLR8_1"])
+    let stage = pick(flats, ["FLOOR4_8", "FLOOR5_1"])
+    for floor in 0..FLOORS {
+        sectors.push_u16_le(height(floor).to_u16())
+        sectors.push_u16_le(WALL.to_u16())
+        push_name(mut sectors, if floor == 0 { ground } else { stage })
+        push_name(mut sectors, "F_SKY1")
+        sectors.push_u16_le(if floor == 8 { 224 } else { 192 })
+        sectors.push_u16_le(0)
+        sectors.push_u16_le(0)
+    }
+    let parts: [(str, Vec<u8>); 10] = [
+        ("THINGS", things.into_vec())
+        ("LINEDEFS", std.mem.take(mut a.lines).into_vec())
+        ("SIDEDEFS", std.mem.take(mut a.sides).into_vec())
+        ("VERTEXES", vertices.into_vec())
+        ("SEGS", std.mem.take(mut a.segs).into_vec())
+        ("SSECTORS", std.mem.take(mut a.leaves).into_vec())
+        ("NODES", std.mem.take(mut a.nodes).into_vec())
+        ("SECTORS", sectors.into_vec())
+        ("REJECT", [])
+        ("BLOCKMAP", [])
+    ]
+    let map = "MAP01"
+    let body = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    let places: Vec<(u64, u64)> = []
+    for (_, data) in parts {
+        places.push((12 + body.len(), data.len()))
+        body.push_bytes(data)
+    }
+    for value in [0u32, 0] { directory.push_u32_le(value) }
+    push_name(mut directory, map)
+    for i in 0..parts.len() {
+        directory.push_u32_le(places[i].0.to_u32())
+        directory.push_u32_le(places[i].1.to_u32())
+        push_name(mut directory, parts[i].0)
+    }
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(b"PWAD")
+    file.push_u32_le((parts.len() + 1).to_u32())
+    file.push_u32_le((12 + body.len()).to_u32())
+    file.push_bytes(body.into_vec())
+    file.push_bytes(directory.into_vec())
+    w.add(file.into_vec())?
+}

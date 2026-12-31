@@ -1,0 +1,186 @@
+namespace ui
+
+priv fn window_menu(page: Page) -> Menu {
+    let m = Menu.new()
+    m.live = true
+    m.open = true
+    m.page = page
+    m.root = .Main
+    m.sizes = ["2x2", "1x1"]
+    m
+}
+
+priv const SHOWN: Shown = Shown { size: 10, low_detail: false, messages: true, effects: 8, music: 8, gamma: 0 }
+
+test "the mouse points at rows, and a click chooses them" {
+    let m = window_menu(.Main)
+    // The rows of the main menu are 14 apart from 67 on.
+    m.point(false, (120, 90))
+    assert m.item == 1
+    m.point(false, (120, 10))
+    assert m.item == 1
+    assert m.click(false, .Some((120, 100)), SHOWN) == .Some(.Enter) && m.item == 2
+    assert m.click(false, .Some((120, 10)), SHOWN) is .None && m.click(false, .None, SHOWN) is .None
+    assert m.click_back() == .Some(.Escape)
+}
+
+test "a click on a bar fills it so far, and one on the left arrow goes back by one value" {
+    let m = window_menu(.Controls)
+    let (_, top) = m.place(false)
+    // The mouse speed is the fifth row.
+    assert m.click(false, .Some((VALUES + METER / 2, top + 12 * 4 + 3)), SHOWN) is .None
+    assert m.sensitivity == FASTEST_MOUSE / 2 && m.item == 4
+    let sound = window_menu(.Audio)
+    let (_, first) = sound.place(false)
+    assert sound.click(false, .Some((VALUES + METER, first + 3)), SHOWN) is .None
+    assert [wish for wish in sound.wishes if wish == .Effects { louder: true }].len() == 7
+    let hud = window_menu(.Hud)
+    let (_, begin) = hud.place(false)
+    // The crosshair is the third row.
+    assert hud.click(false, .Some((VALUES + 2, begin + 12 * 2 + 3)), SHOWN) == .Some(.Left)
+    assert hud.click(false, .Some((VALUES + 20, begin + 12 * 2 + 3)), SHOWN) == .Some(.Enter)
+}
+
+test "a held bar follows the mouse, also off its row and beyond its ends, until the button comes up" {
+    let m = window_menu(.Controls)
+    let (_, top) = m.place(false)
+    assert !m.holds_bar() && m.click(false, .Some((VALUES + 30, top + 12 * 4 + 3)), SHOWN) is .None && m.holds_bar()
+    m.drag(VALUES.to_f64() + 45.0, SHOWN)
+    assert m.sensitivity == 23 && m.item == 4
+    m.drag(-500.0, SHOWN)
+    assert m.sensitivity == 0
+    m.drag(900.0, SHOWN)
+    assert m.sensitivity == FASTEST_MOUSE
+    m.let_go()
+    m.drag(VALUES.to_f64(), SHOWN)
+    assert m.sensitivity == FASTEST_MOUSE && !m.holds_bar()
+    // Another page has other rows.
+    assert m.click(false, .Some((VALUES, top + 12 * 4 + 3)), SHOWN) is .None && m.holds_bar()
+    m.show(.Display)
+    assert !m.holds_bar()
+}
+
+priv fn times_louder(m: Menu) -> u64 { m.wishes.filter({ wish => wish == .Effects { louder: true } }).len() }
+
+test "movements within a tic do not add up, and parts of a pixel reach every wave" {
+    let m = window_menu(.Audio)
+    let (_, top) = m.place(false)
+    assert m.click(false, .Some((VALUES + METER, top + 3)), SHOWN) is .None && times_louder(m) == 7
+    m.drag(VALUES.to_f64() + 40.0, SHOWN)
+    assert times_louder(m) == 2
+    m.drag(VALUES.to_f64() + 32.0, SHOWN)
+    assert times_louder(m) == 0
+    let horde = window_menu(.HordeStart)
+    horde.set_extra(.StartWave, 1)
+    let (_, first) = horde.place(false)
+    assert horde.click(false, .Some((VALUES, first + 12 + 3)), SHOWN) is .None && horde.has_long_bar(false)
+    let reached = [false; 101]
+    for step in 0..=600 {
+        horde.drag(VALUES.to_f64() + step.to_f64() / 10.0, SHOWN)
+        reached[horde.extra(.StartWave).to_u64()] = true
+    }
+    assert reached[1..].all { is_there => is_there }
+}
+
+test "the sample of the crosshair stands in its row, unless it is off or the row does not show" {
+    let m = window_menu(.Hud)
+    let (_, top) = m.place(false)
+    assert m.sample_place(false) is .None
+    m.set_extra(.Crosshair, 1)
+    assert m.sample_place(false) == .Some((SAMPLE, top + 12 * 2))
+    // On a wide monitor there is one more row before it.
+    m.wide = true
+    assert m.sample_place(false) == .Some((SAMPLE, top + 12 * 3))
+    m.page = .Display
+    assert m.sample_place(false) is .None
+    m.page = .Hud
+    m.open = false
+    assert m.sample_place(false) is .None
+}
+
+test "a question takes a click on one of its answers, and a no goes back to the menu" {
+    let m = window_menu(.Main)
+    m.ask(.Quit { text: 0, doom2: false })
+    let line = question_top(live_lines(.Quit { text: 0, doom2: false }, m.names)) + 12 * 3 + 3
+    assert m.click(false, .Some((160, 20)), SHOWN) is .None
+    assert m.click(false, .Some((120, line)), SHOWN) == .Some(.Character('Y'))
+    assert m.click(false, .Some((200, line)), SHOWN) == .Some(.Character('N'))
+    assert ask(mut m, [.Character('N')])?.len() > 0 && m.open && m.prompt is .None && m.page == .Main
+    // Without a menu below there is nothing to go back to.
+    m.open = false
+    ask(mut m, [.Function(10), .Escape])?
+    assert !m.open
+}
+
+test "escape goes back page by page to the one that a key opened" {
+    let m = Menu.new()
+    m.live = true
+    ask(mut m, [.Escape, .Character('O'), .Enter, .Character('C'), .Enter, .Enter])?
+    assert m.page == .Keys
+    ask(mut m, [.Escape])?
+    assert m.page == .Controls && m.open
+    ask(mut m, [.Escape, .Escape])?
+    assert m.page == .Main && m.open
+    ask(mut m, [.Escape])?
+    assert !m.open
+    ask(mut m, [.Function(4), .Escape])?
+    assert !m.open && m.page == .Audio
+}
+
+test "the rows of a long page stay while the mouse moves over them" {
+    let m = window_menu(.Pad)
+    m.set_extra(.TextSize, 1)
+    let (_, top) = m.place(false)
+    for row in [0u64, 7, 3, 7] {
+        m.point(false, (100, top + 12 * row + 3))
+        assert m.item == row && m.first_shown(11) == 0
+    }
+    ask(mut m, [.Down, .Down])?
+    assert m.item == 9 && m.first_shown(11) == 2
+    m.point(false, (100, top + 3))
+    assert m.item == 2 && m.first_shown(11) == 2
+}
+
+test "the pages of the options have every option once, but for the size of the HUD" {
+    for horde in [false, true] {
+        let m = window_menu(.Options)
+        m.horde = horde
+        m.wide = true
+        m.has_voxels = true
+        m.instruments = true
+        m.adaptive = true
+        let counts = [0u64 for _ in EXTRAS]
+        for page in [Page.Display, .Video, .Hud, .Gameplay, .Access, .Controls, .Audio, .Horde] {
+            // Neither game leads to the other one's page.
+            if horde && page == .Gameplay || !horde && page == .Horde { continue }
+            m.page = page
+            for item in m.items(false) { if item.act is .Extra(extra) { counts[extra.index()] += 1 } }
+        }
+        for i in 0..counts.len() {
+            let elsewhere = i == Extra.StartWave.index() || !horde && (i == Extra.Thinking.index() || i == Extra.Counter.index()) || horde && (i == Extra.Autosave.index() || i == Extra.Shared.index() || i == Extra.ShowRate.index())
+            assert counts[i] == if elsewhere { 0 } else if i == Extra.HudSize.index() { 2 } else { 1 }
+        }
+    }
+}
+
+test "the page of the HUD goes back to the display, and gameplay to the options" {
+    let m = Menu.new()
+    m.live = true
+    ask(mut m, [.Escape, .Character('O'), .Enter, .Character('D'), .Enter, .Character('H'), .Enter])?
+    assert m.page == .Hud
+    ask(mut m, [.Escape, .Escape])?
+    assert m.page == .Options && m.open
+    ask(mut m, [.Character('G'), .Enter])?
+    assert m.page == .Gameplay
+    ask(mut m, [.Escape])?
+    assert m.page == .Options
+}
+
+test "the size of the HUD goes up to large and down to small" {
+    let m = window_menu(.Hud)
+    m.step_extra(.HudSize, true)
+    assert m.extra(.HudSize) == 1
+    m.step_extra(.HudSize, false)
+    m.step_extra(.HudSize, false)
+    assert m.extra(.HudSize) == 2
+}

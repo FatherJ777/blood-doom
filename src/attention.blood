@@ -1,0 +1,174 @@
+namespace boom
+
+// Keeps the controller working when another program opens a window by itself. Windows does not count a controller as
+// somebody at the computer. After a while without keyboard and mouse it lets any program come to the front, and the
+// game would no longer hear the controller until somebody clicks it.
+//
+// So a full screen stays above all other windows as long as the game has the focus, and while a controller plays, the
+// game asks Windows to leave the focus to it. If another program takes it all the same, the controller goes on as long as
+// the picture can be seen, and the game comes back by itself. Whoever uses the keyboard or the mouse decides alone: then
+// the controller belongs to the other window, and the game goes below it.
+//
+// Only Windows tells enough for that. Elsewhere a lost focus counts as wanted.
+
+/// The file with the last times that this happened. It names the other program, and nothing leaves the computer.
+priv const LAST_FOCUS: str = "last-focus.txt"
+
+/// So long without keyboard and mouse means that nobody asked for the other window. In microseconds, as all that follows.
+priv const QUIET: u64 = 1000000
+/// How far the pointer has to go before somebody uses the other window, in pixels. A mouse on a desk can tremble.
+priv const FAR: i32 = 40
+/// So long after a change of the focus the pointer may jump, as some windows move it.
+priv const SETTLES: u64 = 600000
+/// So long after it lost the focus an exclusive full screen makes room, unless it comes back.
+priv const MAKES_ROOM: u64 = 300000
+/// So long after the game itself opened something, or after the button of the system on the controller, another window
+/// is wanted.
+priv const EXPECTED: u64 = 10000000
+/// How often the game asks to stay in front.
+priv const ASK_AGAIN: u64 = 1000000
+/// When it tries to come back after it lost the focus. After that it leaves the other window alone.
+priv const RETURNS: [u64; 3] = [250000, 1000000, 3000000]
+/// Two programs must not fight for the front: in this time it comes back no more than so many times.
+priv const LONG: u64 = 60000000
+priv const MOST_RETURNS: u64 = 5
+/// So long after the program has opened its window that window belongs in front: somebody has just started the game.
+priv const ARRIVES: u64 = 5000000
+
+priv fn nowhere() -> (i32, i32) { (0, 0) }
+
+priv struct Attention {
+    /// Off for tests.
+    priv works: bool = true
+    /// When somebody last used the keyboard or mouse in the game.
+    priv hands: u64 = 0
+    /// Where the pointer was when the focus went, and until when it may still jump.
+    priv at: (i32, i32) = nowhere()
+    priv settles: u64 = 0
+    /// Whether another window came by itself, since when there is another one, and how often the game tried to come back.
+    priv kept: bool = false
+    priv since: u64 = 0
+    priv tries: u64 = 0
+    /// Whether the other window hides the picture.
+    priv covered: bool = false
+    /// Until when another window is expected.
+    priv expects: u64 = 0
+    /// Until when the game has only just been started, see `ARRIVES`.
+    priv arrives: u64 = 0
+    /// Whether Windows leaves the focus to the game, and when to ask again.
+    priv holds: bool = false
+    priv asks: u64 = 0
+    /// Whether the window is above all others, and whether it has made room since it lost the focus.
+    priv on_top: bool = false
+    /// Until when it goes below the window that somebody has chosen, which can take a moment to come.
+    priv sinks: u64 = 0
+    priv made_room: bool = false
+    /// When it tried to come back, in the last while.
+    priv returns: Vec<u64> = []
+}
+
+/// Whether the controller plays although another window has the focus.
+priv fn plays_without_focus(t: Attention) -> bool { t.kept && !t.covered }
+
+/// Takes what somebody does in the game with the keyboard or mouse.
+priv fn see_hands(mut t: Attention, event: sdl.Event, now: u64) {
+    if event is .Key { down: true, .. } || event is .Button { down: true, .. } { t.hands = now }
+    if event is .Motion { x, y, .. } && x.abs() + y.abs() > 3 { t.hands = now }
+}
+
+/// For how long nobody has used the keyboard or the mouse in the game.
+priv fn rest(t: Attention, now: u64) -> u64 { now - t.hands }
+
+/// Another window has the focus now.
+priv fn lose_focus(mut t: Attention, by_pad: bool, hands: Option<sdl.Hands>, now: u64) {
+    t.kept = false
+    t.since = now
+    t.made_room = false
+    let .Some(seen) = hands else { return }
+    if !t.works || seen.acts || now < t.expects { return }
+    // Right after the start it does not matter what somebody plays with.
+    if now >= t.arrives && (!by_pad || rest(t, now) < QUIET) { return }
+    t.kept = true
+    t.covered = false
+    t.at = seen.at
+    t.settles = now + SETTLES
+    t.tries = 0
+}
+
+/// The window has just opened. Windows can leave it behind the others, as nobody has clicked it yet, so until it has the
+/// focus it counts as one that another program has covered.
+priv fn arrive(mut t: Attention, now: u64) {
+    t.arrives = now + ARRIVES
+    t.kept = true
+    t.since = now
+    t.settles = now + SETTLES
+    t.tries = 0
+}
+
+/// The game has the focus again.
+priv fn regain_focus(mut t: Attention) { t.kept = false }
+
+/// Looks at what has happened since. Whether to try to come back now.
+priv fn follow_front(mut t: Attention, hands: Option<sdl.Hands>, covered: bool, now: u64) -> bool {
+    if !t.kept { return false }
+    if hands is .Some(seen) {
+        // The double click that starts the game can still be held, and then the hand leaves the mouse.
+        let starts = now < t.arrives
+        if now < t.settles || starts { t.at = seen.at }
+        if seen.acts && !(starts && now < t.settles) || (seen.at.0 - t.at.0).abs() + (seen.at.1 - t.at.1).abs() > FAR {
+            // Somebody uses the other window.
+            t.kept = false
+            return false
+        }
+    }
+    t.covered = covered
+    if t.tries >= RETURNS.len() || now - t.since < RETURNS[t.tries] { return false }
+    t.tries += 1
+    t.returns = [at for at in t.returns if now - at < LONG]
+    if t.returns.len() >= MOST_RETURNS { return false }
+    t.returns.push(now)
+    t.settles = now + SETTLES
+    true
+}
+
+/// Does what is due in a tic, with the real window. Whether the controller counts.
+priv fn mind_front(mut t: Attention, window: sdl.Window, focused: bool, by_pad: bool, now: u64) -> bool needs { sdl.Sdl } {
+    if !t.works { return focused }
+    if focused {
+        if by_pad && now >= t.asks && now >= t.expects {
+            t.asks = now + ASK_AGAIN
+            // Alt and a click take it back at once, and then it stays that way until the keyboard and mouse rest.
+            if rest(t, now) >= QUIET { t.holds = sdl.hold_front(true) || t.holds }
+        } else if t.holds && !by_pad { let_others(mut t) }
+    } else if follow_front(mut t, sdl.look_at_hands(), window.is_covered(t.on_top), now) {
+        window.come_back()
+        // That has changed the order of the windows.
+        t.on_top = false
+    }
+    if (focused || t.kept) && now >= t.expects && window.mode() != .Framed {
+        t.on_top = window.stay_on_top()
+    } else if t.on_top {
+        window.give_way()
+        t.on_top = false
+        t.sinks = now + SETTLES
+    }
+    if !focused && !t.kept && now < t.sinks { window.go_below() }
+    if focused { return true }
+    if !t.kept && !t.made_room && now - t.since >= MAKES_ROOM {
+        t.made_room = true
+        if sdl.look_at_hands() is .Some(_) && window.mode() == .Exclusive { window.minimize() }
+    }
+    plays_without_focus(t)
+}
+
+/// Lets other windows come to the front again.
+priv fn let_others(mut t: Attention) needs { sdl.Sdl } {
+    if t.holds { let _ = sdl.hold_front(false) }
+    t.holds = false
+}
+
+/// The game is about to open another window, or somebody asked the system for one.
+priv fn expect_window(mut t: Attention, now: u64) needs { sdl.Sdl } {
+    let_others(mut t)
+    t.expects = now + EXPECTED
+}

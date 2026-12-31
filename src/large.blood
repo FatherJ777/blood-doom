@@ -1,0 +1,170 @@
+namespace boom
+
+// Larger messages, menus and status bar for a window, or a smaller bar. They are drawn as always, but on screens of
+// their own, which then lie over the picture with larger or smaller pixels.
+
+priv const LARGE_MESSAGE: f64 = 2.0
+priv const LARGE_MENU: f64 = 1.5
+/// The bar is never wider than the picture, so only a wide one has it so large.
+priv const LARGE_BAR: f64 = 1.5
+/// Of the numbers in the corners of the largest view, where the picture is wide enough for them.
+priv const LARGE_CORNERS: f64 = 1.75
+priv const LARGE_STATS: f64 = 1.5
+/// Of the bar, the corners and the counts of the level. A page this small still reaches the edges of a picture of 32:9.
+priv const SMALL_HUD: f64 = 2.0 / 3.0
+/// The rows that the largest bar takes from what is above it.
+priv const LARGE_BAR_ROWS: u64 = 16
+priv const BAR_ROWS: f64 = 32.0
+/// The rows that stay free above and below a menu.
+priv const MENU_EDGE: f64 = 3.0
+/// Half of the columns that a menu has at least, so that its size does not change with its words.
+priv const MENU_HALF: u64 = 142
+
+/// A screen or a page without anything.
+priv fn clear_page(width: u64) -> Vec<u8> { Vec.filled(width * draw.HEIGHT, draw.CLEAR) }
+
+/// Takes the options before a step is drawn.
+priv fn choose_sizes(mut s: Screen, m: ui.Menu) {
+    s.large_text = s.live && m.has(.TextSize)
+    let hud = if s.live { m.extra(.HudSize) } else { 0 }
+    s.large_bar = hud == 1
+    s.small_bar = hud == 2
+    s.words.clear()
+    s.menus.clear()
+}
+
+/// Whether the numbers over the view have another size than those of v1.9, and so a page of their own.
+priv fn has_own_size(s: Screen) -> bool { s.large_bar || s.small_bar }
+
+/// How large the counts of the level are.
+priv fn stats_zoom(s: Screen) -> f64 { if s.large_bar { LARGE_STATS } else if s.small_bar { SMALL_HUD } else { 1.0 } }
+
+/// How large the status bar is.
+priv fn bar_zoom(wide: draw.Wide, a: App, s: Screen) -> f64 {
+    // The map and the border of the smaller views end where the usual bar starts.
+    if s.small_bar && !a.map.open && s.size >= 10 { return SMALL_HUD }
+    if s.large_bar { std.num.clamp(wide.visible() / 320.0, 1.0, LARGE_BAR) } else { 1.0 }
+}
+
+/// How large the numbers in the corners of the largest view are.
+priv fn corner_zoom(wide: draw.Wide, s: Screen) -> f64 {
+    if s.small_bar { return SMALL_HUD }
+    if s.large_bar { std.num.clamp(wide.used_columns() / ui.HUD_COLUMNS.to_f64(), 1.0, LARGE_CORNERS) } else { 1.0 }
+}
+
+/// The rows of the original's pixels that the status bar takes from the 3D view.
+priv fn bar_rows(wide: draw.Wide, a: App, s: Screen) -> f64 { if has_bar(a, s) { BAR_ROWS * bar_zoom(wide, a, s) } else { 0.0 } }
+
+priv fn has_bar(a: App, s: Screen) -> bool { shows_level(a) && !a.menu.shows_help() && (a.map.open || s.size < draw.LARGEST_VIEW.to_i32()) }
+
+/// Puts what has another size over the page.
+priv fn large_layers(mut wide: draw.Wide, a: App, s: Screen, g: play.Game, w: wad.Wad, mut page: Vec<u8>) {
+    let next: u64 = 1
+    let zoom = bar_zoom(wide, a, s)
+    // The border of the smaller views leaves no room.
+    if zoom != 1.0 && has_bar(a, s) && (a.map.open || s.size >= 10) {
+        let bar = clear_page(draw.PAGE_WIDTH)
+        for at in draw.STATUS_BAR_TOP * draw.PAGE_WIDTH..page.len() {
+            bar[at] = page[at]
+            // The view shows above a smaller one.
+            if zoom < 1.0 { page[at] = draw.CLEAR }
+        }
+        wide.set_layer(next, bar, zoom, 0.0, 200.0 * (1.0 - zoom))
+        next += 1
+    }
+    if has_own_size(s) && is_wide_view(a, s) && s.size > 10 {
+        let corners = clear_page(draw.PAGE_WIDTH)
+        let size = corner_zoom(wide, s)
+        let (left, right) = wide.shown_columns(size)
+        // A WAD with broken pictures goes without them.
+        let _ = try s.bar.draw_hud(mut corners, w, g, left, right)
+        wide.set_layer(next, corners, size, 0.0, 200.0 * (1.0 - size))
+        next += 1
+    }
+    if has_own_size(s) && a.menu.has(.Stats) && shows_level(a) {
+        let stats = clear_page(draw.PAGE_WIDTH)
+        add_stats(mut stats, wide, a, s, g, w)
+        wide.set_layer(next, stats, stats_zoom(s), 0.0, 200.0 * (1.0 - stats_zoom(s)))
+        next += 1
+    }
+    if s.large_text {
+        // What to do in a rewind and after a death. The row that keeps its place is the first in a rewind and in horde mode,
+        // which has words of its own above, and the last after other deaths, as the status bar is below.
+        let lines = clear_page(draw.PAGE_WIDTH)
+        add_rewind(mut lines, a, s, g, w)
+        let fixed = if a.intermission.on { 200.0 } else if a.rewind.on { 42.0 } else if a.menu.horde { 142.0 } else { 160.0 }
+        wide.set_layer(next, lines, LARGE_MENU, 0.0, fixed * (1.0 - LARGE_MENU))
+        next += 1
+    }
+    if used(s.words) is .Some(area) {
+        // From the corner of the picture.
+        let zoom = std.num.clamp(wide.visible() / (area.end + 4).to_f64(), 1.0, LARGE_MESSAGE)
+        wide.set_layer(next, on_page(s.words), zoom, 160.0 * zoom - wide.used_columns() / 2.0, 0.0)
+        next += 1
+    }
+    if used(s.menus) is .Some(area) {
+        let (zoom, lower) = menu_place(wide, a, s, g, area)
+        wide.set_layer(next, on_page(s.menus), zoom, 0.0, lower, true)
+        next += 1
+    }
+    wide.drop_layers(next)
+}
+
+/// How large the menu is, and how much lower its top is than that of the picture.
+priv fn menu_place(wide: draw.Wide, a: App, s: Screen, g: play.Game, area: Used) -> (f64, f64) {
+    if !s.large_text { return (1.0, 0.0) }
+    let half = std.num.max(std.num.max(160 - std.num.min(area.first, 160), std.num.max(area.end, 160) - 160), MENU_HALF)
+    let (top, bottom) = a.menu.extent(g.doom2) ?? (area.top, area.bottom)
+    // As large as all of it fits.
+    let fits = std.num.min(wide.visible() / (half * 2 + 6).to_f64(), (200.0 - 2.0 * MENU_EDGE) / (bottom - top).to_f64())
+    let zoom = std.num.clamp(fits, 1.0, LARGE_MENU)
+    (zoom, if zoom > 1.0 { 100.0 - (top + bottom).to_f64() / 2.0 * zoom } else { 0.0 })
+}
+
+/// The pixel of the menu's screen under a place of the window, where the picture is at `place`. None beyond the screen.
+priv fn menu_pixel(wide: draw.Wide, a: App, s: Screen, g: play.Game, place: [i32; 4], x: i32, y: i32) -> Option<(u64, u64)> {
+    let .Some((column, row)) = menu_point(wide, a, s, g, place, x, y) else { return .None }
+    if column < 0.0 || column >= 320.0 || row < 0.0 || row >= 200.0 { return .None }
+    .Some((column.to_i32().to_u64(), row.to_i32().to_u64()))
+}
+
+/// The same with the parts of a pixel, and also beyond the screen.
+priv fn menu_point(wide: draw.Wide, a: App, s: Screen, g: play.Game, place: [i32; 4], x: i32, y: i32) -> Option<(f64, f64)> {
+    let .Some(area) = used(s.menus) else { return .None }
+    if place[2] < 1 || place[3] < 1 { return .None }
+    let (zoom, lower) = menu_place(wide, a, s, g, area)
+    let column = 160.0 + ((x - place[0]).to_f64() / place[2].to_f64() - 0.5) * wide.visible() / zoom
+    let row = ((y - place[1]).to_f64() / place[3].to_f64() * 200.0 - lower) / zoom
+    .Some((column, row))
+}
+
+/// The part of a screen with anything on it, with the first row and column and those after the last.
+@derive(Copy)
+priv struct Used {
+    priv top: u64
+    priv bottom: u64
+    priv first: u64
+    priv end: u64
+}
+
+priv fn used(screen: Vec<u8>) -> Option<Used> {
+    let area = Used { top: draw.HEIGHT, bottom: 0, first: draw.WIDTH, end: 0 }
+    for at in 0..screen.len() {
+        if screen[at] == draw.CLEAR { continue }
+        let (x, y) = (at % draw.WIDTH, at / draw.WIDTH)
+        area.top = std.num.min(area.top, y)
+        area.bottom = y + 1
+        area.first = std.num.min(area.first, x)
+        area.end = std.num.max(area.end, x + 1)
+    }
+    if area.bottom == 0 { .None } else { .Some(area) }
+}
+
+/// A screen in the middle of a page.
+priv fn on_page(screen: Vec<u8>) -> Vec<u8> {
+    let page = clear_page(draw.PAGE_WIDTH)
+    for row in 0..draw.HEIGHT {
+        for x in 0..draw.WIDTH { page[row * draw.PAGE_WIDTH + draw.PAGE_LEFT + x] = screen[row * draw.WIDTH + x] }
+    }
+    page
+}

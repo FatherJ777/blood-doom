@@ -1,0 +1,105 @@
+namespace boom
+
+/// Somebody who has not used the keyboard or mouse for long, on the clock of the game in microseconds.
+priv const LATER: u64 = 100000000
+
+priv const STILL: sdl.Hands = sdl.Hands { acts: false, at: (500, 400) }
+
+priv fn resting() -> Attention {
+    let t = Attention {}
+    see_hands(mut t, .Key { code: 26, down: true, repeated: false }, 1000000)
+    t
+}
+
+test "a window that comes by itself leaves the controller working, and the game comes back" {
+    let t = resting()
+    // A mouse that trembles on the desk.
+    see_hands(mut t, .Motion { x: 1, y: -1, at: (0, 0) }, LATER - 50000)
+    lose_focus(mut t, true, .Some(STILL), LATER)
+    assert plays_without_focus(t)
+    // The window moves the pointer, and later it trembles again.
+    assert !follow_front(mut t, .Some(sdl.Hands { acts: false, at: (900, 100) }), false, LATER + 100000)
+    for at in [300000u64, 1000000, 3000000] {
+        assert follow_front(mut t, .Some(sdl.Hands { acts: false, at: (903, 98) }), false, LATER + at)
+        assert !follow_front(mut t, .Some(sdl.Hands { acts: false, at: (902, 99) }), false, LATER + at + 30000)
+    }
+    assert !follow_front(mut t, .Some(sdl.Hands { acts: false, at: (902, 99) }), false, LATER * 2)
+    assert plays_without_focus(t)
+    regain_focus(mut t)
+    assert !plays_without_focus(t)
+    // The next one can come right after it.
+    lose_focus(mut t, true, .Some(STILL), LATER * 2 + 900000)
+    assert plays_without_focus(t)
+}
+
+test "whoever uses the keyboard or mouse decides where the controller goes" {
+    // Alt and Tab, or the mouse, right before.
+    for event in [sdl.Event.Key { code: 226, down: true, repeated: false }, .Button { number: 1, down: true, at: (0, 0) }, .Motion { x: 9, y: 0, at: (0, 0) }] {
+        let t = resting()
+        see_hands(mut t, event, LATER - 200000)
+        lose_focus(mut t, true, .Some(STILL), LATER)
+        assert !plays_without_focus(t) && !follow_front(mut t, .Some(STILL), false, LATER * 2)
+    }
+    // A click or a Windows key that the game does not see.
+    let t = resting()
+    lose_focus(mut t, true, .Some(sdl.Hands { acts: true, at: (500, 400) }), LATER)
+    assert !plays_without_focus(t)
+    // Somebody clicks in the window that came by itself, or moves the mouse there.
+    for hands in [sdl.Hands { acts: true, at: (500, 400) }, sdl.Hands { acts: false, at: (560, 400) }] {
+        t = resting()
+        lose_focus(mut t, true, .Some(STILL), LATER)
+        assert plays_without_focus(t)
+        assert !follow_front(mut t, .Some(hands), false, LATER + 800000)
+        assert !plays_without_focus(t) && !follow_front(mut t, .Some(STILL), false, LATER * 2)
+    }
+}
+
+test "the controller rests without a picture, on systems that do not tell, and where a window is expected" {
+    let t = resting()
+    lose_focus(mut t, true, .Some(STILL), LATER)
+    let _ = follow_front(mut t, .Some(STILL), true, LATER + 300000)
+    assert t.kept && !plays_without_focus(t)
+    lose_focus(mut t, true, .None, LATER)
+    assert !plays_without_focus(t)
+    lose_focus(mut t, false, .Some(STILL), LATER)
+    assert !plays_without_focus(t)
+    t.expects = LATER + 1
+    lose_focus(mut t, true, .Some(STILL), LATER)
+    assert !plays_without_focus(t)
+}
+
+test "the game does not fight for the front" {
+    let t = resting()
+    let back: u64 = 0
+    for round in 0u64..20 {
+        let now = LATER + round * 1000000
+        lose_focus(mut t, true, .Some(STILL), now)
+        if follow_front(mut t, .Some(STILL), false, now + 300000) { back += 1 }
+        assert plays_without_focus(t)
+        regain_focus(mut t)
+    }
+    assert back == MOST_RETURNS
+}
+
+test "a game that somebody has just started comes to the front" {
+    // The button of the double click is still down, and the pointer moves away.
+    let t = Attention {}
+    arrive(mut t, LATER)
+    assert !follow_front(mut t, .Some(sdl.Hands { acts: true, at: (500, 400) }), true, LATER + 100000)
+    for at in [300000u64, 1000000, 3000000] { assert follow_front(mut t, .Some(sdl.Hands { acts: false, at: (at.to_i32() / 1000, 0) }), true, LATER + at) }
+    // It has the focus, and another window takes it, although nobody plays with a controller.
+    regain_focus(mut t)
+    lose_focus(mut t, false, .Some(STILL), LATER + 3500000)
+    assert follow_front(mut t, .Some(STILL), true, LATER + 3800000)
+    // Somebody who clicks elsewhere in the meantime wants that.
+    let other = Attention {}
+    arrive(mut other, LATER)
+    assert !follow_front(mut other, .Some(sdl.Hands { acts: true, at: (500, 400) }), true, LATER + 800000)
+    assert !follow_front(mut other, .Some(STILL), true, LATER + 1100000)
+    // Later only the controller keeps it, as before.
+    let late = Attention {}
+    arrive(mut late, LATER)
+    regain_focus(mut late)
+    lose_focus(mut late, false, .Some(STILL), LATER + ARRIVES)
+    assert !follow_front(mut late, .Some(STILL), true, LATER + ARRIVES + 1000000)
+}

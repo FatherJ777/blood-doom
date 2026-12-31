@@ -1,0 +1,41 @@
+namespace play
+
+@overflow(wrap)
+priv fn next(mut seed: u32) -> u32 {
+    seed = seed * 1664525 + 1013904223
+    seed >> 4
+}
+
+test "a search from a shortcut ends where one from the root does" {
+    let seed: u32 = 5
+    for round in 0..6 {
+        // A tree of nodes with lines in all directions, also a few upright and level ones.
+        let l = Level {}
+        let reach: u32 = if round < 3 { 3000 } else { 30000 }
+        for _ in 0..200 {
+            l.vertices.push(Vertex { x: (next(mut seed) % (reach * 2)).to_i32() - reach.to_i32() << 16, y: (next(mut seed) % (reach * 2)).to_i32() - reach.to_i32() << 16 })
+        }
+        for i in 0u32..256 { l.subsectors.push(Subsector { first: 0, count: 1, sector: SectorId { index: i } }) }
+        let box = Bounds { top: 0, bottom: 0, left: 0, right: 0 }
+        for i in 0u32..255 {
+            let from: Vertex = l.vertices[(next(mut seed) % 200).to_u64()]
+            let dx = (next(mut seed) % 400).to_i32() - 200
+            let dy = (next(mut seed) % 400).to_i32() - 200
+            if i % 9 == 0 { dx = 0 } else if i % 9 == 1 { dy = 0 }
+            if dx == 0 && dy == 0 { dx = 1 }
+            let children: [Child; 2] = if i < 128 { [.Subsector { index: i * 2 }, .Subsector { index: i * 2 + 1 }] } else { [.Node { index: (i - 128) * 2 }, .Node { index: (i - 128) * 2 + 1 }] }
+            l.nodes.push(Node { x: from.x, y: from.y, dx: dx << 16, dy: dy << 16, bounds: [box, box], children })
+        }
+        let points: Vec<(i32, i32)> = []
+        for _ in 0..20000 {
+            points.push(((next(mut seed) % (reach * 2 + 400)).to_i32() - reach.to_i32() - 200 << 16 | (next(mut seed) & 0xffff).to_i32(), (next(mut seed) % (reach * 2 + 400)).to_i32() - reach.to_i32() - 200 << 16))
+        }
+        // Right on the lines of the nodes, and one step beside them.
+        for n in l.nodes { for k in -3i32..4 { points.push((n.x.wrapping_add(n.dx.wrapping_mul(k)).wrapping_add(k % 2), n.y.wrapping_add(n.dy.wrapping_mul(k)))) } }
+        let usual = [sector_at(l, x, y) for (x, y) in points]
+        l.shortcuts = find_shortcuts(l)
+        assert !l.shortcuts.starts.is_empty()
+        for i in 0..points.len() { assert sector_at(l, points[i].0, points[i].1) == usual[i] }
+        assert round >= 3 || l.shortcuts.starts.any { start => !(start is .Node(index) && index == 254) }
+    }
+}

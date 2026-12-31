@@ -1,0 +1,116 @@
+namespace patch
+
+// Small patches of our own. The numbers of frames, things and sounds are those of the original.
+
+priv fn made(lines: str) -> Result {
+    let w = Work.new()
+    w.apply("test.deh", std.bytes.of_str("Patch File for DeHackEd v3.0\n\nDoom version = 19\nPatch format = 6\n\n$lines\n"))
+    w.finish()
+}
+
+test "a patch without anything in it leaves the game as it was" {
+    let r = made("Thing 1 (Player)")
+    assert r.tables.states.is_empty() && r.tables.kinds.is_empty() && r.tables.mark == 0
+    assert r.tables.notes.is_empty()
+}
+
+test "fields of a thing" {
+    let r = made("Thing 2 (Trooper)\r\nHit points = 77\r\nSpeed = 12\r\nWidth = 1966080\r\nMass = 0\r\nAlert sound = 1\r\nFar attack frame = 0\r\nBits = SOLID+SHOOTABLE+COUNTKILL")
+    let info = r.tables.kind(.Possessed)
+    assert info.health == 77 && info.speed == 12 && info.radius == 30 << 16 && info.mass == 1
+    assert info.see_sound == .Some(.Pistol) && info.missile is .None
+    assert info.flags.solid && info.flags.shootable && info.flags.count_kill && !info.flags.missile
+    assert r.tables.mark != 0 && r.tables.notes.is_empty()
+    // All others are as they were.
+    assert r.tables.kind(.Troop).health == play.KINDS[play.Kind.Troop.index()].health
+}
+
+test "numbers that make no sense do not stop the game" {
+    let r = made("Thing 2 (x)\nHit points = 99999999999999\nWidth = -5\nHeight = 2147483647\nMissile damage = -2147483648\nPain sound = 9999\nDeath frame = -7\nThing 0\nFrame 5\nDuration = -99\nWeapon 1 (x)\nShooting frame = 0")
+    let info = r.tables.kind(.Possessed)
+    assert info.radius == 0 && info.pain_sound is .None && info.death is .None
+    assert r.tables.state(play.FRAMES[4]).tics == -1
+    assert r.tables.weapon(.Pistol).states.attack == play.WEAPONS[1].attack
+    assert r.tables.notes.len() >= 3
+}
+
+test "frames and pointers" {
+    let r = made("Frame 176\nDuration = 2\nNext frame = 174\nSprite subnumber = 32769\nPointer 5 (Frame 174)\nCodep Frame = 185\n\n[CODEPTR]\nFRAME 175 = Chase\nFrame 176 = NULL")
+    let state = r.tables.state(play.FRAMES[175])
+    assert state.tics == 2 && state.next == .Some(play.FRAMES[173]) && state.bright && state.frame == 1 && state.action == .None
+    assert r.tables.state(play.FRAMES[173]).action == play.STATES[play.FRAMES[184].index()].action
+    assert r.tables.state(play.FRAMES[174]).action == .Object(.Chase)
+}
+
+test "ammunition has another order in patches" {
+    let r = made("Ammo 2 (Cells)\nMax ammo = 999\nAmmo 3 (Rockets)\nPer ammo = 5\nWeapon 1 (Pistol)\nAmmo type = 2\nMisc 0\nInitial Bullets = 7\nMonsters Infight = 221")
+    assert r.tables.amounts.most_ammo[play.Ammo.Cells.index()] == 999 && r.tables.amounts.loads[play.Ammo.Rockets.index()] == 5
+    assert r.tables.weapon(.Pistol).ammo == .Some(.Cells)
+    assert r.tables.amounts.bullets == 7 && r.tables.amounts.infighting
+}
+
+test "texts change nothing in play" {
+    let r = made("[STRINGS]\nGOTARMOR = A fine\\nhat\nHUSTR_E1M1 = one \\\n  two\n\n[PARS]\npar 1 1 44\npar 7 55\n\nText 4 5\nE1M1NEWTT")
+    assert r.tables.mark == 0 && r.tables.kinds.is_empty()
+    assert r.tables.text(["GOTARMOR"]) == .Some("A fine\nhat") && r.tables.text(["HUSTR_E1M1"]) == .Some("one two")
+    assert r.tables.pars.len() == 2 && r.tables.pars[0].seconds == 44 && r.tables.pars[1].episode == 0
+    assert r.lumps == [("D_E1M1", "D_NEWTT")]
+}
+
+test "a sprite with another name keeps its item" {
+    let r = made("Text 4 4\nARM1HATS")
+    let state = play.KINDS[(play.Tables {}.kind_of(2018) ?? .Player).index()].spawn ?? play.FRAMES[0]
+    assert r.tables.state(state).sprite == b"HATS" && r.tables.items[state.index()] == 2018
+    assert r.tables.mark == 0
+}
+
+test "old binary patches are left out with a note" {
+    let old = Work.new()
+    old.apply("old.deh", [1, 2, 3, 200, 0, 10])
+    assert old.finish().tables.notes.len() == 1
+}
+
+test "things, frames and sounds past the last of the original" {
+    let r = made("Thing 151 (x)\nID # = 20151\nHit points = 5\nInitial frame = 1100\nAlert sound = 700\nMBF21 Bits = LOGRAV+BOSS\nProjectile group = -1\nDropped item = 12\n\nFrame 1100\nSprite number = 300\nDuration = 7\nNext frame = 1100\n\n[SPRITES]\n300 = NEWX\n\n[SOUNDS]\n700 = GROWL")
+    let kind = r.tables.kind_of(20151) ?? .Player
+    let info = r.tables.kind(kind)
+    assert info.health == 5 && info.see_sound is .Some
+    let spawn = info.spawn ?? play.FRAMES[0]
+    let state = r.tables.state(spawn)
+    assert state.sprite == b"NEWX" && state.tics == 7 && state.next == .Some(spawn)
+    let more = r.tables.more(kind)
+    assert more.traits == play.LOW_GRAVITY | play.BOSS && more.missile_group == -1 && more.drops is .Some
+    assert r.tables.mark != 0
+}
+
+test "Legacy of Rust's own fields" {
+    let r = made("Thing 12\nPickup message = USER_FUEL\nMin respawn tics = 100\nRespawn dice = 9\nName1 = Tank\nRetro Bits = CASTSHADOW\n\nWeapon 1 (Pistol)\nCarousel icon = SMFLAM\n\n[STRINGS]\nUSER_FUEL = Fuel!")
+    let kind = play.THINGS[11]
+    assert r.tables.pickup_name(kind.index()) == .Some("USER_FUEL") && r.tables.text(["USER_FUEL"]) == .Some("Fuel!")
+    assert r.tables.more(kind).back_after == 100 && r.tables.more(kind).back_luck == 9
+    assert r.tables.notes.is_empty()
+}
+
+test "generic attacks take their numbers from the frame" {
+    let r = made("Frame 185\nArgs2 = 3\nArgs3 = 9\n\nFrame 186\nMBF21 Bits = SKILL5FAST\n\nWeapon 1 (Pistol)\nAmmo per shot = 3\nMBF21 Bits = SILENT\n\n[CODEPTR]\nFrame 185 = MonsterBulletAttack")
+    let id = play.FRAMES[184]
+    assert r.tables.state(id).action != play.STATES[id.index()].action
+    let more = r.tables.state_more[id.index()]
+    // What the patch leaves out has the usual value: one bullet, 3 to 15 points.
+    assert more.args[1] == 3 && more.args[2] == 9 && more.args[0] == 0
+    assert r.tables.state_more[play.FRAMES[185].index()].fast
+    assert r.tables.weapon_more(.Pistol).shot == 3 && r.tables.weapon_more(.Pistol).traits == play.SILENT
+}
+
+test "any damaged patch is read to its end" {
+    let whole = "Patch File for DeHackEd v3.0\nThing 2 (x)\nHit points = 5\nText 4 4\nARM1HATS\nFrame 9\nDuration = 5\nPointer 3 (Frame 9)\nCodep Frame = 12\nCheat 0\nGod mode = abc\nText 99999 5\nx\n[PARS]\npar 1\nInclude x\nThing -1\nWeapon 99\n[CODEPTR]\nFrame x = y\n"
+    let data = std.bytes.of_str(whole)
+    for cut in 0..data.len() {
+        let w = Work.new()
+        w.apply("cut", data[..cut])
+        let turned: Vec<u8> = [c for c in data]
+        turned[cut] = (cut * 37 % 256).to_u8()
+        w.apply("turned", turned)
+        assert w.finish().tables.state_count() >= play.STATES.len()
+    }
+}

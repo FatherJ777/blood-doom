@@ -1,0 +1,43 @@
+namespace boom
+
+// The pointer of the system in the menus. It hides while somebody uses the controller, and a mouse that only trembles on
+// the desk neither brings it back nor chooses a row.
+
+/// How far a mouse has to go to take the pointer back from the controller, in one movement without a rest of so many
+/// microseconds. On a desk it trembles, but stays where it is.
+priv const TAKEN_BACK: i32 = 24
+priv const MOUSE_REST: u64 = 300000
+
+priv struct Pointer {
+    /// Whether the controller has hidden it.
+    priv hidden: bool = false
+    /// How far the mouse has gone since, to the right and down, and when it last moved.
+    priv way: [i32; 2] = [0; 2]
+    priv moved: u64 = 0
+}
+
+/// Hides it, because somebody uses the controller.
+priv fn hide(mut p: Pointer) needs { sdl.Sdl } {
+    p.way = [0; 2]
+    if p.hidden { return }
+    p.hidden = true
+    let _ = sdl.Sdl.show_cursor(0)
+}
+
+/// Shows it again if the controller has hidden it.
+priv fn give_back(mut p: Pointer) needs { sdl.Sdl } {
+    if !p.hidden { return }
+    p.hidden = false
+    let _ = sdl.Sdl.show_cursor(1)
+}
+
+/// Whether a movement of the mouse counts in the menus. After the controller only a real one does.
+priv fn takes_back(mut p: Pointer, x: i32, y: i32, now: u64) -> bool {
+    if !p.hidden { return true }
+    if now - p.moved > MOUSE_REST { p.way = [0; 2] }
+    p.moved = now
+    p.way = [p.way[0] + x, p.way[1] + y]
+    if p.way[0].abs() + p.way[1].abs() < TAKEN_BACK { return false }
+    p.hidden = false
+    true
+}

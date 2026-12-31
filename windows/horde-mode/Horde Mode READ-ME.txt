@@ -1,0 +1,12 @@
+HORDE MODE FOR BLOOD DOOM
+=========================
+
+Waves of up to 5,000 demons in one big arena. It needs Blood Doom and your own DOOM II.
+
+1. Put "Play Horde Mode (needs Doom II).exe" in the folder "Blood Doom", right beside "Play Doom.exe".
+2. Put your doom2.wad in the folder "wads" there. A copy from Steam or GOG is found without that.
+3. Double-click "Play Horde Mode (needs Doom II).exe". Horde Mode is now also in the game:
+   press Esc and choose "Change Game".
+
+There are no saves. The game keeps a replay of every run.
+To take horde mode out again, delete the .exe file from step 1.

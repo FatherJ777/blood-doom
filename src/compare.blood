@@ -1,0 +1,237 @@
+namespace boom
+
+// Horde mode can show two games beside each other: the one that somebody plays, in the right half, and a copy of it, in
+// which the monsters think as in v1.9. See "The comparison" in `docs/horde.md`.
+
+/// The copy, and what the pictures of both need.
+priv struct Twin {
+    priv on: bool = false
+    priv game: play.Game = play.Game {}
+    priv run: Run = Run {}
+    priv before: Places = Places {}
+    priv left: draw.Wide = draw.Wide.new()
+    priv right: draw.Wide = draw.Wide.new()
+}
+
+/// The bits of a command for another weapon.
+priv const OTHER_WEAPON: u8 = 4
+priv const WEAPON_BITS: u8 = 0x38
+/// What both keep of the usual size, as a half shows only little of the sides.
+priv const LOOK_ROUND: f64 = 0.8
+priv const LARGE_LABEL: f64 = 1.5
+/// The side of the maps, of 200 rows: in a corner, and with the key for the map.
+priv const MAP_ROWS: f64 = 60.0
+priv const LARGE_MAP_ROWS: f64 = 152.0
+
+priv const NO_WALK: str = "SAME WAVE, SAME SPOT, SAME SHOTS"
+
+/// Takes from a command what would make both games differ by more than their monsters: the player cannot walk, use
+/// something or take the fist, which turns towards what it hits.
+priv fn stand(mut c: play.Command) {
+    c.forward = 0
+    c.side = 0
+    // A pause and a save have the highest bit.
+    if c.buttons & 0x80 != 0 { return }
+    c.buttons &= 0xfd
+    if c.buttons & OTHER_WEAPON != 0 && c.buttons & WEAPON_BITS == 0 { c.buttons &= 0xfb }
+}
+
+/// Runs the tic of the copy, before that of the game itself. `acts` says whether time goes on.
+priv fn turn_twin(mut t: Twin, mut a: App, g: play.Game, acts: bool, commands: [play.Command; 4], chosen: Option<play.Weapon>) needs { std.tasks.Tasks } {
+    if !a.run.compares {
+        if t.on { t = Twin {} }
+        return
+    }
+    if std.mem.take(mut a.run.forks) {
+        t.on = true
+        t.game = g.clone()
+        t.run = a.run.clone()
+        t.run.thinks = false
+    } else if t.on && acts { horde.act(mut t.game, mut t.run) }
+    if !t.on || !acts { return }
+    if chosen is .Some(weapon) { play.choose_weapon(mut t.game, t.game.viewpoint, weapon) }
+    t.before = places(t.game)
+    t.game.waits = t.run.hold > 0
+    t.game.finished_tics = t.game.level.time.to_u64()
+    play.tic(mut t.game, commands)
+    // Only the game itself is heard.
+    t.game.sounds.clear()
+    t.game.players[t.game.viewpoint].message = .None
+}
+
+priv fn shows_twin(t: Twin, a: App) -> bool { t.on && a.run.compares && shows_level(a) && !a.title.on && !a.menu.shows_help() }
+
+/// Draws both halves, and over them what both share.
+priv fn draw_twins(
+    mut wide: draw.Wide, mut m: Smooth, a: App, s: Screen, mut g: play.Game, art: draw.Art, part: i64, waiting: u32,
+) needs { std.tasks.Tasks } {
+    let t = std.mem.replace(mut m.twin, Twin {})
+    // While an open menu stops the game, both stand where they are.
+    let moves = !g.paused && !g.waits
+    let way = if moves { part } else { WHOLE }
+    let half = wide.width / 2
+    if !a.map.open {
+        // Both show the same models, which are too large to have twice.
+        t.left.models = std.mem.take(mut wide.models)
+        look_half(mut t.left, wide, a, s, mut t.game, art, mut t.before, way, m.turned, waiting)
+        t.right.models = std.mem.take(mut t.left.models)
+        look_half(mut t.right, wide, a, s, mut g, art, mut m.before, way, m.turned, waiting)
+        wide.models = std.mem.take(mut t.right.models)
+        let line = std.num.max(wide.height / 360, 1)
+        let (width, stride) = (wide.width, wide.stride)
+        let (left, right): (view draw.Wide, view draw.Wide) = (t.left, t.right)
+        std.tasks.par_for_chunks_mut(mut wide.pixels.view_of_mut(), stride) { y, mut row =>
+            let start = width - half
+            let _ = std.slice.copy_from(mut row[..half], left.pixels[y * left.stride..y * left.stride + half])
+            let _ = std.slice.copy_from(mut row[start..width], right.pixels[y * right.stride..y * right.stride + half])
+            for x in half - line..start + line { row[x] = 0xe8e8e8 }
+        }
+    }
+    let floors: view Vec<i32> = g.crowd.floors
+    draw_dots(mut wide, 0, half, t.game, floors, t.run.half, a.map.open, t.before, way)
+    draw_dots(mut wide, wide.width - half, half, g, floors, a.run.half, a.map.open, m.before, way)
+
+    wide.set_palette(art, shown_palette(s.colours, a.menu))
+    wide.forget()
+    let page = clear_page(draw.PAGE_WIDTH)
+    let large = clear_page(draw.PAGE_WIDTH)
+    let quarter = wide.visible() / 4.0
+    if !a.menu.open {
+        // A WAD without the letters goes without the words.
+        let _ = try write_labels(mut page, mut large, quarter, s.letters, art.wad, t.run, a.run)
+    }
+    wide.set_page(page)
+    wide.set_layer(1, large, LARGE_LABEL, 0.0, 0.0)
+    let next: u64 = 2
+    if used(s.menus) is .Some(area) {
+        let (zoom, lower) = menu_place(wide, a, s, g, area)
+        wide.set_layer(next, on_page(s.menus), zoom, 0.0, lower, true)
+        next += 1
+    }
+    wide.drop_layers(next)
+    // The halves are there already, and the processor has made them.
+    wide.filled = true
+    wide.paint(art)
+    wide.filled = false
+    add_sample(mut wide, a, s, g)
+    m.twin = move t
+}
+
+priv fn look_half(
+    mut half: draw.Wide, whole: draw.Wide, a: App, s: Screen, mut g: play.Game, art: draw.Art, mut before: Places, part: i64, turned: u32, waiting: u32,
+) needs { std.tasks.Tasks } {
+    let _ = half.resize(whole.width / 2, whole.height, whole.height.to_f64() / 240.0, whole.height.to_f64() / 200.0)
+    half.set_palette(art, shown_palette(s.colours, a.menu))
+    half.set_lighting(art, a.menu.has(.Lighting), a.menu.extra(.Flashes), steady_palette(s.colours, a.menu))
+    half.voxels = shown_models(a.menu)
+    half.set_page(clear_page(draw.PAGE_WIDTH))
+    let shifted: Option<Shifted> = if part == WHOLE { .None } else { shift(mut g, mut before, part, turned, waiting) }
+    let _ = try half.look(g, art, s.renderer.sky, 0.0, zoom(a.menu.extra(.Fov)) * LOOK_ROUND)
+    if shifted is .Some(s) { shift_back(mut g, s) }
+    half.paint(art)
+    add_crosshair(mut half, a, g)
+}
+
+priv fn write_labels(mut page: Vec<u8>, mut large: Vec<u8>, quarter: f64, l: ui.Letters, w: wad.Wad, left: Run, right: Run) fails { ui.Error } {
+    let row = l.height(w)? + 1
+    write_side(mut page, mut large, l, w, left, "AS IN 1993", 0.0 - quarter)?
+    write_side(mut page, mut large, l, w, right, "SHARED", quarter)?
+    if right.hold > 0 {
+        write_middle(mut page, l, w, "WAVE ${right.wave}: ${right.size} DEMONS", false, 0.0, 74)?
+        write_middle(mut page, l, w, NO_WALK, false, 0.0, 74 + row)?
+        write_middle(mut large, l, w, "${(right.hold + RATE.to_i32() - 1) / RATE.to_i32()}", false, 0.0, 74)?
+    } else { write_middle(mut page, l, w, clock_text(right.lasted), true, 0.0, 200 - 4)? }
+}
+
+/// Writes what belongs to one half, with its middle so far to the right.
+priv fn write_side(mut page: Vec<u8>, mut large: Vec<u8>, l: ui.Letters, w: wad.Wad, run: Run, name: str, right: f64) fails { ui.Error } {
+    let row = l.height(w)? + 1
+    write_middle(mut large, l, w, name, true, right / LARGE_LABEL, 2 * row)?
+    let lines: Vec<str> = ["KILLS ${run.kills}", "DAMAGE TAKEN ${run.hurt}"]
+    if run.cleared != 0 { lines.push("ALL DEAD AFTER ${clock_text(run.cleared)}") }
+    for i in 0..lines.len() { write_middle(mut page, l, w, lines[i], false, right, 4 * row + i * row)? }
+}
+
+/// Writes a line with its middle so far to the right of that of the page, and its end at a row.
+priv fn write_middle(mut page: Vec<u8>, l: ui.Letters, w: wad.Wad, text: str, green: bool, right: f64, bottom: u64) fails { ui.Error } {
+    let width = ui.text_width(l, w, text)?
+    let at = (draw.PAGE_WIDTH / 2).to_i32() + std.f64.floor(right).to_i32() - (width / 2).to_i32()
+    l.draw_stats(mut page, w, [(text.clone(), green)], std.num.max(at, 0).to_u64(), bottom)?
+}
+
+priv fn clock_text(tics: i32) -> str {
+    let seconds = tics / RATE.to_i32()
+    "${seconds / 60}:${if seconds % 60 < 10 { "0" } else { "" }}${seconds % 60}"
+}
+
+/// Shows the arena from above, with a dot for each monster that lives: in the lower left corner of a half, or all over it.
+@overflow(wrap)
+priv fn draw_dots(mut wide: draw.Wide, first: u64, width: u64, g: play.Game, floors: Vec<i32>, half: i32, large: bool, before: Places, part: i64) needs { std.tasks.Tasks } {
+    let side = (wide.height.to_f64() * (if large { LARGE_MAP_ROWS } else { MAP_ROWS }) / 200.0).to_i32()
+    let edge = side / 20
+    if large {
+        side = std.num.min(side, width.to_i32() - 8)
+        edge = (width.to_i32() - side) / 2
+        std.tasks.par_for_chunks_mut(mut wide.pixels.view_of_mut(), wide.stride) { _, mut row => std.slice.fill(mut row[first..first + width], 0x080808u32) }
+    }
+    if half == 0 || side < 40 || side + edge > width.to_i32() { return }
+    let (left, top) = (first.to_i32() + edge, wide.height.to_i32() - side - if large { wide.height.to_i32() / 50 } else { edge })
+    // The floors are a square of cells from the lower left corner on.
+    let cells = 2 * half / 64
+    std.tasks.par_for_chunks_mut(mut wide.pixels.view_of_mut(), wide.stride) { number, mut row =>
+        let y = number.to_i32() - top
+        if y >= 0 && y < side {
+            let line = (side - 1 - y) * cells / side * cells
+            for x in 0..side {
+                let cell = (line + x * cells / side).to_u64()
+                let light: i32 = if cell < floors.len() { std.num.clamp(floors[cell], 0, 160) / 3 } else { 0 }
+                row[(left + x).to_u64()] = (0x181818 + light * 0x10101).to_u32()
+            }
+        }
+    }
+    let size = std.num.max(side / if large { 170 } else { 110 }, 1)
+    for id in play.living(g) {
+        let at = id.index.to_u64()
+        let m: view play.Mobj = g.mobjs[at]
+        let (x, y) = (m.x, m.y)
+        // Also here between two tics.
+        if part != WHOLE && at * 3 + 1 < before.mobjs.len() && is_near(before.mobjs[at * 3], x, SNAP) && is_near(before.mobjs[at * 3 + 1], y, SNAP) {
+            x = part_way(before.mobjs[at * 3], x, part)
+            y = part_way(before.mobjs[at * 3 + 1], y, part)
+        }
+        let (colour, times) = dot_colour(m.kind)
+        dot(mut wide, [left, top, side], half, x >> 16, y >> 16, size * times, colour)
+    }
+    let .Some(body) = g.players[g.viewpoint].mobj else { return }
+    let p: view play.Mobj = g.mobjs[body.index.to_u64()]
+    // The player, and a line to where they look.
+    for far in 0i32..12 {
+        let along = far * half / 60
+        let x = (p.x >> 16) + (along.to_i64() * math.cosine((p.angle >> 19).to_u64()).to_i64() >> 16).to_i32()
+        let y = (p.y >> 16) + (along.to_i64() * math.SINE[(p.angle >> 19).to_u64()].to_i64() >> 16).to_i32()
+        dot(mut wide, [left, top, side], half, x, y, if far == 0 { 3 * size } else { size }, 0x40ff60)
+    }
+}
+
+/// The colour of a monster on the maps, and how many times as large as the others it is.
+priv fn dot_colour(kind: play.Kind) -> (u32, i32) {
+    match kind {
+        .Possessed | .Shotguy | .Chaingunner => (0xd8c890, 1)
+        .Troop => (0xd07838, 1)
+        .Sergeant | .Shadows => (0xff80b0, 1)
+        .Cyberdemon | .Mastermind => (0xffff40, 3)
+        _ => (0xff4030, 2)
+    }
+}
+
+/// Paints a square around a place of the arena, on a map that begins at the first two numbers of `area` and is as large as the third.
+@overflow(wrap)
+priv fn dot(mut wide: draw.Wide, area: [i32; 3], half: i32, x: i32, y: i32, size: i32, colour: u32) {
+    let column = (x + half) * area[2] / (2 * half) - size / 2
+    let row = area[2] - 1 - (y + half) * area[2] / (2 * half) - size / 2
+    for down in std.num.max(row, 0)..std.num.min(row + size, area[2]) {
+        for right in std.num.max(column, 0)..std.num.min(column + size, area[2]) {
+            wide.pixels[(area[1] + down).to_u64() * wide.stride + (area[0] + right).to_u64()] = colour
+        }
+    }
+}

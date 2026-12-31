@@ -1,0 +1,513 @@
+namespace ui
+
+// Pictures of the buttons of a controller, drawn for this version. `button` gives one as a character for any text of
+// the small letters, so that "Hold ${button(.North, m.playstation)}" shows a yellow Y, or a green triangle.
+
+/// The buttons by their places. Only `PressRight` is a stick that somebody presses.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Button {
+    South
+    East
+    West
+    North
+    LeftBumper
+    RightBumper
+    LeftTrigger
+    RightTrigger
+    LeftStick
+    RightStick
+    PressRight
+    Up
+    Map
+    Menu
+}
+
+/// The rows of a picture. The letters have 7, and stand `BUTTON_LIFT` rows below its top.
+pub const BUTTON_ROWS: u64 = 11
+priv const BUTTON_LIFT: u64 = 2
+/// The columns after a picture.
+priv const BUTTON_GAP: u64 = 1
+
+/// The pictures of an Xbox controller in the order of `Button`. `button_colour` has the colours.
+priv const XBOX_ART: [[str; 11]; 14] = [
+    // South
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".esssHHHAssl."
+        "esssIIAIIAssl"
+        "etttJJAJJAttq"
+        "etttKKKKKAttq"
+        "iuuuLLALLAuuq"
+        "iuuuMMAMMAuuq"
+        ".lvvNNANNAvq."
+        "..lvAAAAAAq.."
+        "...lqqqqqq..."
+    ]
+    // East
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".essSSSSAssl."
+        "esssTTATTAssl"
+        "etttTTATTAttq"
+        "etttUUUUAAttq"
+        "iuuuUUAUUAuuq"
+        "iuuuVVAVVAuuq"
+        ".lvvVVVVAAvq."
+        "..lvAAAAAvq.."
+        "...lqqqqqq..."
+    ]
+    // West
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".essWWAWWAsl."
+        "esssXXAXXAssl"
+        "etttYYYYYAttq"
+        "etttAYYYAAttq"
+        "iuuuZZZZZAuuq"
+        "iuuuZZAZZAuuq"
+        ".lvv00A00Avq."
+        "..lvAAAAAAq.."
+        "...lqqqqqq..."
+    ]
+    // North
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".essOOAOOAsl."
+        "esssOOAOOAssl"
+        "etttPPPPPAttq"
+        "etttAPPPAAttq"
+        "iuuuuAQAAuuuq"
+        "iuuuuuQAuuuuq"
+        ".lvvvvRAvvvq."
+        "..lvvvAAvvq.."
+        "...lqqqqqq..."
+    ]
+    // LeftBumper
+    [
+        "................."
+        "....ffffffffffft."
+        "..faaAoooaaaaAoot"
+        ".fpbbApppbbAbbApt"
+        "fppccApppccAccApt"
+        "iqqddAqqqddddAAqt"
+        "iqqffAqqqffAffAqt"
+        "irrhhArrrhhAhhArt"
+        "urriiiiiAiiiiAAru"
+        ".uuAAAAAAAAAAAuu."
+        "................."
+    ]
+    // RightBumper
+    [
+        "................."
+        ".ffffffffffft...."
+        "fooaaaaAoaaaaAt.."
+        "ippbbAbbAbbAbbAt."
+        "ippccAccAccAccApt"
+        "iqqddddAAddddAAqt"
+        "iqqffffAqffAffAqt"
+        "irrhhAhhAhhAhhArt"
+        "urriiAiiAiiiiAAru"
+        ".uuAAAAAAAAAAAuu."
+        "................."
+    ]
+    // LeftTrigger
+    [
+        ".....ffffffffft..."
+        "...ffnnnnnnnnnnft."
+        ".ffaaAoooaaaaaaAot"
+        ".ipbbApppAAbbAAApt"
+        "fppccApppppccApppt"
+        "iqqddAqqqqqddAqqqt"
+        "iqqffAqqqqqffAqqqt"
+        "irrhhArrrrrhhArrrt"
+        "irriiiiiArriiArrrt"
+        "ussAAAAAAssAAAsssu"
+        ".uuuuuuuuuuuuuuuu."
+    ]
+    // RightTrigger
+    [
+        "...ffffffffft....."
+        ".ffnnnnnnnnnnft..."
+        "fooaaaaAoaaaaaaAt."
+        "ippbbAbbAAAbbAAAt."
+        "ippccAccAppccApppt"
+        "iqqddddAAqqddAqqqt"
+        "iqqffffAqqqffAqqqt"
+        "irrhhAhhArrhhArrrt"
+        "irriiAiiArriiArrrt"
+        "ussAAAAAAssAAAsssu"
+        ".uuuuuuuuuuuuuuuu."
+    ]
+    // LeftStick
+    [
+        "...kkkkkmm..."
+        "..kqqqqqqqo.."
+        ".kqqaaAqqqqo."
+        "kqqqbbAqqqqqo"
+        "krrrccArrrrrs"
+        "krrrddArrrrrs"
+        "msssffAssssss"
+        "mssshhAssssss"
+        ".ottiiiiiAts."
+        "..otAAAAAAs.."
+        "...ossssss..."
+    ]
+    // RightStick
+    [
+        "...kkkkkmm..."
+        "..kqqqqqqqo.."
+        ".kqqaaaaAqqo."
+        "kqqqbbAbbAqqo"
+        "krrrccAccArrs"
+        "krrrddddAArrs"
+        "msssffffAssss"
+        "mssshhAhhAsss"
+        ".ottiiAiiAts."
+        "..otAAAAAAs.."
+        "...ossssss..."
+    ]
+    // PressRight
+    [
+        "...kkkkkmm..."
+        "..kqqqqqqqo.."
+        ".kqqaaaaAqqo."
+        "kqqqbbAbbAqqo"
+        "krrrccAccArrs"
+        "krrrddddAArrs"
+        "msssffffAssss"
+        "mssshhAhhAsss"
+        ".ottiiAiiAts."
+        "..otAAAAAAs.."
+        "...ossssss..."
+    ]
+    // Up
+    [
+        "....ggggt...."
+        "....gOOOt...."
+        "....gPPPt...."
+        "ggggnQQQngggt"
+        "gooooooooooot"
+        "gooooooooooot"
+        "gooooooooooot"
+        "ttttoooootttt"
+        "....gpppt...."
+        "....gpppt...."
+        "....ttttt...."
+    ]
+    // Map
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".esaaaaaAssl."
+        "essbAAAbAsssl"
+        "ettcAcccccAtq"
+        "ettdAdAAAdAtq"
+        "iuufffAuufAuq"
+        "iuuAAhAuuhAuq"
+        ".lvvviiiiiAq."
+        "..lvvAAAAAA.."
+        "...lqqqqqq..."
+    ]
+    // Menu
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".esaaaaaaaAl."
+        "essAAAAAAAAsl"
+        "etttttttttttq"
+        "ettdddddddAtq"
+        "iuuAAAAAAAAuq"
+        "iuuuuuuuuuuuq"
+        ".lviiiiiiiAq."
+        "..lAAAAAAAA.."
+        "...lqqqqqq..."
+    ]
+]
+
+/// The same of a PlayStation controller.
+priv const PLAYSTATION_ART: [[str; 11]; 14] = [
+    // Cross
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".esWWAssWWAl."
+        "essXXXAXXXAsl"
+        "ettAYYYYYAAtq"
+        "etttAYYYAAttq"
+        "iuuuZZZZZAuuq"
+        "iuuZZZAZZZAuq"
+        ".lv00AAA00Aq."
+        "..lAAAvvAAA.."
+        "...lqqqqqq..."
+    ]
+    // Circle
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".essSSSSAssl."
+        "essTTAATTAssl"
+        "etTTAAtATTAtq"
+        "etUUAtttUUAtq"
+        "iuUUAuuuUUAuq"
+        "iuAVVAuVVAAuq"
+        ".lvAVVVVAAvq."
+        "..lvAAAAAvq.."
+        "...lqqqqqq..."
+    ]
+    // Square
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".eBBBBBBBBAl."
+        "esCCAAAACCAsl"
+        "etDDAtttDDAtq"
+        "etEEAtttEEAtq"
+        "iuFFAuuuFFAuq"
+        "iuGGGGGGGGAuq"
+        ".lAAAAAAAAAq."
+        "..lvvvvvvvq.."
+        "...lqqqqqq..."
+    ]
+    // Triangle
+    [
+        "...eeeeeii..."
+        "..esssssssl.."
+        ".essssHAsssl."
+        "essssIIIAsssl"
+        "ettttJJJAtttq"
+        "etttKKAKKAttq"
+        "iuuuLAAALAuuq"
+        "iuuMMAuuMMAuq"
+        ".lNNNNNNNNNA."
+        "..AAAAAAAAA.."
+        "...lqqqqqq..."
+    ]
+    // L1
+    [
+        "................"
+        "....fffffffffft."
+        "..faaAooooaaAoot"
+        ".fpbbApppbbbAppt"
+        "fppccApppAccAppt"
+        "iqqddAqqqqddAqqt"
+        "iqqffAqqqqffAqqt"
+        "irrhhArrrrhhArrt"
+        "urriiiiiAiiiiAru"
+        ".uuAAAAAAAAAAAu."
+        "................"
+    ]
+    // R1
+    [
+        "................"
+        ".fffffffffft...."
+        "fooaaaaAooaaAt.."
+        "ippbbAbbAbbbApt."
+        "ippccAccAAccAppt"
+        "iqqddddAAqddAqqt"
+        "iqqffffAqqffAqqt"
+        "irrhhAhhArhhArrt"
+        "urriiAiiAiiiiAru"
+        ".uuAAAAAAAAAAAu."
+        "................"
+    ]
+    // L2
+    [
+        ".....fffffffft..."
+        "...ffnnnnnnnnnft."
+        ".ffaaAoooaaaaAoot"
+        ".ipbbApppAAAbbApt"
+        "fppccAppppppccApt"
+        "iqqddAqqqqdddAAqt"
+        "iqqffAqqqffAAAqqt"
+        "irrhhArrrhhArrrrt"
+        "irriiiiiAiiiiiArt"
+        "ussAAAAAAAAAAAAsu"
+        ".uuuuuuuuuuuuuuu."
+    ]
+    // R2
+    [
+        "...fffffffft....."
+        ".ffnnnnnnnnnft..."
+        "fooaaaaAoaaaaAft."
+        "ippbbAbbAAAAbbAt."
+        "ippccAccApppccApt"
+        "iqqddddAAqdddAAqt"
+        "iqqffffAqffAAAqqt"
+        "irrhhAhhAhhArrrrt"
+        "irriiAiiAiiiiiArt"
+        "ussAAAAAAAAAAAAsu"
+        ".uuuuuuuuuuuuuuu."
+    ]
+    // LeftStick
+    [
+        "...kkkkkmm..."
+        "..kqqqqqqqo.."
+        ".kqqaaAqqqqo."
+        "kqqqbbAqqqqqo"
+        "krrrccArrrrrs"
+        "krrrddArrrrrs"
+        "msssffAssssss"
+        "mssshhAssssss"
+        ".ottiiiiiAts."
+        "..otAAAAAAs.."
+        "...ossssss..."
+    ]
+    // RightStick
+    [
+        "...kkkkkmm..."
+        "..kqqqqqqqo.."
+        ".kqqaaaaAqqo."
+        "kqqqbbAbbAqqo"
+        "krrrccAccArrs"
+        "krrrddddAArrs"
+        "msssffffAssss"
+        "mssshhAhhAsss"
+        ".ottiiAiiAts."
+        "..otAAAAAAs.."
+        "...ossssss..."
+    ]
+    // R3
+    [
+        ".fffffffffffffft."
+        "fnnnnnnnnnnnnnnnt"
+        "iooaaaaAoaaaaAoot"
+        "ippbbAbbAAAAbbApt"
+        "ippccAccApppccApt"
+        "iqqddddAAqdddAAqt"
+        "iqqffffAqqAAffAqt"
+        "irrhhAhhArrrhhArt"
+        "irriiAiiAiiiiAArt"
+        "ussAAAAAAAAAAAssu"
+        ".uuuuuuuuuuuuuuu."
+    ]
+    // Up
+    [
+        "....ggggt...."
+        "....gOOOt...."
+        "....gPPPt...."
+        "ggggnQQQngggt"
+        "gooooooooooot"
+        "gooooooooooot"
+        "gooooooooooot"
+        "ttttoooootttt"
+        "....gpppt...."
+        "....gpppt...."
+        "....ttttt...."
+    ]
+    // Touchpad
+    [
+        ".fffffffffffffft."
+        "fnnnnnnnnnnnnnnnt"
+        "iouuuuuuuuuuuuuot"
+        "ipusssssssssssjpt"
+        "ipusssssssssssjpt"
+        "iqusssssssssssjqt"
+        "iqusssssssssssjqt"
+        "irusssssssssssjrt"
+        "irujjjjjjjjjjjjrt"
+        "usssssssssssssssu"
+        ".uuuuuuuuuuuuuuu."
+    ]
+    // Options
+    [
+        ".fffffffffft."
+        "fnnnnnnnnnnnt"
+        "iooaaaaaaaAot"
+        "ippAAAAAAAApt"
+        "ipppppppppppt"
+        "iqqdddddddAqt"
+        "iqqAAAAAAAAqt"
+        "irrrrrrrrrrrt"
+        "irriiiiiiiArt"
+        "ussAAAAAAAAsu"
+        ".uuuuuuuuuuu."
+    ]
+]
+
+/// The colours of the pictures: metal from bright to dark, which light from the upper left falls on, as on the status
+/// bar of Doom, and those of the signs. None of them is a red of the letters, which take the colour of a text.
+priv fn button_colour(letter: u8) -> u8 {
+    match letter {
+        'a' => 80
+        'b' => 81
+        'c' => 83
+        'd' => 85
+        'e' => 86
+        'f' => 87
+        'g' => 88
+        'h' => 89
+        'i' => 91
+        'j' => 92
+        'k' => 96
+        'l' => 98
+        'm' => 99
+        'n' => 102
+        'o' => 103
+        'p' => 104
+        'q' => 105
+        'r' => 106
+        's' => 107
+        't' => 108
+        'u' => 109
+        'v' => 110
+        'A' => 0
+        'B' => 17
+        'C' => 18
+        'D' => 19
+        'E' => 20
+        'F' => 21
+        'G' => 22
+        'H' => 112
+        'I' => 113
+        'J' => 114
+        'K' => 115
+        'L' => 116
+        'M' => 117
+        'N' => 118
+        'O' => 160
+        'P' => 161
+        'Q' => 162
+        'R' => 163
+        'S' => 172
+        'T' => 173
+        'U' => 174
+        'V' => 175
+        'W' => 193
+        'X' => 194
+        'Y' => 195
+        'Z' => 196
+        '0' => 197
+        _ => draw.CLEAR
+    }
+}
+
+/// A character that shows a button. They are 1 to 29, without 10, which ends a line.
+pub fn button(which: Button, playstation: bool) -> str {
+    let number = which.index().to_u32() + if playstation { 15 } else { 1 }
+    std.text.from_scalar(if number >= 10 { number + 1 } else { number })
+}
+
+/// The picture of a character, if it stands for a button.
+priv fn button_art(character: u8) -> Option<[str; 11]> {
+    if character == 0 || character == '\n' || character > 29 { return .None }
+    let at = (character - if character > '\n' { 2 } else { 1 }).to_u64()
+    .Some(if at < 14 { XBOX_ART[at] } else { PLAYSTATION_ART[at - 14] })
+}
+
+/// Whether a text shows a button, and so has `BUTTON_ROWS` rows.
+priv fn has_button(text: str) -> bool { std.bytes.of_str(text).any({ c => button_art(c) is .Some(_) }) }
+
+priv fn button_width(art: [str; 11]) -> u64 { art[0].len() + BUTTON_GAP }
+
+priv fn draw_button(mut screen: Vec<u8>, art: [str; 11], x: u64, y: u64) {
+    for row in 0..std.num.min(BUTTON_ROWS, draw.HEIGHT - std.num.min(y, draw.HEIGHT)) {
+        for column in 0..art[row].len() {
+            let colour = button_colour(art[row].byte(column))
+            if colour != draw.CLEAR { screen[(y + row) * draw.WIDTH + x + column] = colour }
+        }
+    }
+}

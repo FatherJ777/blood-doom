@@ -1,0 +1,95 @@
+namespace draw
+
+/// A model of 2 by 1 by 2 voxels: the left column has both, in the colours 1 and 2, the right one only the lower, in 3.
+priv fn small_model() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(24 + 12 + 8 + 9)
+    for size in [2u32, 1, 2, 256, 128, 512] { out.push_u32_le(size) }
+    // From the first number of these: where the rows start, then the columns in them.
+    for start in [20u32, 25, 29] { out.push_u32_le(start) }
+    for start in [0u16, 5, 0, 4] { out.push_u16_le(start) }
+    out.push_bytes([0, 2, 0, 1, 2, 1, 1, 0, 3])
+    for i in 0u8..=255 { for _ in 0u64..3 { out.push_byte(i / 4) } }
+    out.into_vec()
+}
+
+/// Greys, as in the model.
+priv fn greys() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u8..=255 { for _ in 0u64..3 { out.push(i / 4 << 2 | i / 4 >> 4) } }
+    out
+}
+
+test "a model has its size, its middle and the nearest colours" {
+    let m = model(Source { name: "TROOA", data: small_model() }, greys())
+    assert m.levels.len() == 1
+    let level: view ModelLevel = m.levels[0]
+    assert level.size == [2, 1, 2] && level.pivot == [1.0, 0.5, 2.0]
+    assert level.starts == [20, 25, 25, 29]
+}
+
+test "a model cut anywhere or with any broken byte is left out or drawn, and never stops the program" {
+    let whole = small_model()
+    for size in 0..whole.len() { assert model(Source { name: "", data: whole[..size].to_vec() }, greys()).levels.is_empty() }
+    let r = Wide.new()
+    let _ = r.resize(64, 64, 0.3, 0.3)
+    r.rows = 64
+    r.centre_x = 32.0
+    r.centre_y = 32.0
+    r.focal_x = 64.0
+    r.focal_y = 64.0
+    for at in 0u64..60 {
+        for value in [0u8, 1, 2, 127, 255] {
+            let broken = whole.clone()
+            broken[at] = value
+            let m = model(Source { name: "", data: broken }, greys())
+            if m.levels.is_empty() { continue }
+            let pose = pose_of(r, m, 0, 0.0, 4.0, 1.0, 0x80000000)
+            for x in 0u32..64 {
+                let column: Vec<u16> = Vec.filled(64, NOTHING)
+                let _ = cast_ray(r, m, pose, 0.25, x, 0, 64, 64, mut column)
+            }
+        }
+    }
+}
+
+test "a ray meets the voxels of its side, and leaves what is hidden" {
+    let r = Wide.new()
+    let _ = r.resize(64, 64, 0.3, 0.3)
+    r.rows = 64
+    r.centre_x = 32.0
+    r.centre_y = 32.0
+    r.focal_x = 64.0
+    r.focal_y = 64.0
+    let m = model(Source { name: "", data: small_model() }, greys())
+    // It looks at the eye, 4 units away, and its foot is one unit below. So a voxel is 18 rows high at its front.
+    let pose = pose_of(r, m, 0, 0.0, 4.0, -1.0, 0x80000000)
+    let bounds = model_bounds(r, m, pose, 0.0, 4.0)
+    assert bounds[0] <= 14 && bounds[1] >= 50 && bounds[2] <= 14 && bounds[3] >= 50
+    let one: Vec<u16> = Vec.filled(64, NOTHING)
+    let other: Vec<u16> = Vec.filled(64, NOTHING)
+    let _ = cast_ray(r, m, pose, 0.25, 40, 0, 64, 64, mut one)
+    other[40] = HIDDEN
+    let _ = cast_ray(r, m, pose, 0.25, 24, 0, 64, 63, mut other)
+    // The colours of the greys are the first of four alike.
+    assert other[20] == 0 && other[45] == 0 && other[5] == NOTHING && other[60] == NOTHING && other[40] == HIDDEN
+    assert one[20] == NOTHING && one[45] == 0
+}
+
+test "monsters and all the rest are two halves of everything, and a dead monster is still one" {
+    let names = ["TROO", "PLAY", "CLIP", "BAL1", "BAR1"]
+    let sources = [Source { name: name.clone(), data: small_model() } for name in names]
+    let m = provide { std.tasks.PoolTasks } { models(sources, greys()) }
+    // One that stands, a dead one, a blown up one and a body that lies in a level from the start.
+    for state in [play.StateId.TrooStnd, .TrooDie5, .TrooXdie8, .PlayXdie9] {
+        assert model_of(m, state, .None) is .None && model_of(m, state, .Things) is .None
+        assert model_of(m, state, .Living) is .Some(_) && model_of(m, state, .All) is .Some(_)
+    }
+    // A clip, a fireball and a barrel.
+    for state in [play.StateId.Clip, .Tball1, .Bar1] {
+        assert model_of(m, state, .None) is .None && model_of(m, state, .Living) is .None
+        assert model_of(m, state, .Things) is .Some(_) && model_of(m, state, .All) is .Some(_)
+    }
+    // A lamp has no model here.
+    assert model_of(m, .Colu, .Things) is .None && model_of(m, .Colu, .All) is .None
+}

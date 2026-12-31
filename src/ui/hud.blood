@@ -1,0 +1,102 @@
+namespace ui
+
+// The largest view has no status bar. A window shows the player's health, armour and keys beside each
+// other in the lower left corner, and the ammo of the current weapon in the right one, with the numbers of the bar. Neither the renderer of v1.9 nor a trace knows of it.
+
+/// Pixels between the numbers and the edges of the picture, and between a number and its sign.
+priv const HUD_MARGIN: u64 = 6
+priv const HUD_GAP: u64 = 4
+/// Pixels between the health and the armour.
+priv const HUD_SPACE: u64 = 7
+/// Rows at the bottom that the health and armour take, with some free ones above.
+pub const HUD_ROWS: u64 = 31
+/// Columns that all of it takes with three digits in each number and all keys, with some free ones before the ammo.
+pub const HUD_COLUMNS: u64 = 296
+/// The highest sign that it shows. That of the rocket has 27 rows.
+priv const HIGHEST_SIGN: u64 = 42
+
+/// The pictures of health, and of bullets, shells, rockets and cells as they lie in a level.
+priv const HEALTH_SIGN: str = "MEDIA0"
+/// Green, which also stands for none, and blue.
+priv const ARMOUR_SIGNS: [str; 2] = ["ARM1A0", "ARM2A0"]
+priv const AMMO_SIGNS: [str; 4] = ["CLIPA0", "SHELA0", "ROCKA0", "CELLA0"]
+
+/// Pixels between two keys.
+priv const KEY_GAP: u64 = 2
+
+/// Draws them on a page of `PAGE_WIDTH`, of which a window shows the columns from `left` up to `right`.
+pub fn Bar.draw_hud(b: Bar, mut page: Vec<u8>, w: wad.Wad, g: play.Game, left: u64, right: u64) fails { Error } {
+    let p: view play.Player = g.players[g.viewpoint]
+    let screen: Vec<u8> = Vec.filled(draw.WIDTH * draw.HEIGHT, draw.CLEAR)
+    // Health, armour and keys from the left edge on, and ammo up to the right one.
+    let foot = draw.HEIGHT
+    let armour = ARMOUR_SIGNS[if p.armor_class == 2 { 1 } else { 0 }]
+    // Each has room for three digits and the percent sign, so that what is right of it stays in place.
+    let room = 3 * size_of(w, b.large[0])?.width + size_of(w, b.percent)?.width
+    let x = draw_sign(mut screen, w, HEALTH_SIGN, 0, foot, false)?
+    let end = b.draw_digits(mut screen, w, p.health, x, foot)?
+    draw_standing(mut screen, w, b.percent, end, foot)?
+    x = draw_sign(mut screen, w, armour, x + room + HUD_SPACE, foot, false)?
+    end = b.draw_digits(mut screen, w, p.armor, x, foot)?
+    draw_standing(mut screen, w, b.percent, end, foot)?
+    x += room + HUD_GAP
+    if ammo_of(p.weapon) is .Some(kind) {
+        let start = draw_sign(mut screen, w, AMMO_SIGNS[kind], draw.WIDTH, foot, true)?
+        let _ = b.draw_digits(mut screen, w, p.ammo[kind], start - b.digits_width(w, p.ammo[kind])?, foot)?
+    }
+    // As on the bar, a skull hides the card of its colour.
+    for color in 0u64..3 {
+        let key = if p.keys[color + 3] { color + 3 } else { color }
+        if !p.keys[key] { continue }
+        draw_standing(mut screen, w, b.keys[key], x, foot)?
+        x += size_of(w, b.keys[key])?.width + KEY_GAP
+    }
+
+    // What is left of `x` belongs to the left corner.
+    for row in draw.HEIGHT - HUD_MARGIN - HIGHEST_SIGN..draw.HEIGHT - HUD_MARGIN {
+        for column in 0..draw.WIDTH {
+            let colour = screen[(row + HUD_MARGIN) * draw.WIDTH + column]
+            if colour == draw.CLEAR { continue }
+            let to = if column < x { left + HUD_MARGIN + column } else { right - HUD_MARGIN - (draw.WIDTH - column) }
+            // A menu or a message on the page stays over it.
+            if page[row * draw.PAGE_WIDTH + to] == draw.CLEAR { page[row * draw.PAGE_WIDTH + to] = colour }
+        }
+    }
+}
+
+/// Draws a sign from `x` on, or up to it, if the WAD has it. Gives where the number beside it starts or ends.
+priv fn draw_sign(mut screen: Vec<u8>, w: wad.Wad, name: str, x: u64, foot: u64, ends: bool) -> u64 fails { Error } {
+    let .Some(lump) = w.find(std.bytes.of_str(name)) else { return x }
+    let size = size_of(w, lump)?
+    if size.width > draw.WIDTH / 4 || size.height > HIGHEST_SIGN { return x }
+    if ends {
+        draw_standing(mut screen, w, lump, x - size.width, foot)?
+        return x - size.width - HUD_GAP
+    }
+    draw_standing(mut screen, w, lump, x, foot)?
+    x + size.width + HUD_GAP
+}
+
+/// Draws a picture that ends above the row `foot`, with its left edge at `x`, wherever its origin is.
+priv fn draw_standing(mut screen: Vec<u8>, w: wad.Wad, lump: u64, x: u64, foot: u64) fails { Error } {
+    let data = w.bytes(lump) catch { _ => fail .BadPicture(lump) }
+    if data.len() < 8 { fail .BadPicture(lump) }
+    let top = foot.to_i64() - std.bytes.load_i16_le(data, 2).to_i64()
+    let (across, down) = (std.bytes.load_i16_le(data, 4).to_i64(), std.bytes.load_i16_le(data, 6).to_i64())
+    draw.picture(mut screen, data, x.to_i64() + across, top + down, w.relaxed) catch { _ => fail .BadPicture(lump) }
+}
+
+/// Draws a number from `x` on, and gives where it ends.
+priv fn Bar.draw_digits(b: Bar, mut screen: Vec<u8>, w: wad.Wad, value: i32, x: u64, foot: u64) -> u64 fails { Error } {
+    let at = x
+    let width = size_of(w, b.large[0])?.width
+    for digit in std.bytes.of_str("${std.num.max(value, 0)}") {
+        draw_standing(mut screen, w, b.large[(digit - '0').to_u64()], at, foot)?
+        at += width
+    }
+    at
+}
+
+priv fn Bar.digits_width(b: Bar, w: wad.Wad, value: i32) -> u64 fails { Error } {
+    "${std.num.max(value, 0)}".len() * size_of(w, b.large[0])?.width
+}

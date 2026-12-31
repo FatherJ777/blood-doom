@@ -1,0 +1,38 @@
+namespace ui
+
+test "there are letters for every title and label that has no picture" {
+    let texts: Vec<str> = [LEVEL_SELECT.label.clone(), HORDE_SETTINGS.label.clone(), REPLAYS.label.clone(), RACE.label.clone(), LEAVE_RACE.label.clone(), "Options", "Load Game", "Save Game"]
+    for item in LIVE_OPTIONS { if item.label != "" { texts.push(item.label.clone()) } }
+    for page in [Page.Display, .Video, .Hud, .Gameplay, .Access, .Controls, .Keys, .Rules, .Audio, .Pad, .Horde, .HordeStart, .Replays, .Race, .Ghosts] { texts.push(page_title(page)) }
+    for text in texts {
+        assert text != ""
+        for c in std.bytes.of_str(text) { assert c == ' ' || ![piece.letter for piece in PIECES if piece.letter == c].is_empty() }
+    }
+}
+
+test "a WAD without the pictures of id has the letters of the messages instead" {
+    let w = letters()
+    assert pieces_of(w, "Sound") is .None
+    let screen = draw.blank_screen()
+    draw_words(mut screen, w, Letters.new(w)?, "Sound", .Some(40), 20)?
+    assert first_of(screen, 'S') == .Some((40, 24))
+}
+
+test "every page of large text fits on the screen with its pointer" {
+    let m = Menu.new()
+    m.live = true
+    m.set_extra(.TextSize, 1)
+    m.bindings = [("Key", "A") for _ in 0..12]
+    m.sizes = ["1x1" for _ in 0..12]
+    for page in [Page.Display, .Video, .Hud, .Gameplay, .Access, .Controls, .Keys, .Rules, .Audio, .Pad, .Horde, .HordeStart, .Replays, .Race, .Ghosts] {
+        m.page = page
+        let (top, bottom) = m.extent(false) ?? (0, 200)
+        assert (bottom - top) * 4 / 3 <= 200
+        let count = m.items(false).len()
+        for item in 0..count {
+            m.item = item
+            let first = m.first_shown(count)
+            assert first <= item && item < first + m.rows(false) && first + m.rows(false) <= count
+        }
+    }
+}

@@ -1,0 +1,105 @@
+namespace boom
+
+// The program for a browser. The page takes the place of SDL, see `web/page/sdl.js`, and of the disk, see
+// `web/page/files.js`. The rest of the game is the same as in a window.
+
+/// What the page does besides the work of SDL.
+priv shareable extern service Web {
+    /// The size of the next file that the page hands over, or -1 if there is none. Its name goes into `name`, which
+    /// ends with zeros.
+    fn next_file(mut name: [u8]) -> i32 = "WEB_next_file";
+    fn take_file(mut data: [u8]) -> () = "WEB_take_file";
+    fn keep_file(name: [u8], data: [u8]) -> () = "WEB_keep_file";
+    fn drop_file(name: [u8]) -> () = "WEB_drop_file";
+    fn log(text: [u8]) -> () = "WEB_log";
+    fn fail(text: [u8]) -> () = "WEB_fail";
+}
+
+/// The longest name of a file.
+priv const LONGEST_NAME: u64 = 512
+
+/// Files in memory. The page keeps what the game writes, and can bring more at any time.
+priv layer PageFs: std.sys.Fs needs { std.sys.Fs, Web } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        Web.keep_file(std.bytes.of_str(path), bytes)
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        Web.drop_file(std.bytes.of_str(path))
+        std.sys.Fs.remove(path)?
+    }
+    // The game looks into its folders when it searches for WAD files.
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        take_files()?
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+/// Puts the files that the page has for the game where the game finds them.
+priv fn take_files() needs { std.sys.Fs, Web } fails { std.sys.IoError } {
+    loop {
+        let name: [u8; 512] = [0; 512]
+        let size = Web.next_file(mut name)
+        if size < 0 { return }
+        let data = Vec.filled(size.to_u64(), 0u8)
+        Web.take_file(mut data)
+        let end: u64 = 0
+        while end < LONGEST_NAME && name[end] != 0 { end += 1 }
+        let .Ok(path) = try std.bytes.to_str(name[..end]) else { continue }
+        let above = folder(path)
+        if above != "" { std.sys.Fs.make_dir_all(above[..above.len() - 1].clone())? }
+        std.sys.Fs.write(path, data)?
+    }
+}
+
+/// The page shows what a terminal would.
+priv layer PageStdio: std.sys.Stdio needs { Web } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { Web.log(bytes) }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { Web.log(bytes) }
+    fn eprintln(s: str) { Web.log(std.bytes.of_str(s)) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// There are no other programs.
+priv layer NoProcess: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// Plays until somebody quits. The words are those of a command line, one in each line.
+@export("WEB_play")
+pub fn play_in_page(words: [u8]) -> i32 {
+    // Nothing calls the functions of OpenGL here, but the program has them.
+    provide { std.Unsafe } {
+        provide { sdl.Sdl, sdl.Copier, sdl.Calls, draw.Pieces, Web, std.sys.MemFs, std.sys.Env.Empty } {
+            // Before the page keeps what is written, or it would get its own files back.
+            let _ = try take_files()
+            provide { PageFs, PageStdio, NoProcess, std.tasks.PoolTasks } {
+                try {
+                    let text = std.bytes.to_str(words) catch { _ => fail Error { message: "bad options" } }
+                    let options = parse([word.clone() for word in text.split("\n") if word != ""])?
+                    options.ultimate = true
+                    play_games(move options)?
+                    0
+                } catch {
+                    Error { message } => {
+                        Web.fail(std.bytes.of_str(message))
+                        1
+                    }
+                    std.sys.IoError { kind, path } => {
+                        Web.fail(std.bytes.of_str("$path: $kind"))
+                        1
+                    }
+                }
+            }
+        }
+    }
+}

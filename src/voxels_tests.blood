@@ -1,0 +1,29 @@
+namespace boom
+
+test "the rules of a pack give models other names, turns and sizes" {
+    let pack = Pack { rules: "// CLIPA = \"no\"\nCLIPA, ammoa = \"voxels/box.kvx\" { AngleOffset = 270 PlacedSpin = 5 }\n/* MISLA */ TROOA = \"TROOA\" { Scale = 0.5 UseActorPitch }\nBAD = " }
+    for name in ["BOX", "trooa", "POSSA"] { pack.models.push(draw.Source { name: name.clone(), data: [1] }) }
+    let found = follow_rules(pack)
+    let named = [m.name.clone() for m in found]
+    assert named == ["BOX", "POSSA", "CLIPA", "AMMOA", "TROOA"]
+    assert found[2].turned == 270.0 && found[3].turned == 270.0 && found[2].scale == 1.0
+    assert found[4].scale == 0.5 && found[4].turned == 0.0
+}
+
+test "only models and their rules count in a pack" {
+    assert is_part("voxels/TROOA.kvx") && is_part("VOXELDEF") && is_part("voxeldef.txt")
+    assert !is_part("sprites/TROOA0.png") && !is_part("readme.txt")
+    assert is_pack("Voxel Doom.PK3") && is_pack("a.zip") && !is_pack("a.7z")
+}
+
+test "a model turns after its monster, and stands still once it has turned" {
+    let f = Facing { before: [0], now: [0] }
+    // An eighth to the left.
+    for _ in 0u64..3 { turn_facing(mut f, 0, 0x20000000) }
+    assert f.now[0] > 0x18000000 && f.now[0] < 0x20000000
+    for _ in 0u64..20 { turn_facing(mut f, 0, 0x20000000) }
+    assert f.now[0] == 0x20000000
+    // To the right past zero, and not all the way around.
+    turn_facing(mut f, 0, 0xf0000000)
+    assert f.now[0] < 0x20000000 && f.now[0] > 0x08000000
+}

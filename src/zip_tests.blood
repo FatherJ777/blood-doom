@@ -1,0 +1,55 @@
+namespace zip
+
+/// "voxel voxel voxel voxel\n", deflated with fixed codes, by zlib.
+priv const FIXED: [u8; 11] = [43, 203, 175, 72, 205, 81, 40, 67, 39, 185, 0]
+
+/// A file with one entry, whose bytes are packed in this way.
+priv fn one_file(method: u16, packed: [u8], size: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x04034b50)
+    for number in [20u16, 0, method, 0, 0] { out.push_u16_le(number) }
+    for number in [0u32, packed.len().to_u32(), size] { out.push_u32_le(number) }
+    for number in [5u16, 0] { out.push_u16_le(number) }
+    out.push_str("a.kvx")
+    out.push_bytes(packed)
+    let start = out.len().to_u32()
+    out.push_u32_le(0x02014b50)
+    for number in [20u16, 20, 0, method, 0, 0] { out.push_u16_le(number) }
+    for number in [0u32, packed.len().to_u32(), size] { out.push_u32_le(number) }
+    for number in [5u16, 0, 0, 0, 0] { out.push_u16_le(number) }
+    for number in [0u32, 0] { out.push_u32_le(number) }
+    out.push_str("a.kvx")
+    let end = out.len().to_u32()
+    out.push_u32_le(0x06054b50)
+    for number in [0u16, 0, 1, 1] { out.push_u16_le(number) }
+    for number in [end - start, start] { out.push_u32_le(number) }
+    out.push_u16_le(0)
+    out.into_vec()
+}
+
+test "stored and deflated files come out whole" {
+    let text = std.bytes.of_str("voxel voxel voxel voxel\n")
+    let stored = one_file(0, text, 24)
+    let listed = entries(stored)?
+    assert listed.len() == 1 && listed[0].name == "a.kvx" && listed[0].size == 24
+    assert read(stored, listed[0])? == text
+    let deflated = one_file(8, FIXED, 24)
+    assert read(deflated, entries(deflated)?[0])? == text
+}
+
+test "a file cut anywhere or with any broken byte is an error or other bytes, and never stops the program" {
+    let whole = one_file(8, FIXED, 24)
+    for size in 0..whole.len() { assert (try entries(whole[..size])).is_err() }
+    for at in 0..whole.len() {
+        for value in [0u8, 1, 127, 255] {
+            let broken = whole.clone()
+            broken[at] = value
+            let .Ok(listed) = try entries(broken) else { continue }
+            for entry in listed { let _ = try read(broken, entry) }
+        }
+    }
+}
+
+test "a wrong size is an error" {
+    for size in [0u64, 1, 23, 25] { assert (try inflate(FIXED, size)) == .Err(.Broken) }
+}

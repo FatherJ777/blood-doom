@@ -1,0 +1,59 @@
+namespace play
+
+// Choosing a weapon by itself, which v1.9 cannot do: its commands have only the eight numbers of the keyboard, and
+// two of them stand for two weapons each.
+
+/// All weapons, in the order in which people go through them.
+pub const CHOICES: [Weapon; 9] = [
+    .Fist, .Chainsaw, .Pistol, .Shotgun, .Supershotgun, .Chaingun, .Missile, .Plasma, .Bfg
+]
+
+/// The weapons of the game, whether the player has them or not.
+pub fn choices(g: Game) -> Vec<Weapon> {
+    let out: Vec<Weapon> = []
+    for weapon in CHOICES {
+        if weapon == .Supershotgun && !g.doom2 { continue }
+        if g.shareware && (weapon == .Plasma || weapon == .Bfg) { continue }
+        out.push(weapon)
+    }
+    out
+}
+
+/// Whether a player can change to a weapon.
+pub fn carries(g: Game, player: u64, weapon: Weapon) -> bool {
+    g.players[player].weapons[weapon.index()] && choices(g).contains(weapon)
+}
+
+/// How much a player has for a weapon, and how much a shot takes. None for one that needs nothing.
+pub fn ammo_for(t: Tables, p: Player, weapon: Weapon) -> Option<(i32, i32)> {
+    let .Some(ammo) = t.weapon(weapon).ammo else { return .None }
+    .Some((p.ammo[ammo.index()], t.shot_ammo(weapon)))
+}
+
+/// The weapon that a player holds, or is about to.
+pub fn chosen_weapon(p: Player) -> Weapon { p.next_weapon ?? p.weapon }
+
+/// Changes to a weapon as soon as the one in hand can be put away.
+pub fn choose_weapon(mut g: Game, player: u64, weapon: Weapon) {
+    if !(g.players[player].state is .Alive) || !carries(g, player, weapon) { return }
+    g.players[player].next_weapon = if g.players[player].weapon == weapon { .None } else { .Some(weapon) }
+}
+
+/// The next weapon after another one, or the one before it, that a player has and can fire. None if there is no other.
+pub fn next_choice(g: Game, player: u64, from: Weapon, next: bool) -> Option<Weapon> {
+    let at: u64 = 0
+    while CHOICES[at] != from { at += 1 }
+    for _ in 1..CHOICES.len() {
+        at = (at + if next { 1 } else { CHOICES.len() - 1 }) % CHOICES.len()
+        let weapon = CHOICES[at]
+        if !carries(g, player, weapon) { continue }
+        if ammo_for(g.tables, g.players[player], weapon) is .Some((left, shot)) && left < shot { continue }
+        return .Some(weapon)
+    }
+    .None
+}
+
+/// The number, from 0, with which a command of v1.9 asks for a weapon, or for the other one with the same number.
+pub fn weapon_number(weapon: Weapon) -> u8 {
+    if weapon == .Supershotgun { Weapon.Shotgun.index().to_u8() } else { weapon.index().to_u8() }
+}

@@ -1,0 +1,274 @@
+namespace boom
+
+// Mods that a player adds: files in the folder "mods" beside the program, each with a tick on the page "Mods". A mod goes
+// with any game. Levels are no mods here but add-ons, which the page "Change Game" lists. See docs/mods.md.
+
+priv const PATCH_ENDINGS: [str; 2] = [".deh", ".bex"]
+/// How many ZIP files may lie in each other.
+priv const ZIP_DEPTH: u64 = 2
+
+/// What a mod changes.
+@derive(Copy, Eq, Show)
+priv enum ModKind {
+    /// Pictures, sounds and music in a WAD file.
+    Data
+    Voxels
+    /// Monsters, weapons and rules, by DeHackEd.
+    Patch
+    /// A WAD file with levels, which lies in the wrong place and is shown the way.
+    Levels
+    /// Nothing that works here.
+    Useless
+}
+
+priv struct Mod {
+    priv path: str
+    priv name: str
+    priv kind: ModKind
+    priv on: bool = false
+    /// Whether it can change how a level plays. Then the saves and races with it are kept apart.
+    priv rules: bool = false
+    /// Whether a ZIP file has a patch beside its WAD file.
+    priv patched: bool = false
+}
+
+/// The ticked mods of a game that starts, as paths in the order of the page.
+priv struct Ticked {
+    priv files: Vec<str> = []
+    priv patches: Vec<str> = []
+    priv packs: Vec<str> = []
+    /// Those of them that change how a level plays.
+    priv rules: Vec<str> = []
+}
+
+/// The folder for mods. It lies where the one for WAD files does.
+priv fn mods_folder(home: str) -> str needs { std.sys.Fs } {
+    if exists("${home}mods") { return "${home}mods" }
+    if exists("${home}../mods") || exists("${home}../wads") && !exists("${home}wads") { "${home}../mods" } else { "${home}mods" }
+}
+
+priv fn has_ending(path: str, endings: [str]) -> bool {
+    let small = std.text.ascii_lower_str(path)
+    endings.any { ending => small.ends_with(ending) }
+}
+
+priv fn is_zip(path: str) -> bool { has_ending(path, [".zip", ".pk3"]) }
+
+/// Whether a ZIP file has voxel models in it, or a pack that has.
+priv fn has_models(data: [u8], depth: u64) -> bool {
+    let .Ok(entries) = try zip.entries(data) else { return false }
+    if entries.any({ entry => has_ending(entry.name, [".kvx"]) }) { return true }
+    if depth == 0 { return false }
+    for entry in entries {
+        if !is_zip(entry.name) { continue }
+        let .Ok(inner) = try zip.read(data, entry) else { continue }
+        if has_models(inner, depth - 1) { return true }
+    }
+    false
+}
+
+/// The largest file with one of these endings in a ZIP file. Of two versions of a WAD file that is the whole one.
+priv fn unpacked(data: [u8], endings: [str]) -> Option<Vec<u8>> {
+    let .Ok(entries) = try zip.entries(data) else { return .None }
+    let best: Option<u64> = .None
+    for i in 0..entries.len() {
+        if !has_ending(entries[i].name, endings) { continue }
+        if best is .Some(other) && entries[other].size >= entries[i].size { continue }
+        best = .Some(i)
+    }
+    let .Some(found) = best else { return .None }
+    (try zip.read(data, entries[found])).ok()
+}
+
+/// The bytes of a mod, or of the file with one of these endings if it is a ZIP file.
+priv fn mod_bytes(path: str, endings: [str]) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    if !has_ending(path, [".zip"]) { return data }
+    let .Some(inner) = unpacked(data, endings) else { fail Error { message: "$path: nothing in this ZIP file works here" } }
+    inner
+}
+
+/// What a file is, as a mod.
+priv fn look_at_mod(path: str) -> Mod needs { std.sys.Fs } {
+    let found = Mod { path: path.clone(), name: leaf(path), kind: .Useless }
+    if has_ending(path, PATCH_ENDINGS) { return Mod { kind: .Patch, rules: true, ..found } }
+    if is_zip(path) {
+        let .Ok(data) = try std.sys.Fs.read(path) else { return found }
+        if has_models(data, ZIP_DEPTH) { return Mod { kind: .Voxels, ..found } }
+        if !has_ending(path, [".zip"]) { return found }
+        let .Ok(entries) = try zip.entries(data) else { return found }
+        found.patched = entries.any { entry => has_ending(entry.name, PATCH_ENDINGS) }
+        if !entries.any({ entry => has_ending(entry.name, [".wad"]) }) {
+            return if found.patched { Mod { kind: .Patch, rules: true, patched: false, ..found } } else { found }
+        }
+    }
+    let wad_file = look_at(path)
+    if wad_file.game { return found }
+    if is_hopeless(wad_file.trouble) { return found }
+    if wad_file.voxels { return Mod { kind: .Voxels, ..found } }
+    found.kind = if wad_file.family == .Any { .Data } else { .Levels }
+    found.rules = wad_file.rules || found.patched
+    found
+}
+
+/// All mods, by name. Files without levels in the folder for WAD files count too, but they take a while to find, so
+/// only the page asks for them, and at the start those that have a tick.
+priv fn find_mods(library: Library, all: bool) -> Vec<Mod> needs { std.sys.Fs } {
+    let endings: Vec<str> = [".wad", ".zip", ".pk3", ".deh", ".bex"]
+    let paths: Vec<str> = []
+    files_with(mods_folder(library.home), DEPTH, endings, mut paths)
+    files_with(voxels_folder(library.home), DEPTH, [".wad", ".zip", ".pk3"], mut paths)
+    let count = paths.len()
+    files_with(wads_folder(library.home), DEPTH, [".wad", ".zip"], mut paths)
+    let out: Vec<Mod> = []
+    for i in 0..paths.len() {
+        let tick = library.ticks.lookup(tick_name(paths[i]))
+        if i >= count && !all && tick != .Some(true) { continue }
+        let found = look_at_mod(paths[i])
+        if i >= count && (found.kind != .Data && found.kind != .Voxels || NO_ADD_ONS.to_vec().contains(stem(found.path))) { continue }
+        if out.any({ other => tick_name(other.path) == tick_name(found.path) }) { continue }
+        // What only changes the look works at once. Whoever wants other rules says so.
+        found.on = can_tick(found) && (tick ?? (i < count && !found.rules))
+        out.push(found)
+    }
+    out.sort_by_key { found => std.text.ascii_lower_str(found.name) }
+    out
+}
+
+priv fn can_tick(m: Mod) -> bool { m.kind == .Data || m.kind == .Voxels || m.kind == .Patch }
+
+/// The mods for a game. The shareware game takes no WAD files, as id Software asked for.
+priv fn ticked(mods: Vec<Mod>, closed: bool, files: Vec<str>) -> Ticked {
+    let out = Ticked {}
+    for m in mods {
+        if !m.on || closed && m.kind == .Data || files.contains(m.path) { continue }
+        match m.kind {
+            .Data => {
+                out.files.push(m.path.clone())
+                if m.patched { out.patches.push(m.path.clone()) }
+            }
+            .Patch => out.patches.push(m.path.clone())
+            .Voxels => out.packs.push(m.path.clone())
+            .Levels | .Useless => {}
+        }
+        if m.rules { out.rules.push(m.path.clone()) }
+    }
+    out
+}
+
+/// The files that set the saves and races of a game apart from those of others.
+priv fn set_apart(options: Options) -> Vec<str> {
+    let out = options.files.clone()
+    for path in options.ruling { out.push(path.clone()) }
+    out
+}
+
+/// The name under which a tick is kept.
+priv fn tick_name(path: str) -> str { std.text.ascii_lower_str(file_name(path)) }
+
+/// Reads the ticks, one file in each line after `on` or `off`.
+priv fn read_ticks(text: str) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for line in text.split("\n") {
+        let words = line.trim()
+        if words.starts_with("on ") { out.insert(words["on ".len()..].clone(), true) }
+        if words.starts_with("off ") { out.insert(words["off ".len()..].clone(), false) }
+    }
+    out
+}
+
+/// Sets the ticks of some files, and keeps all of them.
+priv fn tick(mut library: Library, changes: Vec<(str, bool)>) needs { std.sys.Fs } {
+    for (path, on) in changes { library.ticks.insert(tick_name(path), on) }
+    let names = library.ticks.keys()
+    names.sort()
+    let lines: Vec<str> = ["${if library.ticks.lookup(name) == .Some(true) { "on" } else { "off" }} $name\n" for name in names]
+    let _ = try std.sys.Fs.write("${library.home}${library.ticks_file}", std.bytes.of_str(std.text.join(lines, "")))
+}
+
+/// The rows of the page.
+priv fn mod_rows(mods: Vec<Mod>, closed: bool) -> Vec<ui.ModRow> {
+    let rows: Vec<ui.ModRow> = []
+    for m in mods {
+        let (value, hint) = match m.kind {
+            .Data if closed => ("Needs full game", "THE SHAREWARE GAME TAKES NO WAD FILES.")
+            .Data if m.rules => ("", "HAS ITS OWN SAVES AND RACES.")
+            .Data => ("", "PICTURES, SOUNDS OR MUSIC.")
+            .Voxels => ("", "3D MODELS. MORE IN OPTIONS, DISPLAY.")
+            .Patch => ("", "CHANGES THE RULES. HAS ITS OWN SAVES.")
+            .Levels => ("Levels", "ENTER GOES TO CHANGE GAME, WHERE THEY PLAY.")
+            .Useless => ("Can't play", "MADE FOR GZDOOM OR ANOTHER ENGINE.")
+        }
+        rows.push(ui.ModRow {
+            label: m.name.clone(), value, hint, on: m.on
+            can: can_tick(m) && !(closed && m.kind == .Data)
+            reloads: m.kind != .Voxels, levels: m.kind == .Levels
+        })
+    }
+    rows
+}
+
+/// The models of the ticked packs, and of loose files in the two folders.
+priv fn ticked_models(home: str, packs: Vec<str>, palette: [u8], tables: play.Tables = play.Tables {}) -> draw.Models needs { std.sys.Fs, std.tasks.Tasks } {
+    let pack = Pack {}
+    for place in [voxels_folder(home), mods_folder(home)] { add_loose(mut pack, place, PACK_DEPTH) }
+    for path in packs { add_pack(mut pack, path) }
+    draw.models(follow_rules(pack), palette, tables)
+}
+
+/// Copies files into the folder for mods, and gives where they are now. Another file with the same name stays.
+priv fn keep_mods(folder: str, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let out: Vec<str> = []
+    for path in paths {
+        let name = file_name(path)
+        let place = "$folder/$name"
+        if !same_file(path, place) {
+            let data = std.sys.Fs.read(path)?
+            let start = leaf(path)
+            let number: u64 = 2
+            while std.sys.Fs.exists(place)? && std.sys.Fs.read(place)? != data {
+                place = "$folder/$start-$number${name[start.len()..]}"
+                number += 1
+            }
+            if !std.sys.Fs.exists(place)? { std.sys.Fs.write(place, data)? }
+        }
+        out.push(place)
+    }
+    out
+}
+
+/// Whether all of these files are mods, and not games, levels or runs.
+priv fn are_mods(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    !paths.is_empty() && paths.all({ path => look_at_mod(path).kind is .Data | .Voxels | .Patch })
+}
+
+/// Takes mods that somebody has dropped: they are kept, ticked, and play with the game that runs, or with another one if
+/// that takes none.
+priv fn take_mods(mut library: Library, now: Choice, paths: Vec<str>) -> Choice needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let choice = now.clone()
+    for path in paths {
+        let found = look_at_mod(path)
+        if found.kind != .Data || !look_at(choice.iwad).closed { continue }
+        library.found = find_games(library.home, library.shipped, now)
+        let .Some(base) = base_for(library.found, look_at(path), "") else {
+            fail Error { message: "${found.name} needs the full DOOM or DOOM II. The shareware game takes no other WAD files" }
+        }
+        choice = Choice { iwad: base.path }
+    }
+    let kept = keep_mods(mods_folder(library.home), paths) catch {
+        std.sys.IoError { kind, path } => fail Error { message: "$path: $kind, so the mod could not be copied to the folder mods" }
+    }
+    tick(mut library, [(path.clone(), true) for path in kept])
+    library.notice = "${leaf(kept[0])} is on now. The page Mods in the main menu turns it off"
+    choice
+}
+
+/// Takes the ticks off all mods that a game was loaded with, because it stopped. Whether there were any.
+priv fn drop_ticks(mut library: Library, options: Options) -> bool needs { std.sys.Fs } {
+    let paths = options.mods.clone()
+    for path in options.patches { paths.push(path.clone()) }
+    if paths.is_empty() { return false }
+    tick(mut library, [(path.clone(), false) for path in paths])
+    true
+}

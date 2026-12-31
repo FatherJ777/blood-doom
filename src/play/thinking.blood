@@ -1,0 +1,186 @@
+namespace play
+
+// Horde mode can let all monsters think at the same time, on all processors. Each looks at the same frozen moment and
+// can change nothing, so the result does not depend on how many processors there are. What they have decided counts when
+// they take their next step. When they shoot stays as in v1.9.
+
+/// The cells of the grid are as large as this, and the way to a neighbour is so long, straight and aslant.
+priv const CELL: i32 = 64
+priv const STRAIGHT_WAY: i32 = 5
+priv const SLANT_WAY: i32 = 7
+/// The field of a cell that nobody can walk from.
+priv const NOWHERE: i32 = 30000
+/// So near each other they are in each other's way.
+priv const ELBOWS: i32 = 72
+/// Up to here they get out of the line of fire.
+priv const WARY: i32 = 1100
+
+/// The way that a monster has thought of, if it hunts and they think at once.
+priv fn thought_way(g: Game, at: u64) -> Option<Direction> { if at < g.crowd.ways.len() { g.crowd.ways[at] } else { .None } }
+
+/// Lets all monsters choose their next way. The level is a square around the middle with this half width, in units.
+pub fn think_at_once(mut g: Game, half: i32) needs { std.tasks.Tasks } {
+    let .Some(body) = g.players[0].mobj else {
+        g.crowd.ways.clear()
+        return
+    }
+    let width = (2 * half / CELL).to_u64()
+    if g.crowd.floors.len() != width * width { measure_floors(mut g, half, width) }
+    let centre = cell_of(half, width, g.mobjs[body.index.to_u64()].x >> 16, g.mobjs[body.index.to_u64()].y >> 16)
+    if g.crowd.centre != .Some(centre) {
+        g.crowd.field = walking_field(g.crowd.floors, width, centre)
+        g.crowd.centre = .Some(centre)
+    }
+    let all: view Game = g
+    let slots: Vec<u32> = [i.to_u32() for i in 0..g.mobjs.len()]
+    let ways = std.tasks.par_map_dynamic(slots, 64) { i => think(all, i.to_u64(), body, half, width) }
+    g.crowd.ways = move ways
+}
+
+priv fn sign(value: i32) -> i32 { if value > 0 { 1 } else if value < 0 { -1 } else { 0 } }
+
+priv fn cell_of(half: i32, width: u64, x: i32, y: i32) -> u64 {
+    let last = width.to_i32() - 1
+    let column = std.num.clamp((x + half) / CELL, 0, last)
+    let row = std.num.clamp((y + half) / CELL, 0, last)
+    (row * width.to_i32() + column).to_u64()
+}
+
+priv fn measure_floors(mut g: Game, half: i32, width: u64) {
+    let floors: Vec<i32> = Vec.with_capacity(width * width)
+    for row in 0..width.to_i32() {
+        for column in 0..width.to_i32() {
+            let x = column * CELL - half + CELL / 2
+            let y = row * CELL - half + CELL / 2
+            floors.push(g.level.sectors[sector_at(g.level, x << 16, y << 16).index.to_u64()].floor >> 16)
+        }
+    }
+    g.crowd.floors = move floors
+    g.crowd.centre = .None
+}
+
+/// How far each cell is from one on foot, up and down steps that monsters can take. It counts straight ways as 5.
+/// The cells wait in lists by their distance, which can only grow, so the nearest one is always next.
+priv fn walking_field(floors: Vec<i32>, width: u64, centre: u64) -> Vec<i32> {
+    let field: Vec<i32> = Vec.filled(floors.len(), NOWHERE)
+    let lists: Vec<Vec<u32>> = [[] for _ in 0u64..8]
+    field[centre] = 0
+    lists[0].push(centre.to_u32())
+    let far: i32 = 0
+    let waiting: u64 = 1
+    let side = width.to_i32()
+    while waiting > 0 {
+        let now = std.mem.take(mut lists[(far % 8).to_u64()])
+        for cell in now {
+            waiting -= 1
+            let at = cell.to_u64()
+            if field[at] != far { continue }
+            let column = cell.to_i32() % side
+            let row = cell.to_i32() / side
+            for i in 0u64..8 {
+                let x = column + sign(STEP_X[i])
+                let y = row + sign(STEP_Y[i])
+                if x < 0 || y < 0 || x >= side || y >= side { continue }
+                let to = (y * side + x).to_u64()
+                // The steps of a ramp are lower than a cell is long, so two of them can lie between.
+                if math.magnitude(floors[to] - floors[at]) > 2 * (MOST_STEP >> 16) { continue }
+                let there = far + if i % 2 == 0 { STRAIGHT_WAY } else { SLANT_WAY }
+                if there >= field[to] { continue }
+                field[to] = there
+                lists[(there % 8).to_u64()].push(to.to_u32())
+                waiting += 1
+            }
+        }
+        far += 1
+    }
+    field
+}
+
+/// What one monster decides: it weighs up the eight ways, by where it would be a little later.
+@overflow(wrap)
+priv fn think(g: Game, at: u64, body: MobjId, half: i32, width: u64) -> Option<Direction> {
+    let m: view Mobj = g.mobjs[at]
+    // Only those that take a step in this tic need to know, the others would think in vain.
+    if m.tics != 1 { return .None }
+    if m.removed || !m.flags.count_kill || m.health <= 0 || m.target != .Some(body) { return .None }
+    let prey: view Mobj = g.mobjs[body.index.to_u64()]
+    let shoots = g.tables.kind(m.kind).missile.is_some()
+    let (mx, my) = (m.x >> 16, m.y >> 16)
+    let (px, py) = (prey.x >> 16, prey.y >> 16)
+    // Each has a side of its own from which it comes, and those that shoot a distance too.
+    let own = (at.to_u32() * 0x9e3779b1) >> 16
+    let (side_x, side_y) = BEARINGS[(own & 15).to_u64()]
+    let hold = if shoots { 350 + (own >> 4 & 511).to_i32() } else { 0 }
+    let away = math.distance(mx - px, my - py)
+    let ring = if shoots { hold } else { std.num.min(away / 2, 600) }
+    let (goal_x, goal_y) = (px + (side_x * ring >> 4), py + (side_y * ring >> 4))
+    // Wide ones stand as high as the highest step below them, so what counts is the floor below their middle.
+    let ground = g.crowd.floors[cell_of(half, width, mx, my)]
+    // Where the player aims, in 1/65536.
+    let aim_x = math.cosine((prey.angle >> 19).to_u64())
+    let aim_y = math.SINE[(prey.angle >> 19).to_u64()]
+    let best: Option<Direction> = .None
+    let least = i32.MAX
+    for i in 0u64..8 {
+        let x = mx + (CELL * STEP_X[i] >> 16)
+        let y = my + (CELL * STEP_Y[i] >> 16)
+        if x < -half || y < -half || x >= half || y >= half { continue }
+        let cell = cell_of(half, width, x, y)
+        let walk = g.crowd.field[cell]
+        if walk >= NOWHERE || math.magnitude(g.crowd.floors[cell] - ground) > 2 * (MOST_STEP >> 16) { continue }
+        let score = elbows(g, at, x, y) * 40 + math.distance(goal_x - x, goal_y - y) / 3
+        if shoots {
+            score += math.magnitude(math.distance(px - x, py - y) - hold)
+            if !clear_view(g.level, m, prey, x << 16, y << 16) { score += 150 + walk * CELL / STRAIGHT_WAY / 4 }
+        } else { score += walk * CELL / STRAIGHT_WAY }
+        if away < WARY && away > 200 {
+            // Out of the line of fire.
+            let ahead = ((x - px).to_i64() * aim_x.to_i64() + (y - py).to_i64() * aim_y.to_i64()) >> 16
+            let aside = (((y - py).to_i64() * aim_x.to_i64() - (x - px).to_i64() * aim_y.to_i64()) >> 16).abs()
+            if ahead > 0 && aside < 64 { score += (64 - aside).to_i32() }
+        }
+        // It does not turn back and forth for little.
+        if m.move_dir is .Some(way) {
+            let turn = (i + 8 - way.index()) % 8
+            score += std.num.min(turn, 8 - turn).to_i32() * 9
+        }
+        if score < least {
+            least = score
+            best = .Some(std.arena.Ordinal.of(i))
+        }
+    }
+    best
+}
+
+/// Sixteen sides, in sixteenths of the way.
+priv const BEARINGS: [(i32, i32); 16] = [
+    (16, 0), (15, 6), (11, 11), (6, 15), (0, 16), (-6, 15), (-11, 11), (-15, 6)
+    (-16, 0), (-15, -6), (-11, -11), (-6, -15), (0, -16), (6, -15), (11, -11), (15, -6)
+]
+
+/// How many others are in the way at a place, up to 4.
+@overflow(wrap)
+priv fn elbows(g: Game, at: u64, x: i32, y: i32) -> i32 {
+    let map: view Blockmap = g.level.blockmap
+    let column = ((x << 16) - map.x) >> BLOCK_SHIFT
+    let row = ((y << 16) - map.y) >> BLOCK_SHIFT
+    if column < 0 || column >= map.width || row < 0 || row >= map.height { return 4 }
+    let count: i32 = 0
+    loop (next: Option<MobjId> = map.mobjs[(row * map.width + column).to_u64()]) {
+        let .Some(id) = next else { break }
+        let o: view Mobj = g.mobjs[id.index.to_u64()]
+        if o.flags.solid && id.index.to_u64() != at && math.distance((o.x >> 16) - x, (o.y >> 16) - y) < ELBOWS { count += 1 }
+        if count == 4 { break }
+        continue(o.block_next)
+    }
+    count
+}
+
+/// Whether a monster would see its prey from another place.
+@overflow(wrap)
+priv fn clear_view(l: Level, m: Mobj, prey: Mobj, x: i32, y: i32) -> bool {
+    let eyes = m.z + m.height - (m.height >> 2)
+    let sight = Sight { way: Vector { x, y, dx: prey.x - x, dy: prey.y - y }, eyes, top: prey.z + prey.height - eyes, bottom: prey.z - eyes }
+    let root: Child = if l.nodes.is_empty() { .Subsector { index: 0 } } else { .Node { index: l.nodes.len().to_u32() - 1 } }
+    passes(l, mut sight, root)
+}

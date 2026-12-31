@@ -1,0 +1,15 @@
+namespace boom
+
+test "a mouse that trembles leaves the pointer hidden, and one that moves brings it back" {
+    let p = Pointer { hidden: true }
+    let now: u64 = 1000000
+    for i in 0u64..400 {
+        now += 8000
+        assert !takes_back(mut p, if i % 2 == 0 { 2 } else { -2 }, 1 - (i % 3).to_i32(), now)
+    }
+    assert !takes_back(mut p, 15, 0, now + 8000)
+    // After a rest it starts anew.
+    assert !takes_back(mut p, 15, 0, now + 1000000)
+    assert takes_back(mut p, 10, 4, now + 1008000) && !p.hidden
+    assert takes_back(mut p, 1, 0, now + 1016000)
+}

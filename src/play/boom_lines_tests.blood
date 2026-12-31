@@ -1,0 +1,130 @@
+namespace play
+
+/// A game with a second room behind the first line, which has a general special and the tag of that room.
+priv fn new_general_game(special: i32) -> Game fails { Error } {
+    let g = new_line_game(special, 3004)?
+    let room = g.level.sectors[0].clone()
+    room.tag = 5
+    room.lines = [FIRST_LINE]
+    g.level.sectors.push(room)
+    g.level.lines[0].flags = TWO_SIDED
+    g.level.lines[0].back_sector = .Some(BEHIND)
+    g.level.lines[0].tag = 5
+    g.level.boom = true
+    g
+}
+
+priv const BEHIND: SectorId = SectorId { index: 1 }
+
+test "a floor goes down to its lowest neighbour at the fastest speed, once" {
+    // The number that the Okuplok map uses the most.
+    let g = new_general_game(24728)?
+    g.level.sectors[0].floor = -64 * UNIT
+    // Monsters may not, and the line stays.
+    cross_line(mut g, OTHER_BODY, FIRST_LINE, false)
+    assert g.floors.is_empty() && g.level.lines[0].special == 24728
+    cross_line(mut g, PLAYER_BODY, FIRST_LINE, true)
+    assert g.floors.len() == 1 && !g.floors[0].up && g.floors[0].goal == -64 * UNIT && g.floors[0].speed == 8 * UNIT
+    assert g.level.lines[0].special == 0
+    hold(mut g, 0, 10)
+    assert g.level.sectors[1].floor == -64 * UNIT && g.level.sectors[1].mover is .None
+}
+
+test "a general line waits until something can start" {
+    let g = new_general_game(24728)?
+    g.level.lines[0].tag = 9
+    cross_line(mut g, PLAYER_BODY, FIRST_LINE, false)
+    assert g.level.lines[0].special == 24728
+    // Nothing at all happens without a tag.
+    g.level.lines[0].tag = 0
+    cross_line(mut g, PLAYER_BODY, FIRST_LINE, false)
+    assert g.floors.is_empty() && g.level.lines[0].special == 24728
+}
+
+test "each way to set off a general line needs its own touch" {
+    for (way, touch) in [(0i32, Touch.Cross), (1, .Cross), (2, .Use), (3, .Use), (4, .Shoot), (5, .Shoot), (6, .Use), (7, .Use)] {
+        let g = new_general_game(24728 + way)?
+        cross_line(mut g, PLAYER_BODY, FIRST_LINE, false)
+        assert (g.floors.len() == 1) == (touch == .Cross)
+        shoot_line(mut g, PLAYER_BODY, FIRST_LINE)
+        assert (g.floors.len() == 1) == (touch != .Use)
+        use_line(mut g, PLAYER_BODY, FIRST_LINE)
+        assert g.floors.len() == 1
+        assert g.level.lines[0].special == (if way % 2 == 1 { 24728 + way } else { 0 })
+    }
+}
+
+test "general floors know their goals, looks and crushing" {
+    let g = new_general_game(24576)?
+    g.level.sectors[0].floor = 40 * UNIT
+    g.level.sectors[0].ceiling = 100 * UNIT
+    g.level.sectors[0].special = 7
+    g.level.sectors[1].special = 8
+    let own = g.level.sectors[1].ceiling
+    let goals: Vec<i32> = [general_floor(g, BEHIND, FIRST_LINE, 24576 + 0x40 + (target << 7)).goal for target in 0i32..5]
+    let wanted: Vec<i32> = [40 * UNIT, 0, 40 * UNIT, 100 * UNIT, own]
+    assert goals == wanted
+    assert general_floor(g, BEHIND, FIRST_LINE, 24576 + (6 << 7)).goal == -24 * UNIT
+    assert general_floor(g, BEHIND, FIRST_LINE, 24576 + 0x40 + (7 << 7)).goal == 32 * UNIT
+    let specials: Vec<i32> = [(general_floor(g, BEHIND, FIRST_LINE, 24576 + (change << 10)).surface ?? Surface { flat: g.level.sky, special: -1 }).special for change in 0i32..4]
+    let kept: Vec<i32> = [-1, 0, 8, 7]
+    assert specials == kept
+    assert general_floor(g, BEHIND, FIRST_LINE, 24576 + 0x1000).crush == .Through
+}
+
+test "a general door closes, waits and opens again" {
+    // The one of the Okuplok map: 30 seconds.
+    let g = new_general_game(16192)?
+    cross_line(mut g, PLAYER_BODY, FIRST_LINE, false)
+    assert g.doors.len() == 1 && g.doors[0].kind == .Reopen && g.doors[0].motion == .Down
+    assert g.doors[0].wait == CLOSED_TICS && g.doors[0].speed == DOOR_SPEED
+}
+
+test "a map without lines of Boom keeps the old rules" {
+    let g = new_general_game(24728)?
+    g.level.boom = false
+    cross_line(mut g, PLAYER_BODY, FIRST_LINE, false)
+    use_line(mut g, PLAYER_BODY, FIRST_LINE)
+    assert g.floors.is_empty() && g.level.lines[0].special == 24728
+    assert knows_line(24728) && knows_line(16192) && knows_line(253) && knows_line(142) && !knows_line(270) && !knows_line(12000) && !knows_line(97)
+}
+
+test "a floor carries what stands on it" {
+    let g = new_general_game(253)?
+    g.level.lines[0].tag = g.level.sectors[0].tag
+    g.level.lines[0].dx = 32 * 32 * UNIT
+    g.level.lines[0].dy = 0
+    g.mobjs[1].z = 8 * UNIT
+    let before = (g.mobjs[0].momx, g.mobjs[1].momx)
+    run_fields(mut g)
+    assert g.mobjs[0].momx == before.0 + 3 * UNIT && g.mobjs[1].momx == before.1
+    assert g.level.sectors[0].drift.floor_x == -32 * UNIT
+}
+
+test "the view bobs by own steps, not by a floor that carries, except by the rules of 1993" {
+    for modern in [true, false] {
+        let g = new_general_game(0)?
+        g.level.boom = modern
+        g.on_ground = true
+        g.mobjs[0].momx = 8 * UNIT
+        set_view_height(mut g, 0, 0)
+        assert (g.players[0].bob == 0) == modern
+        g.level.steps[0].x = 4 * UNIT
+        g.mobjs[0].momx = 0
+        set_view_height(mut g, 0, 0)
+        assert g.players[0].bob == (if modern { 4 * UNIT } else { 0 })
+    }
+}
+
+priv fn run_fields(mut g: Game) {
+    if g.level.fields.is_empty() { spawn_fields(mut g) }
+    for i in 0..g.level.fields.len() { field_turn(mut g, i) }
+}
+
+test "walls move both ways" {
+    let g = new_general_game(85)?
+    let side = g.level.lines[0].front.index.to_u64()
+    let before = g.level.sides[side].x
+    run_fields(mut g)
+    assert g.level.sides[side].x == before - UNIT
+}

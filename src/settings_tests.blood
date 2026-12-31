@@ -1,0 +1,54 @@
+namespace boom
+
+test "a chat text without quotation marks survives in the file that is written with them" {
+    // 97 characters and two marks are the longest value that is read.
+    for length in [96u64, 97, 98, 99] {
+        let line = std.bytes.of_str("chatmacro0 ")
+        for _ in 0..length { line.push('x') }
+        let first = read_settings(line)
+        assert first.texts[0].len() == std.num.min(length, 97)
+        assert read_settings(settings_file(first).into_vec()).texts[0] == first.texts[0]
+    }
+}
+
+test "horde mode shares the settings of the game, and keeps its own apart" {
+    provide { std.sys.MemFs } {
+        let game = first_settings()
+        put_number(mut game, .Fov, 110)
+        put_number(mut game, .Thinking, 0)
+        write_settings("default.cfg", game)?
+        let old = first_settings()
+        put_number(mut old, .Fov, 70)
+        put_number(mut old, .StartWave, 12)
+        write_settings("horde.cfg", old)?
+        let s = load_both("default.cfg", "horde.cfg", "horde.cfg")
+        assert number_of(s, .Fov) == 110 && number_of(s, .StartWave) == 12 && number_of(s, .Thinking) == 1
+        put_number(mut s, .Fov, 100)
+        put_number(mut s, .StartWave, 20)
+        write_both("default.cfg", "horde.cfg", s)?
+        let after = load_both("default.cfg", "", "horde.cfg")
+        assert number_of(after, .Fov) == 100 && number_of(after, .Thinking) == 0 && number_of(after, .StartWave) == 1
+        // What horde mode does not use any more stays in its file.
+        let kept = load_settings("horde.cfg")?
+        assert number_of(kept, .Fov) == 70 && number_of(kept, .StartWave) == 20
+        // Somebody who has played nothing else has only that file.
+        std.sys.Fs.remove("default.cfg")?
+        assert number_of(load_both("default.cfg", "", "horde.cfg"), .Fov) == 70
+    }
+}
+
+test "a damaged file of settings does not keep anybody from playing" {
+    provide { std.sys.MemFs } {
+        let odd = first_settings()
+        put_number(mut odd, .SfxVolume, 99)
+        put_number(mut odd, .ScreenBlocks, 500)
+        put_number(mut odd, .Fov, 110)
+        write_settings("default.cfg", odd)?
+        let s = load_both("default.cfg", "", "horde.cfg")
+        assert number_of(s, .SfxVolume) == number_of(default_settings(), .SfxVolume)
+        assert number_of(s, .ScreenBlocks) == number_of(default_settings(), .ScreenBlocks) && number_of(s, .Fov) == 110
+        // Zeros are what a power cut can leave.
+        std.sys.Fs.write("default.cfg", Vec.filled(1200, 0u8))?
+        assert number_of(load_both("default.cfg", "", "horde.cfg"), .KeyUp) == number_of(first_settings(), .KeyUp)
+    }
+}

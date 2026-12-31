@@ -1,0 +1,474 @@
+namespace boom
+
+// The game runs 35 tics per second, as in v1.9. The window shows a picture for each refresh of the monitor, and
+// between two tics the 3D view is drawn from places in between. Nothing of that gets back into the game.
+
+/// Whatever goes further than this in one tic was teleported, 128 units.
+priv const SNAP: i64 = 128 << 16
+/// The part of a tic, where a whole one is this.
+priv const WHOLE: i64 = 1 << 16
+/// Microseconds in a second.
+priv const SECOND: u64 = 1000000
+
+/// Where everything in view was at one time.
+priv struct Places {
+    priv level: str = ""
+    priv time: i32 = 0
+    priv body: Option<play.MobjId> = .None
+    /// The three numbers of each object after each other.
+    priv mobjs: Vec<i32> = []
+    /// Floor and ceiling of each sector.
+    priv heights: Vec<i32> = []
+    priv angle: u32 = 0
+    priv view_z: i32 = 0
+    priv sprites: [i32; 4] = [0; 4]
+    /// The objects that were elsewhere then, and the time and the number of objects that this was found at.
+    priv moved: Vec<u32> = []
+    priv moved_at: Option<(i32, u64)> = .None
+    /// Whether the way from here leads back in time, over several tics.
+    priv back: bool = false
+}
+
+/// What the pictures between two tics need.
+priv struct Smooth {
+    /// Before the last tic, and since.
+    priv before: Places = Places {}
+    /// How far the mouse turned the player in the last tic.
+    priv turned: u32 = 0
+    /// The 3D view of the last tic without what lies over it. Empty if there was none.
+    priv view: Vec<u8> = []
+    priv renderer: Option<draw.Renderer> = .None
+    /// For fewer flashes.
+    priv calm: Calm = Calm {}
+    /// How many pictures there are.
+    priv counter: PictureCount = PictureCount {}
+    /// The other half of a comparison.
+    priv twin: Twin = Twin {}
+    priv facing: Facing = Facing {}
+}
+
+priv fn places(g: play.Game) -> Places {
+    let out = view_place(g)
+    out.mobjs = Vec.filled(g.mobjs.len() * 3, 0i32)
+    for i in 0..g.mobjs.len() {
+        let m: view play.Mobj = g.mobjs[i]
+        out.mobjs[i * 3] = m.x
+        out.mobjs[i * 3 + 1] = m.y
+        out.mobjs[i * 3 + 2] = m.z
+    }
+    for s in g.level.sectors {
+        out.heights.push(s.floor)
+        out.heights.push(s.ceiling)
+    }
+    out
+}
+
+/// Finds which objects have moved since, once for all pictures between two tics.
+priv fn note_moves(mut before: Places, g: play.Game) {
+    let now = (g.level.time, g.mobjs.len())
+    if !before.back && before.moved_at == .Some(now) { return }
+    before.moved_at = .Some(now)
+    before.moved.clear()
+    for i in 0..std.num.min(before.mobjs.len() / 3, g.mobjs.len()) {
+        let m: view play.Mobj = g.mobjs[i]
+        if m.x != before.mobjs[i * 3] || m.y != before.mobjs[i * 3 + 1] || m.z != before.mobjs[i * 3 + 2] { before.moved.push(i.to_u32()) }
+    }
+}
+
+/// The same without the objects and sectors.
+priv fn view_place(g: play.Game) -> Places {
+    let p: view play.Player = g.players[g.watched]
+    let out = Places { level: g.level.name.clone(), time: g.level.time, body: p.mobj, view_z: p.view_z }
+    if p.mobj is .Some(id) { out.angle = g.mobjs[id.index.to_u64()].angle }
+    for slot in 0u64..2 {
+        out.sprites[slot * 2] = p.sprites[slot].x
+        out.sprites[slot * 2 + 1] = p.sprites[slot].y
+    }
+    out
+}
+
+priv fn put_view(mut g: play.Game, at: Places) {
+    if at.body is .Some(id) { g.mobjs[id.index.to_u64()].angle = at.angle }
+    let watched = g.watched
+    g.players[watched].view_z = at.view_z
+    for slot in 0u64..2 {
+        g.players[watched].sprites[slot].x = at.sprites[slot * 2]
+        g.players[watched].sprites[slot].y = at.sprites[slot * 2 + 1]
+    }
+}
+
+/// What `shift` has moved, and where it was. Most of thousands of monsters stand still in most tics.
+priv struct Shifted {
+    priv view: Places = Places {}
+    priv mobjs: Vec<(u32, [i32; 3])> = []
+    priv sectors: Vec<(u32, i32, i32)> = []
+}
+
+/// Moves everything to its place after a `part` of the way from `before` to now. The mouse turned the player by `turned`
+/// in the last tic, and has by `waiting` since. Both show at once, so that aiming never lags. Only what else turned the
+/// player, like keys, is smoothed. `shift_back` has to follow. None if there is no way from there to now.
+@overflow(wrap)
+priv fn shift(mut g: play.Game, mut before: Places, part: i64, turned: u32, waiting: u32) -> Option<Shifted> {
+    let now = view_place(g)
+    if !follows(before, now, g.mobjs.len(), g.level.sectors.len()) { return .None }
+    note_moves(mut before, g)
+    let view = now.clone()
+    view.angle += waiting
+    let snap = if before.back { 2 * SNAP } else { SNAP }
+    let out = Shifted {}
+    for i in 0u64..4 { view.sprites[i] = part_way(before.sprites[i], now.sprites[i], part) }
+    if now.body is .Some(id) {
+        let at = id.index.to_u64()
+        let m: view play.Mobj = g.mobjs[at]
+        if at * 3 + 1 < before.mobjs.len() && is_near(before.mobjs[at * 3], m.x, snap) && is_near(before.mobjs[at * 3 + 1], m.y, snap) {
+            view.view_z = part_way(before.view_z, now.view_z, part)
+            let rest = (now.angle - before.angle - turned).to_i32()
+            view.angle -= (rest.to_i64() * (WHOLE - part) >> 16).to_i32().to_u32()
+        }
+    }
+    for number in before.moved {
+        let i = number.to_u64()
+        let old = [before.mobjs[i * 3], before.mobjs[i * 3 + 1], before.mobjs[i * 3 + 2]]
+        let m: view play.Mobj = g.mobjs[i]
+        if !is_near(old[0], m.x, snap) || !is_near(old[1], m.y, snap) { continue }
+        let own = [m.x, m.y, m.z]
+        g.mobjs[i].x = part_way(old[0], own[0], part)
+        g.mobjs[i].y = part_way(old[1], own[1], part)
+        g.mobjs[i].z = part_way(old[2], own[2], part)
+        out.mobjs.push((i.to_u32(), own))
+    }
+    for i in 0..g.level.sectors.len() {
+        let (floor, ceiling) = (g.level.sectors[i].floor, g.level.sectors[i].ceiling)
+        if floor == before.heights[i * 2] && ceiling == before.heights[i * 2 + 1] { continue }
+        g.level.sectors[i].floor = part_way(before.heights[i * 2], floor, part)
+        g.level.sectors[i].ceiling = part_way(before.heights[i * 2 + 1], ceiling, part)
+        out.sectors.push((i.to_u32(), floor, ceiling))
+    }
+    put_view(mut g, view)
+    out.view = now
+    .Some(out)
+}
+
+/// Puts everything back that `shift` has moved.
+priv fn shift_back(mut g: play.Game, s: Shifted) {
+    for (i, own) in s.mobjs {
+        g.mobjs[i.to_u64()].x = own[0]
+        g.mobjs[i.to_u64()].y = own[1]
+        g.mobjs[i.to_u64()].z = own[2]
+    }
+    for (i, floor, ceiling) in s.sectors {
+        g.level.sectors[i.to_u64()].floor = floor
+        g.level.sectors[i.to_u64()].ceiling = ceiling
+    }
+    put_view(mut g, s.view)
+}
+
+priv fn part_way(from: i32, to: i32, part: i64) -> i32 {
+    (from.to_i64() + ((to.to_i64() - from.to_i64()) * part >> 16)).to_i32()
+}
+
+priv fn is_near(from: i32, to: i32, snap: i64) -> bool { (to.to_i64() - from.to_i64()).abs() < snap }
+
+/// Whether now, with so many objects and sectors, follows the other in the same game.
+priv fn follows(before: Places, now: Places, objects: u64, sectors: u64) -> bool {
+    before.level != "" && before.level == now.level && before.body == now.body && before.heights.len() == sectors * 2
+        && (before.back || (now.time == before.time || now.time == before.time + 1) && before.mobjs.len() <= objects * 3)
+}
+
+/// Where the objects look in the picture. In v1.9 monsters turn by an eighth at once, which a sprite can show no better, but
+/// a voxel model turns smoothly after them. Empty if no models show.
+priv struct Facing {
+    priv level: str = ""
+    priv before: Vec<u32> = []
+    priv now: Vec<u32> = []
+}
+
+/// Goes on by a tic.
+@overflow(wrap)
+priv fn follow_facing(mut f: Facing, g: play.Game, on: bool) {
+    if !on || f.level != g.level.name || g.mobjs.len() < f.now.len() {
+        f.before.clear()
+        f.now.clear()
+        f.level = g.level.name.clone()
+        if !on { return }
+    }
+    f.before = f.now.clone()
+    for i in 0..g.mobjs.len() {
+        let angle = g.mobjs[i].angle
+        if i >= f.now.len() {
+            f.now.push(angle)
+            f.before.push(angle)
+            continue
+        }
+        turn_facing(mut f, i, angle)
+    }
+}
+
+/// Goes on for one object, by two fifths of the rest of the way in each tic.
+@overflow(wrap)
+priv fn turn_facing(mut f: Facing, i: u64, angle: u32) {
+    let rest = (angle - f.now[i]).to_i32().to_i64()
+    f.now[i] = if rest.abs() < 1 << 24 { angle } else { f.now[i] + ((rest * 2 / 5) & 0xffffffff).to_u32() }
+}
+
+/// At a `part` of the time between two tics.
+@overflow(wrap)
+priv fn Facing.at(f: Facing, g: play.Game, part: i64) -> Vec<u32> {
+    if f.level != g.level.name { return [] }
+    let out = f.now.clone()
+    for i in 0..out.len() {
+        let rest = (f.now[i] - f.before[i]).to_i32().to_i64()
+        if rest != 0 { out[i] = f.before[i] + ((rest * part >> 16) & 0xffffffff).to_u32() }
+    }
+    out
+}
+
+priv fn shown_models(m: ui.Menu) -> draw.Shown {
+    if !m.has_voxels { return .None }
+    match m.extra(.Voxels) {
+        0 => .None
+        1 => .Living
+        3 => .Things
+        _ => .All
+    }
+}
+
+/// How far a movement of the mouse turns the player who is shown, or 0 if it does something else.
+@overflow(wrap)
+priv fn mouse_turn(a: App, g: play.Game, x: i32) -> u32 {
+    if a.title.on || a.rewind.on || a.menu.open || g.paused || g.waits || !shows_level(a) || !(g.players[g.watched].state is .Alive) { return 0 }
+    if strafes(a.controls) { return 0 }
+    if g.players[g.watched].mobj is .Some(id) && g.mobjs[id.index.to_u64()].reaction != 0 { return 0 }
+    // The low 16 bits of a command, see `command`.
+    (0 - counted(x, a.menu.sensitivity) * 8).to_u32() << 16
+}
+
+/// A turn of a command as an angle.
+@overflow(wrap)
+priv fn turn_of(turn: i32) -> u32 { turn.to_u32() << 16 }
+
+/// The picture at a `part` of the time between two tics.
+priv fn smooth_picture(
+    mut m: Smooth, a: App, s: Screen, mut g: play.Game, art: draw.Art, part: i64, waiting: u32,
+) -> Vec<u8> {
+    let page: view Vec<u8> = s.renderer.screen
+    if m.view.is_empty() || a.map.open || g.paused || g.waits || !shows_level(a) || a.title.picture != "" { return page.to_owned() }
+    let .Some(shifted) = shift(mut g, mut m.before, part, m.turned, waiting) else { return page.to_owned() }
+    let r = std.mem.replace(mut m.renderer, .None) ?? draw.Renderer.new(s.renderer.view.size, s.low_detail)
+    r.copy_from(s.renderer, g.level)
+    let drawn = try {
+        draw.draw_view(mut r, g, art) { _, _ => }?
+        true
+    } catch { _ => false }
+    shift_back(mut g, shifted)
+    // A limit of v1.9 that only a place in between breaks must not end the game.
+    let picture = if drawn { r.screen.clone() } else { page.to_owned() }
+    if drawn {
+        // What lies over the view, such as a message, is where the page differs from the view alone.
+        let v: view draw.View = r.view
+        for row in 0..v.height {
+            for x in 0..v.width {
+                let at = (v.top + row) * draw.WIDTH + v.left + x
+                if page[at] != m.view[row * v.width + x] { picture[at] = page[at] }
+            }
+        }
+    }
+    m.renderer = .Some(move r)
+    picture
+}
+
+priv const NO_WINDOW: (i32, i32) = (0, 0)
+
+/// The shapes of the picture: a name, and its width and height. The first one is that of the window.
+priv const SHAPES: [(str, i32, i32); 6] = [("Full", 0, 0), ("4:3", 4, 3), ("16:10", 16, 10), ("16:9", 16, 9), ("21:9", 64, 27), ("32:9", 32, 9)]
+
+/// The usual sizes of all shapes.
+priv const SIZES: [(i32, i32); 31] = [
+    (7680, 4320), (5120, 2880), (3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1280, 720), (960, 540)
+    (2560, 1600), (1920, 1200), (1680, 1050), (1440, 900), (1280, 800), (960, 600)
+    (1920, 1440), (1600, 1200), (1280, 960), (1024, 768), (800, 600), (640, 480)
+    (10240, 4320), (6880, 2880), (5120, 2160), (3440, 1440), (2560, 1080), (1720, 720), (1290, 540)
+    (5120, 1440), (3840, 1080), (2560, 720), (1920, 540)
+]
+
+/// Whether two sizes have the same shape, or almost.
+priv fn alike(w: i32, h: i32, other_w: i32, other_h: i32) -> bool {
+    let (one, other) = (w.to_i64() * other_h.to_i64(), other_w.to_i64() * h.to_i64())
+    (one - other).abs() * 40 < other
+}
+
+/// Whether a shape differs from that of the window.
+priv fn is_other_shape(window: (i32, i32), shape: u64) -> bool {
+    let (_, across, down) = SHAPES[shape]
+    let whole = picture_place(window.0, window.1, 0)
+    !alike(whole[2], whole[3], across, down)
+}
+
+/// The rows that every shape offers beyond those of the window, and what a size with so many is called.
+priv const FINER: [(i32, str); 4] = [(4320, "8K"), (2880, "5K"), (2160, "4K"), (1440, "")]
+/// No picture is wider.
+priv const WIDEST: i32 = 16384
+
+/// The sizes that can be chosen for a shape, from the finest one to that of the original. Those with more pixels than the
+/// window has are drawn as large as they are, and shrunk to it. In a page there is only one processor, too slow for them.
+priv fn sizes(window: (i32, i32), shape: u64) -> Vec<(i32, i32)> {
+    let place = picture_place(window.0, window.1, shape)
+    let (w, h) = (place[2], place[3])
+    let out: Vec<(i32, i32)> = []
+    for (rows, _) in FINER {
+        if IN_PAGE || rows <= h + 20 { continue }
+        let width = ((w.to_i64() * rows.to_i64() + h.to_i64() / 2) / h.to_i64()).to_i32()
+        for size in SIZES { if size.1 == rows && alike(size.0, rows, w, h) { width = size.0 } }
+        if width >= w && width <= WIDEST { out.push((width, rows)) }
+    }
+    out.push((w, h))
+    for size in SIZES { if size.1 + 20 < h && alike(size.0, size.1, w, h) { out.push(size) } }
+    if h > 220 { out.push(((w * 240 + h / 2) / h, 200)) }
+    out
+}
+
+/// The place of the window's own size among them.
+priv fn native_size(window: (i32, i32), shape: u64, choices: Vec<(i32, i32)>) -> u64 {
+    let place = picture_place(window.0, window.1, shape)
+    for i in 0..choices.len() { if choices[i].1 == place[3] { return i } }
+    0
+}
+
+/// What the menu calls a size.
+priv fn size_label(size: (i32, i32), native: bool) -> str {
+    if native { return "Native" }
+    for (rows, name) in FINER { if rows == size.1 && name != "" { return name.clone() } }
+    "${size.0}x${size.1}"
+}
+
+/// What the menu says about a size: how many pixels it has, and what that costs next to the window's own.
+priv fn size_hint(size: (i32, i32), native: (i32, i32)) -> str {
+    let text = "${size.0}X${size.1}"
+    if size == native { return "MATCHES YOUR SCREEN, $text." }
+    if size.1 < native.1 { return "LOWER RUNS FASTER, BUT LOOKS ROUGHER." }
+    let pixels = native.0.to_i64() * native.1.to_i64()
+    let tenths = (size.0.to_i64() * size.1.to_i64() * 10 + pixels / 2) / pixels
+    let times = if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+    "$text. SHARPER, BUT $times TIMES THE WORK."
+}
+
+/// Where the picture goes in a window: x, y, width and height. It is never narrower than 4:3.
+priv fn picture_place(w: i32, h: i32, shape: u64) -> [i32; 4] {
+    let (_, across, down) = SHAPES[shape]
+    if shape == 0 {
+        if w * 3 >= h * 4 { return [0, 0, w, h] }
+        across = 4
+        down = 3
+    }
+    if w * down >= h * across {
+        let width = std.num.max(h * across / down, 1)
+        [(w - width) / 2, 0, width, h]
+    } else {
+        let height = std.num.max(w * down / across, 1)
+        [0, (h - height) / 2, w, height]
+    }
+}
+
+/// Gives the wide picture one of the sizes. In that of the original pixels are taller than wide.
+priv fn fit(mut wide: draw.Wide, size: (i32, i32)) {
+    let down = size.1.to_f64() / 200.0
+    let _ = wide.resize(size.0.to_u64(), size.1.to_u64(), if size.1 == 200 { 1.0 } else { size.1.to_f64() / 240.0 }, down)
+}
+
+/// Whether the 3D view fills the monitor, and does not have the border of the smaller sizes.
+priv fn is_wide_view(a: App, s: Screen) -> bool {
+    shows_level(a) && !a.map.open && s.size >= 10 && !a.menu.shows_help() && !s.alone.is_empty()
+}
+
+/// Everything but the wide 3D view, with what belongs beside it.
+priv fn wide_page(a: App, s: Screen, g: play.Game, art: draw.Art, middle: Vec<u8>) -> Vec<u8> {
+    let w: view wad.Wad = art.wad
+    let page: Vec<u8> = Vec.filled(draw.PAGE_WIDTH * draw.HEIGHT, if is_wide_view(a, s) { draw.CLEAR } else { 0 })
+    let picture = ""
+    if a.menu.shows_help() {
+        picture = a.menu.help(g.doom2)
+    } else if a.title.picture != "" {
+        picture = a.title.picture.clone()
+    } else if a.intermission.on {
+        picture = a.intermission.background()
+    }
+    if picture != "" {
+        if w.find(std.bytes.of_str(picture)) is .Some(lump) {
+            let data = w.bytes(lump) catch { _ => [] }
+            draw.beside(mut page, data, 0)
+        }
+    } else if shows_level(a) && (a.map.open || s.size < draw.LARGEST_VIEW.to_i32()) {
+        let first = if !a.map.open && s.size < 10 { 0 } else { draw.STATUS_BAR_TOP }
+        if w.find(std.bytes.of_str(if g.doom2 { "GRNROCK" } else { "FLOOR7_2" })) is .Some(lump) {
+            let floor = w.bytes(lump) catch { _ => [] }
+            for row in first..draw.HEIGHT {
+                for x in 0..draw.PAGE_WIDTH {
+                    // The border of a smaller view goes on where the middle begins.
+                    let from = row % 64 * 64 + (x + 64 * 8 - draw.PAGE_LEFT) % 64
+                    if from < floor.len() { page[row * draw.PAGE_WIDTH + x] = floor[from] }
+                }
+            }
+        }
+        if w.find(b"STBAR") is .Some(lump) {
+            let data = w.bytes(lump) catch { _ => [] }
+            draw.beside(mut page, data, draw.STATUS_BAR_TOP)
+        }
+    }
+    for row in 0..draw.HEIGHT {
+        for x in 0..draw.WIDTH { page[row * draw.PAGE_WIDTH + draw.PAGE_LEFT + x] = middle[row * draw.WIDTH + x] }
+    }
+    page
+}
+
+/// Draws the picture for the monitor at a `part` of the time between two tics.
+priv fn draw_wide(
+    mut wide: draw.Wide, mut m: Smooth, a: App, s: Screen, mut g: play.Game, art: draw.Art, part: i64, waiting: u32,
+) needs { std.tasks.Tasks } {
+    if shows_twin(m.twin, a) {
+        draw_twins(mut wide, mut m, a, s, mut g, art, part, waiting)
+        return
+    }
+    // The red of a death would hide the words of the rewind, which can stand still there.
+    wide.set_palette(art, if a.rewind.on { steady_palette(s.colours, a.menu) } else { shown_palette(s.colours, a.menu) })
+    wide.set_lighting(art, a.menu.has(.Lighting), a.menu.extra(.Flashes), steady_palette(s.colours, a.menu))
+    let flashes: Option<Flashes> = if a.menu.has(.Flashes) && shows_level(a) { .Some(calm_flashes(mut m.calm, mut g)) } else { .None }
+    if is_wide_view(a, s) {
+        let page = wide_page(a, s, g, art, s.over)
+        large_layers(mut wide, a, s, g, art.wad, mut page)
+        if !has_own_size(s) { add_stats(mut page, wide, a, s, g, art.wad) }
+        add_rate(mut page, wide, a, s, art.wad, m.counter)
+        if shows_level(a) { add_run(mut page, wide, a, s, art.wad) }
+        add_race(mut page, a, s, g, art.wad)
+        if s.size > 10 && !has_own_size(s) {
+            // A WAD with broken pictures goes without it.
+            let (left, right) = wide.shown_columns()
+            let _ = try s.bar.draw_hud(mut page, art.wad, g, left, right)
+        }
+        if !s.large_text { add_rewind(mut page, a, s, g, art.wad) }
+        wide.set_page(page)
+        let shifted: Option<Shifted> = if g.paused || g.waits { .None } else { shift(mut g, mut m.before, part, m.turned, waiting) }
+        let moves = shifted.is_some()
+        wide.voxels = shown_models(a.menu)
+        // Backwards in time they look where they did.
+        wide.facing = if a.rewind.on || m.before.back { [] } else { m.facing.at(g, if moves { part } else { WHOLE }) }
+        wide.phantom = phantom(a, g, if moves { m.before.time } else { g.level.time }, part)
+        // What is broken here stops the game in its own picture, if it does in v1.9.
+        let _ = try wide.look(g, art, s.renderer.sky, bar_rows(wide, a, s), zoom(a.menu.extra(.Fov)))
+        if shifted is .Some(s) { shift_back(mut g, s) }
+    } else {
+        wide.forget()
+        let middle = if s.size < 10 { smooth_picture(mut m, a, s, mut g, art, part, waiting) } else { s.renderer.screen.clone() }
+        let page = wide_page(a, s, g, art, middle)
+        large_layers(mut wide, a, s, g, art.wad, mut page)
+        if shows_level(a) && !has_own_size(s) { add_stats(mut page, wide, a, s, g, art.wad) }
+        add_rate(mut page, wide, a, s, art.wad, m.counter)
+        if shows_level(a) { add_run(mut page, wide, a, s, art.wad) }
+        add_race(mut page, a, s, g, art.wad)
+        if !s.large_text { add_rewind(mut page, a, s, g, art.wad) }
+        wide.set_page(page)
+    }
+    if flashes is .Some(before) { put_flashes(mut g, before) }
+    wide.paint(art)
+    if is_wide_view(a, s) { add_crosshair(mut wide, a, g) }
+    add_sample(mut wide, a, s, g)
+}

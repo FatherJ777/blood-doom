@@ -1,0 +1,171 @@
+namespace sdl
+
+// A picture with more pixels than its place in the window has. Each pixel of the window becomes the average of all that
+// it covers, which makes edges smooth. The processors do that, so that the graphics card only gets what shows.
+
+/// A picture as small as its place.
+priv struct Small {
+    priv pixels: Vec<u32> = []
+    priv width: u64 = 0
+    priv height: u64 = 0
+    /// What each column and each row covers.
+    priv across: Vec<Cover> = []
+    priv down: Vec<Cover> = []
+    /// The share of each one that they cover, after each other. Those of one place add up to 256.
+    priv columns: Vec<u32> = []
+    priv rows: Vec<u32> = []
+    /// The same for the columns if each covers no more than four, and the most that one covers.
+    priv near: Vec<Near> = []
+    priv most: u32 = 0
+    priv from_width: u64 = 0
+    priv from_height: u64 = 0
+}
+
+priv fn no_small() -> Small { Small {} }
+
+/// The first pixel under a larger one, how many there are, and where their shares start.
+@derive(Copy)
+priv struct Cover {
+    priv first: u32
+    priv count: u32
+    priv at: u32
+}
+
+/// The first pixel under a larger one, and the shares of four from there on.
+@derive(Copy)
+priv struct Near {
+    priv first: u32
+    priv one: u64
+    priv two: u64
+    priv three: u64
+    priv four: u64
+}
+
+/// Rows that one processor makes at a time.
+priv const SHRUNK: u64 = 16
+/// Red and blue, or what is left of a pixel after 8 bits.
+priv const PAIR: u32 = 0xff00ff
+/// Half of 256 in both.
+priv const HALVES: u32 = 0x800080
+priv const HALF: u64 = 0x0080008000800080
+
+/// What each of `to` places covers of `from` pixels, and the shares of those.
+priv fn covers(from: u64, to: u64) -> (Vec<Cover>, Vec<u32>) requires to > 0 && from >= to {
+    let out: Vec<Cover> = []
+    let shares: Vec<u32> = []
+    for i in 0..to {
+        // In parts of a pixel, of which each has `to`.
+        let (start, end) = (i * from, (i + 1) * from)
+        let first = start / to
+        let last = (end - 1) / to
+        out.push(Cover { first: first.to_u32(), count: (last - first + 1).to_u32(), at: shares.len().to_u32() })
+        // Each ends where the sum so far says, so that nothing is lost by rounding.
+        let given: u64 = 0
+        for pixel in first..last + 1 {
+            let sum = ((std.num.min(end, (pixel + 1) * to) - start) * 256 + from / 2) / from
+            shares.push((sum - given).to_u32())
+            given = sum
+        }
+    }
+    (out, shares)
+}
+
+priv fn most_of(covered: Vec<Cover>) -> u32 {
+    let most: u32 = 0
+    for c in covered { most = std.num.max(most, c.count) }
+    most
+}
+
+priv fn near_ones(covered: Vec<Cover>, shares: Vec<u32>) -> Vec<Near> {
+    if most_of(covered) > 4 { return [] }
+    let out: Vec<Near> = []
+    for c in covered {
+        let part: [u64; 4] = [0; 4]
+        for i in 0..c.count.to_u64() { part[i] = shares[c.at.to_u64() + i].to_u64() }
+        out.push(Near { first: c.first, one: part[0], two: part[1], three: part[2], four: part[3] })
+    }
+    out
+}
+
+/// Makes a picture smaller, whose rows start `stride` after each other.
+priv fn shrink(mut small: Small, pixels: Vec<u32>, width: u64, height: u64, stride: u64, to: (u64, u64)) needs { std.tasks.Tasks } {
+    if small.from_width != width || small.from_height != height || small.width != to.0 || small.height != to.1 {
+        let (across, columns) = covers(width, to.0)
+        let (down, rows) = covers(height, to.1)
+        small = Small { pixels: Vec.filled(to.0 * to.1, 0u32), width: to.0, height: to.1, across: across.clone(), columns: columns.clone(), near: near_ones(across, columns), most: most_of(across), down, rows, from_width: width, from_height: height }
+    }
+    let out = std.mem.take(mut small.pixels)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), to.0 * SHRUNK) { part, mut lines =>
+        // The rows under one of the window, added up: red and blue, and green.
+        // Nothing after the last column has a share, but it is read.
+        let sides: Vec<u32> = Vec.filled(width + 3, 0u32)
+        let middles: Vec<u32> = Vec.filled(width + 3, 0u32)
+        for line in 0..lines.len() / to.0 {
+            let cover = small.down[part * SHRUNK + line]
+            for i in 0..cover.count.to_u64() {
+                let start = (cover.first.to_u64() + i) * stride
+                add_row(mut sides, mut middles, pixels[start..start + width], small.rows[cover.at.to_u64() + i], i == 0)
+            }
+            join_columns(mut lines[line * to.0..(line + 1) * to.0], sides, middles, small)
+        }
+    }
+    small.pixels = move out
+}
+
+/// Adds the `share` of a row to the sum, or starts a new sum.
+@overflow(wrap)
+priv fn add_row(mut sides: [u32], mut middles: [u32], row: [u32], share: u32, first: bool) {
+    let at: u64 = 0
+    let (pair, by) = (std.simd.u32x8.splat(PAIR), std.simd.u32x8.splat(share))
+    let half = std.simd.u32x8.splat(HALVES)
+    while at + 8 <= row.len() {
+        let colour = std.simd.u32x8.load_slice(row, at)
+        let side = (colour & pair) * by
+        let middle = (colour >> 8 & pair) * by
+        std.simd.u32x8.store_slice(side + if first { half } else { std.simd.u32x8.load_slice(sides, at) }, mut sides, at)
+        std.simd.u32x8.store_slice(middle + if first { half } else { std.simd.u32x8.load_slice(middles, at) }, mut middles, at)
+        at += 8
+    }
+    while at < row.len() {
+        sides[at] = (row[at] & PAIR) * share + if first { HALVES } else { sides[at] }
+        middles[at] = (row[at] >> 8 & PAIR) * share + if first { HALVES } else { middles[at] }
+        at += 1
+    }
+}
+
+/// Averages the columns of a row whose rows are added up. All four colours go at once, with 16 bits for each.
+@overflow(wrap)
+priv fn join_columns(mut out: [u32], sides: [u32], middles: [u32], small: Small) {
+    if small.most <= 2 {
+        for x in 0..std.num.min(out.len(), small.near.len()) {
+            let c = small.near[x]
+            let at = c.first.to_u64()
+            let (side, middle) = (sides[at..at + 2], middles[at..at + 2])
+            out[x] = packed(HALF + pair_of(side[0], middle[0]) * c.one + pair_of(side[1], middle[1]) * c.two)
+        }
+    } else if small.most <= 4 {
+        for x in 0..std.num.min(out.len(), small.near.len()) {
+            let c = small.near[x]
+            let at = c.first.to_u64()
+            let (side, middle) = (sides[at..at + 4], middles[at..at + 4])
+            out[x] = packed(HALF + pair_of(side[0], middle[0]) * c.one + pair_of(side[1], middle[1]) * c.two + pair_of(side[2], middle[2]) * c.three + pair_of(side[3], middle[3]) * c.four)
+        }
+    } else {
+        for x in 0..out.len() {
+            let cover = small.across[x]
+            let sum = HALF
+            for i in 0..cover.count.to_u64() {
+                let at = cover.first.to_u64() + i
+                sum += pair_of(sides[at], middles[at]) * small.columns[cover.at.to_u64() + i].to_u64()
+            }
+            out[x] = packed(sum)
+        }
+    }
+}
+
+@inline(always)
+priv fn pair_of(side: u32, middle: u32) -> u64 { (side >> 8 & PAIR).to_u64() | (middle >> 8 & PAIR).to_u64() << 32 }
+
+@inline(always)
+@overflow(wrap)
+priv fn packed(sum: u64) -> u32 { (sum >> 8 & 0xff00ff).to_u32() | (sum >> 32 & 0xff00ff00).to_u32() }

@@ -1,0 +1,145 @@
+namespace boom
+
+// A run is an ordinary demo of v1.9, so whatever plays those can play it, and any demo that speedrunners have
+// recorded since 1994 is a run. The rules play it once, without a picture, which proves its time and tells where
+// the player was in each tic. See `docs/races.md`.
+
+/// Where a player was after a tic.
+@derive(Copy)
+priv struct Spot {
+    priv x: i32
+    priv y: i32
+    priv z: i32
+    priv angle: u32
+    /// Which picture of the body showed.
+    priv state: Option<play.StateId>
+}
+
+/// What a run did in one level. A level that a dead player starts again counts anew.
+priv struct Leg {
+    priv level: str
+    /// By `Level.time`, from 0 on.
+    priv spots: Vec<Spot> = []
+    /// The tics until the exit, or none if the run has not reached it.
+    priv time: Option<i32> = .None
+    priv kills: [i32; 2] = [0, 0]
+    priv items: [i32; 2] = [0, 0]
+    priv secrets: [i32; 2] = [0, 0]
+}
+
+/// What came out when the rules played a run.
+priv struct Proof {
+    priv legs: Vec<Leg> = []
+    priv skill: i32 = 0
+    priv rules: Extras = Extras {}
+    /// Whether a dead player went on.
+    priv died: bool = false
+    /// Why it ended early, or nothing.
+    priv trouble: str = ""
+}
+
+/// The tics of all levels that it has finished.
+priv fn Proof.time(p: Proof) -> i32 {
+    let out = 0
+    for leg in p.legs { out += leg.time ?? 0 }
+    out
+}
+
+/// Tics as minutes, seconds and hundredths, the way speedrunners write them.
+priv fn time_text(tics: i32) -> str {
+    let hundredths = tics * 100 / RATE.to_i32()
+    let seconds = hundredths / 100
+    "${seconds / 60}:${two(seconds % 60)}.${two(hundredths % 100)}"
+}
+
+priv fn two(number: i32) -> str { if number < 10 { "0$number" } else { "$number" } }
+
+/// Plays a demo from its first tic to its last or to its first trouble, as `-playdemo` does, or only until it has
+/// finished one level.
+priv fn prove(art: draw.Art, options: Options, demo: play.Demo, one: bool) -> Proof needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let w: view wad.Wad = art.wad
+    let settings = default_settings()
+    let a = new_app(settings)
+    a.mixer.muted = true
+    let plain = plain_options(options)
+    let g = demo_game(art, plain, demo)?
+    let s = new_screen(w, settings)?
+    let out = Proof { skill: g.skill, rules: Extras { nomonsters: g.nomonsters, fast: g.fast, respawn: g.respawn } }
+    start_game(mut a, mut s, mut g, art, map_name(w, limited(w, g, demo_map(demo))), 0)?
+    out.legs.push(new_leg(g))
+    let count = demo.players.len()
+    for tic in 1..=demo.commands.len() / count {
+        let current: [play.Command; 4] = [play.Command {}; 4]
+        for i in 0..count { current[demo.players[i].to_u64()] = demo.commands[(tic - 1) * count + i] }
+        let leaves = shows_level(a) && g.level.exit is .Some(_)
+        let body = g.players[g.viewpoint].mobj
+        try {
+            let starts = begin(mut a, mut s, mut g, art, plain, tic)?
+            let last = out.legs.len() - 1
+            if leaves && !shows_level(a) {
+                finish_leg(mut out.legs[last], g)
+            } else if starts {
+                if out.legs[last].time is .Some(_) { out.legs.push(new_leg(g)) } else {
+                    out.died = true
+                    out.legs[last] = new_leg(g)
+                }
+            }
+            let runs = shows_level(a)
+            let time = g.level.time
+            step(mut a, mut s, w, mut g, tic, current)?
+            // The bodies of several players come back in the level that runs.
+            if body is .Some(_) && g.players[g.viewpoint].mobj != body && !starts { out.died = true }
+            if runs && g.level.time != time { out.legs[out.legs.len() - 1].spots.push(spot_of(g)) }
+            shoot(mut a, w, mut g, tic)?
+            if one && out.legs[0].time is .Some(_) { break }
+        } catch { Error { message } => out.trouble = message }
+        if g.refused != "" { out.trouble = g.refused.clone() }
+        if out.trouble != "" { break }
+    }
+    // v1.9 leaves a level in the tic after the exit, for which some demos have no command.
+    if shows_level(a) && g.level.exit is .Some(_) { finish_leg(mut out.legs[out.legs.len() - 1], g) }
+    out
+}
+
+priv fn new_leg(g: play.Game) -> Leg { Leg { level: g.level.name.clone(), spots: [spot_of(g)] } }
+
+priv fn finish_leg(mut leg: Leg, g: play.Game) {
+    let l: view play.Level = g.level
+    leg.time = .Some(l.time)
+    for player in g.players {
+        leg.kills[0] += player.kills
+        leg.items[0] += player.items
+        leg.secrets[0] += player.secrets
+    }
+    leg.kills[1] = l.kills
+    leg.items[1] = l.items
+    leg.secrets[1] = l.secrets
+}
+
+priv fn spot_of(g: play.Game) -> Spot {
+    let .Some(id) = g.players[g.viewpoint].mobj else { return Spot { x: 0, y: 0, z: 0, angle: 0, state: .None } }
+    let m: view play.Mobj = g.mobjs[id.index.to_u64()]
+    Spot { x: m.x, y: m.y, z: m.z, angle: m.angle, state: m.state }
+}
+
+/// The report of `--check-runs`: a line for each file of a list, and one for each level.
+priv fn check_runs(art: draw.Art, options: Options, list: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let out = ""
+    for path in list.split("\n") {
+        if path == "" { continue }
+        out.push("run $path\n")
+        try {
+            let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Error { message: "$kind" } }
+            let p = prove(art, options, read_demo("demo", data)?, false)?
+            for leg in p.legs {
+                let .Some(time) = leg.time else {
+                    out.push("  ${leg.level} not finished, ${leg.spots.len() - 1} tics\n")
+                    continue
+                }
+                out.push("  ${leg.level} ${time_text(time)} $time tics, kills ${leg.kills[0]}/${leg.kills[1]}, items ${leg.items[0]}/${leg.items[1]}, secrets ${leg.secrets[0]}/${leg.secrets[1]}\n")
+            }
+            out.push("  total ${time_text(p.time())}${if p.died { ", died" } else { "" }}${if p.trouble != "" { ", stopped: ${p.trouble}" } else { "" }}\n")
+        } catch { Error { message } => out.push("  $message\n") }
+    }
+    out
+}

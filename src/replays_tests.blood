@@ -1,0 +1,35 @@
+namespace boom
+
+test "a replay comes back from its file as it was" {
+    let r = Replay { skill: 4, rules: Extras { fast: true }, seed: 18446744073709551615, first: 3, tics: 7, wave: 5, points: 120, kills: 9, sum: 77 }
+    r.bytes.push_str("abc")
+    let data = replay_file(r)
+    let .Some((back, at)) = read_replay(data) else { fail std.NotFound {} }
+    assert back.skill == 4 && back.rules.fast && !back.rules.respawn && back.seed == r.seed && back.first == 3
+    assert back.tics == 7 && back.wave == 5 && back.points == 120 && back.kills == 9 && back.sum == 77
+    assert data[at..] == b"abc"
+}
+
+test "files of other versions and broken ones are no replays" {
+    assert read_replay([]) is .None
+    assert read_replay(text_bytes("BLOODHORDE4 3 0 0 0 1 1 7 5 120 9 77\n")) is .None
+    assert read_replay(text_bytes("$REPLAY_MARK 9 0 0 0 1 1 7 5 120 9 77\n")) is .None
+}
+
+test "a command comes back from a replay" {
+    let a = App { replay: Replay { on: true } }
+    let g = play.Game {}
+    let commands = [play.Command { forward: -50, side: 40, turn: -1234, buttons: 5 }, play.Command { forward: -50, side: 40, turn: -1234, buttons: 5 }, play.Command {}]
+    for c in commands { record_tic(mut a, g, true, 0, c, .None) }
+    let b = App { watched: Watched { replay: Replay { on: true, tics: 3 }, data: a.replay.bytes.clone().into_vec() } }
+    for c in commands {
+        let (command, acted) = next_watched(mut b, mut g)
+        assert acted && command == c
+    }
+}
+
+priv fn text_bytes(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.into_vec()
+}

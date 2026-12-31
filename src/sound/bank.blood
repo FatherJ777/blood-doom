@@ -1,0 +1,342 @@
+namespace sound
+
+// Reads a SoundFont 2 file, a bank of sampled instruments. The names of the generators are those of its
+// specification, version 2.04.
+
+/// A bank of instruments for a `Synth`.
+pub struct Bank {
+    /// The whole file, and where its samples begin. A sample has 2 bytes.
+    priv data: Vec<u8> = []
+    priv pcm: u64 = 0
+    priv presets: Vec<Preset> = []
+    priv instruments: Vec<Vec<Zone>> = []
+    priv samples: Vec<Sample> = []
+}
+
+/// What a program of a channel plays.
+priv struct Preset {
+    priv bank: u32
+    priv number: u32
+    priv zones: Vec<Zone>
+}
+
+/// A part of the keys and velocities, with what is special about it.
+priv struct Zone {
+    priv keys: Span = Span {}
+    priv velocities: Span = Span {}
+    /// Generators and their amounts.
+    priv values: Vec<(u64, i32)> = []
+    priv modulators: Vec<Modulator> = []
+    /// The instrument or the sample. Without one the zone holds what the others have in common.
+    priv link: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Span {
+    priv least: u8 = 0
+    priv most: u8 = 127
+}
+
+priv fn Span.has(s: Span, value: u8) -> bool { value >= s.least && value <= s.most }
+
+/// Lets controllers of the channel, or the key and its velocity, change a generator.
+@derive(Copy)
+priv struct Modulator {
+    priv source: u16
+    priv target: u16
+    priv amount: i32
+    /// Scales the amount.
+    priv scale: u16
+    priv transform: u16
+}
+
+/// Places count from the first sample of the file.
+@derive(Copy)
+priv struct Sample {
+    priv start: u64
+    priv end: u64
+    priv loop_start: u64
+    priv loop_end: u64
+    priv rate: u64
+    priv key: u8
+    /// In cents.
+    priv correction: i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum BankError {
+    NotABank
+    Broken
+}
+
+/// The generators that the synthesizer looks at.
+priv const START_OFFSET: u64 = 0
+priv const END_OFFSET: u64 = 1
+priv const LOOP_START_OFFSET: u64 = 2
+priv const LOOP_END_OFFSET: u64 = 3
+priv const START_COARSE: u64 = 4
+priv const LFO_TO_PITCH: u64 = 5
+priv const VIBRATO_TO_PITCH: u64 = 6
+priv const SWEEP_TO_PITCH: u64 = 7
+priv const CUTOFF: u64 = 8
+priv const RESONANCE: u64 = 9
+priv const LFO_TO_CUTOFF: u64 = 10
+priv const SWEEP_TO_CUTOFF: u64 = 11
+priv const END_COARSE: u64 = 12
+priv const LFO_TO_VOLUME: u64 = 13
+priv const CHORUS_SEND: u64 = 15
+priv const REVERB_SEND: u64 = 16
+priv const PAN: u64 = 17
+priv const LFO_DELAY: u64 = 21
+priv const LFO_RATE: u64 = 22
+priv const VIBRATO_DELAY: u64 = 23
+priv const VIBRATO_RATE: u64 = 24
+/// The six times and levels of the sweep, the envelope of pitch and filter, and then those of the volume: delay, attack,
+/// hold, decay, sustain, release, and how much higher keys shorten the hold and the decay.
+priv const SWEEP: u64 = 25
+priv const VOLUME: u64 = 33
+priv const INSTRUMENT: u64 = 41
+priv const KEYS: u64 = 43
+priv const VELOCITIES: u64 = 44
+priv const LOOP_START_COARSE: u64 = 45
+priv const FIXED_KEY: u64 = 46
+priv const FIXED_VELOCITY: u64 = 47
+priv const ATTENUATION: u64 = 48
+priv const LOOP_END_COARSE: u64 = 50
+priv const COARSE_TUNE: u64 = 51
+priv const FINE_TUNE: u64 = 52
+priv const SAMPLE: u64 = 53
+priv const MODES: u64 = 54
+priv const KEY_SCALE: u64 = 56
+priv const EXCLUSIVE: u64 = 57
+priv const ROOT_KEY: u64 = 58
+priv const GENERATORS: u64 = 61
+
+/// The parts of the file that matter, by their place in `Chunks`.
+priv const CHUNKS: [[u8; 4]; 10] = [b"smpl", b"phdr", b"pbag", b"pmod", b"pgen", b"inst", b"ibag", b"imod", b"igen", b"shdr"]
+/// The bytes of a record in each of them.
+priv const RECORDS: [u64; 10] = [2, 38, 4, 10, 4, 22, 4, 10, 4, 46]
+
+/// Where a part begins, and how many records it has.
+@derive(Copy)
+priv struct Chunk {
+    priv start: u64 = 0
+    priv count: u64 = 0
+}
+
+pub fn Bank.new() -> Bank { Bank {} }
+
+pub fn Bank.is_empty(b: Bank) -> bool { b.presets.is_empty() }
+
+pub fn Bank.from_file(move data: Vec<u8>) -> Bank fails { BankError } {
+    if data.len() < 12 || data[0..4] != b"RIFF" || data[8..12] != b"sfbk" { fail .NotABank }
+    let chunks: [Chunk; 10] = [Chunk {}; 10]
+    find_chunks(data, 12, mut chunks)
+    for chunk in chunks {
+        if chunk.count == 0 { fail .Broken }
+    }
+    let samples: Vec<Sample> = []
+    for i in 0..chunks[9].count { samples.push(sample_at(data, chunks[9].start + i * RECORDS[9], chunks[0].count)) }
+    let instruments: Vec<Vec<Zone>> = []
+    for i in 1..chunks[5].count {
+        let at = chunks[5].start + i * RECORDS[5]
+        let first = std.bytes.load_u16_le(data, at - 2).to_u64()
+        let end = std.bytes.load_u16_le(data, at + 20).to_u64()
+        instruments.push(zones(data, chunks[6], chunks[7], chunks[8], first, end, SAMPLE, samples.len())?)
+    }
+    let presets: Vec<Preset> = []
+    for i in 1..chunks[1].count {
+        let at = chunks[1].start + (i - 1) * RECORDS[1]
+        let first = std.bytes.load_u16_le(data, at + 24).to_u64()
+        let end = std.bytes.load_u16_le(data, at + 24 + RECORDS[1]).to_u64()
+        presets.push(Preset {
+            number: std.bytes.load_u16_le(data, at + 20).to_u32()
+            bank: std.bytes.load_u16_le(data, at + 22).to_u32()
+            zones: zones(data, chunks[2], chunks[3], chunks[4], first, end, INSTRUMENT, instruments.len())?
+        })
+    }
+    Bank { pcm: chunks[0].start, presets, instruments, samples, data }
+}
+
+/// Lists hold further parts.
+priv fn find_chunks(data: [u8], start: u64, mut chunks: [Chunk; 10]) {
+    let at = start
+    while at + 8 <= data.len() {
+        let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let inside = std.num.min(size, data.len() - at - 8)
+        if data[at..at + 4] == b"LIST" {
+            // Its parts follow the name of the list, as if they stood outside.
+            at += 12
+            continue
+        }
+        for i in 0..CHUNKS.len() {
+            if data[at..at + 4] == CHUNKS[i] { chunks[i] = Chunk { start: at + 8, count: inside / RECORDS[i] } }
+        }
+        at += 8 + size + size % 2
+    }
+}
+
+/// One that does not lie inside the file has no samples.
+priv fn sample_at(data: [u8], at: u64, count: u64) -> Sample {
+    let s = Sample {
+        // The curves need a value before the first one.
+        start: std.num.max(std.bytes.load_u32_le(data, at + 20).to_u64(), 1)
+        end: std.bytes.load_u32_le(data, at + 24).to_u64()
+        loop_start: std.bytes.load_u32_le(data, at + 28).to_u64()
+        loop_end: std.bytes.load_u32_le(data, at + 32).to_u64()
+        rate: std.bytes.load_u32_le(data, at + 36).to_u64()
+        key: data[at + 40]
+        correction: (data[at + 41] ^ 128).to_i32() - 128
+    }
+    if s.end > count || s.start > s.end || s.rate == 0 { return Sample { end: s.start, ..s } }
+    s
+}
+
+/// The zones from one place in the list of zones to another.
+priv fn zones(
+    data: [u8], bags: Chunk, modulators: Chunk, generators: Chunk, first: u64, end: u64, link: u64, links: u64,
+) -> Vec<Zone> fails { BankError } {
+    if first > end || end >= bags.count { fail .Broken }
+    let out: Vec<Zone> = []
+    for bag in first..end {
+        let at = bags.start + bag * 4
+        let zone = Zone {}
+        let from = std.bytes.load_u16_le(data, at).to_u64()
+        let to = std.bytes.load_u16_le(data, at + 4).to_u64()
+        if from > to || to > generators.count { fail .Broken }
+        for i in from..to {
+            let place = generators.start + i * 4
+            let kind = std.bytes.load_u16_le(data, place).to_u64()
+            let span = Span { least: data[place + 2], most: data[place + 3] }
+            if kind == KEYS {
+                zone.keys = span
+            } else if kind == VELOCITIES {
+                zone.velocities = span
+            } else if kind == link {
+                let number = std.bytes.load_u16_le(data, place + 2).to_u64()
+                if number >= links { fail .Broken }
+                zone.link = .Some(number)
+            } else if kind < GENERATORS {
+                zone.values.push((kind, std.bytes.load_i16_le(data, place + 2).to_i32()))
+            }
+        }
+        let from_modulator = std.bytes.load_u16_le(data, at + 2).to_u64()
+        let to_modulator = std.bytes.load_u16_le(data, at + 6).to_u64()
+        if from_modulator > to_modulator || to_modulator > modulators.count { fail .Broken }
+        for i in from_modulator..to_modulator {
+            let place = modulators.start + i * 10
+            zone.modulators.push(Modulator {
+                source: std.bytes.load_u16_le(data, place)
+                target: std.bytes.load_u16_le(data, place + 2)
+                amount: std.bytes.load_i16_le(data, place + 4).to_i32()
+                scale: std.bytes.load_u16_le(data, place + 6)
+                transform: std.bytes.load_u16_le(data, place + 8)
+            })
+        }
+        // Only the first zone can hold for all.
+        if zone.link is .Some(_) || bag == first { out.push(zone) }
+    }
+    out
+}
+
+/// The preset of a program, or the nearest thing to it: the plain one of the same number, or the first one.
+pub fn Bank.preset(b: Bank, bank: u32, number: u32) -> Option<u64> {
+    let plain = if bank == DRUMS { (DRUMS, 0u32) } else { (0u32, number) }
+    let found: Option<u64> = .None
+    for i in 0..b.presets.len() {
+        let preset: view Preset = b.presets[i]
+        if preset.bank == bank && preset.number == number { return .Some(i) }
+        if preset.bank == plain.0 && preset.number == plain.1 { found = .Some(i) }
+    }
+    found
+}
+
+/// The bank of the drum kits.
+priv const DRUMS: u32 = 128
+
+/// What a key plays: a sample, with all that the zones say about it.
+priv struct Tone {
+    priv sample: Sample
+    priv values: [i32; 61]
+    priv modulators: Vec<Modulator>
+}
+
+/// What the generators are when no zone says anything.
+priv fn plain_values() -> [i32; 61] {
+    let values: [i32; 61] = [0; 61]
+    values[CUTOFF] = 13500
+    for generator in [LFO_DELAY, VIBRATO_DELAY] { values[generator] = -12000 }
+    for envelope in [SWEEP, VOLUME] {
+        for part in [0u64, 1, 2, 3, 5] { values[envelope + part] = -12000 }
+    }
+    for generator in [FIXED_KEY, FIXED_VELOCITY, ROOT_KEY] { values[generator] = -1 }
+    values[KEY_SCALE] = 100
+    values
+}
+
+/// What every tone has unless its zones say otherwise: velocity, volume, expression, pan, vibrato, reverb and chorus.
+/// Velocity leaves the filter alone, as in FluidSynth.
+priv const PLAIN_MODULATORS: [Modulator; 7] = [
+    Modulator { source: 0x0502, target: 48, amount: 960, scale: 0, transform: 0 }
+    Modulator { source: 0x0587, target: 48, amount: 960, scale: 0, transform: 0 }
+    Modulator { source: 0x058b, target: 48, amount: 960, scale: 0, transform: 0 }
+    Modulator { source: 0x028a, target: 17, amount: 500, scale: 0, transform: 0 }
+    Modulator { source: 0x0081, target: 6, amount: 50, scale: 0, transform: 0 }
+    Modulator { source: 0x00db, target: 16, amount: 200, scale: 0, transform: 0 }
+    Modulator { source: 0x00dd, target: 15, amount: 200, scale: 0, transform: 0 }
+]
+
+/// Puts a modulator in place of the one with the same purpose, or adds its amount to it, or else adds it to the list.
+priv fn put(mut list: Vec<Modulator>, m: Modulator, adds: bool) {
+    for i in 0..list.len() {
+        let old = list[i]
+        if old.source == m.source && old.target == m.target && old.scale == m.scale && old.transform == m.transform {
+            list[i].amount = if adds { old.amount + m.amount } else { m.amount }
+            return
+        }
+    }
+    list.push(m)
+}
+
+/// Everything that one key of a preset starts.
+priv fn tones(b: Bank, preset: u64, key: u8, velocity: u8) -> Vec<Tone> {
+    let out: Vec<Tone> = []
+    let outer: view Vec<Zone> = b.presets[preset].zones
+    for zone in outer {
+        let .Some(instrument) = zone.link else { continue }
+        if !zone.keys.has(key) || !zone.velocities.has(velocity) { continue }
+        let inner: view Vec<Zone> = b.instruments[instrument]
+        for part in inner {
+            let .Some(sample) = part.link else { continue }
+            if !part.keys.has(key) || !part.velocities.has(velocity) { continue }
+            let values = plain_values()
+            let modulators = PLAIN_MODULATORS.to_vec()
+            if inner[0].link is .None {
+                for (kind, amount) in inner[0].values { values[kind] = amount }
+                for m in inner[0].modulators { put(mut modulators, m, false) }
+            }
+            for (kind, amount) in part.values { values[kind] = amount }
+            for m in part.modulators { put(mut modulators, m, false) }
+            // The preset adds to its instruments. Its own zones win over what they have in common.
+            let added: [i32; 61] = [0; 61]
+            let extra: Vec<Modulator> = []
+            if outer[0].link is .None {
+                for (kind, amount) in outer[0].values { added[kind] = amount }
+                for m in outer[0].modulators { put(mut extra, m, false) }
+            }
+            for (kind, amount) in zone.values { added[kind] = amount }
+            for m in zone.modulators { put(mut extra, m, false) }
+            for kind in 0..GENERATORS { values[kind] += added[kind] }
+            for m in extra { put(mut modulators, m, true) }
+            out.push(Tone { sample: b.samples[sample], values, modulators })
+        }
+    }
+    out
+}
+
+/// A sample, from -1 to 1. Behind the end of the file there is silence.
+@inline
+pub fn Bank.value(b: Bank, place: u64) -> f64 {
+    let at = b.pcm + 2 * place
+    if at + 2 > b.data.len() { 0.0 } else { std.bytes.load_i16_le(b.data, at).to_f64() / 32768.0 }
+}

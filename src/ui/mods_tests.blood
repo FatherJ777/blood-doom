@@ -1,0 +1,65 @@
+namespace ui
+
+priv fn with_mods() -> Menu {
+    let m = Menu.new()
+    m.live = true
+    m.show(.Main)
+    m.show(.Mods)
+    m.list_mods([ModRow { label: "a pack" }, ModRow { label: "guns", reloads: true, on: true }, ModRow { label: "brutal", can: false }, ModRow { label: "maps", can: false, levels: true }])
+    m.item = 0
+    m
+}
+
+priv fn press(mut m: Menu, key: MenuKey) -> bool fails { Error } { m.press(letters(), play.Game {}, key, .InLevel, false)? }
+
+test "a tick counts once somebody leaves the page" {
+    let m = with_mods()
+    press(mut m, .Enter)?
+    assert m.mods[0].on && !m.left_mods()
+    // Back and forth is no change.
+    press(mut m, .Down)?
+    press(mut m, .Right)?
+    press(mut m, .Left)?
+    press(mut m, .Backspace)?
+    assert m.left_mods() && !m.reloads_mods()
+    assert m.take_mods() == [(0, true)] && !m.left_mods()
+}
+
+test "one that needs a new start asks, and no leaves it as it was" {
+    let m = with_mods()
+    press(mut m, .Enter)?
+    m.item = 1
+    press(mut m, .Enter)?
+    m.close()
+    assert m.left_mods() && m.reloads_mods()
+    m.ask_for_mods()
+    assert m.asks() && !m.left_mods()
+    press(mut m, .Escape)?
+    assert !m.open && m.left_mods() && !m.reloads_mods() && m.take_mods() == [(0, true)]
+    m = with_mods()
+    m.item = 1
+    press(mut m, .Enter)?
+    m.close()
+    m.ask_for_mods()
+    m.wishes.clear()
+    press(mut m, .Enter)?
+    assert m.wishes.contains(.UseMods) && m.take_mods() == [(1, false)]
+}
+
+test "what cannot play has no tick, and levels are on the other page" {
+    let m = with_mods()
+    m.item = 2
+    press(mut m, .Enter)?
+    assert !m.mods[2].on && m.shows_mods()
+    m.item = 3
+    press(mut m, .Enter)?
+    assert m.page == .Games && !m.left_mods()
+}
+
+test "a new look at the folder keeps the changes" {
+    let m = with_mods()
+    press(mut m, .Enter)?
+    m.list_mods([ModRow { label: "a pack" }, ModRow { label: "new", on: true }])
+    press(mut m, .Backspace)?
+    assert m.take_mods() == [(0, true)]
+}

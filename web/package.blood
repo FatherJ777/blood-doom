@@ -1,0 +1,8 @@
+Package {
+    name: "boom"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["SDL_*", "@indirect", "WEB_*", "GetAsyncKeyState", "GetCursorPos", "GetWindowLongA", "SetWindowPos", "LockSetForegroundWindow", "GetForegroundWindow", "GetWindowRect", "IsWindowVisible", "GetWindowThreadProcessId", "OpenProcess", "QueryFullProcessImageNameA", "CloseHandle", "GetLocalTime"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

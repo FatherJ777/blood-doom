@@ -1,0 +1,50 @@
+namespace boom
+
+// A note about each time the picture stands still for long, because nobody can tell afterwards what the game waited for.
+// It stays in a file beside the settings, and nothing leaves the computer.
+
+/// The file, how many notes it keeps, and the microseconds between two pictures that are worth one.
+priv const LAST_STALLS: str = "last-freeze.txt"
+priv const MOST_NOTES: u64 = 20
+priv const STALL: u64 = 500000
+
+/// What the time since the last picture went into.
+priv struct Stalls {
+    priv at: u64 = 0
+    priv parts: Vec<(str, u64)> = []
+}
+
+/// The time since the last call went into `part`.
+priv fn spend(mut s: Stalls, part: str, now: u64) {
+    let took = if s.at == 0 { 0 } else { now - s.at }
+    s.at = now
+    for i in 0..s.parts.len() {
+        if s.parts[i].0 == part {
+            s.parts[i].1 += took
+            return
+        }
+    }
+    s.parts.push((part.clone(), took))
+}
+
+/// Ends the time for a picture. It gives a note if that was long, with the longest part first.
+priv fn end_picture(mut s: Stalls) -> Option<str> {
+    let parts = std.mem.take(mut s.parts)
+    let sum: u64 = 0
+    for part in parts { sum += part.1 }
+    if sum < STALL { return .None }
+    parts.sort_by({ x, y => y.1.cmp(x.1) })
+    let words = ["${part.0} ${part.1 / 1000}" for part in parts if part.1 >= 1000]
+    .Some("${sum / 1000} ms without a picture: ${std.text.join(words, ", ")}")
+}
+
+/// Adds a note to the file, in which only the newest ones stay.
+priv fn keep_note(home: str, note: str, file: str = LAST_STALLS) needs { std.sys.Fs } {
+    let path = "$home$file"
+    let lines: Vec<str> = []
+    let data = std.sys.Fs.read(path) catch { _ => [] }
+    for line in (str.from_utf8(data) catch { _ => "" }).split("\n") { if line != "" { lines.push(line.clone()) } }
+    lines.push(note.clone())
+    let first = std.num.max(lines.len(), MOST_NOTES) - MOST_NOTES
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str("${std.text.join(lines[first..].to_vec(), "\n")}\n"))
+}

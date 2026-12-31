@@ -1,0 +1,350 @@
+namespace play
+
+// The last minutes of a level, to go back in. Every few tics a moment is kept: a copy of the game without its long
+// lists, and of those only what differs from the next moment. Going back puts the exact state in place again, so what
+// follows is what would have followed then. See "Rewind" in `docs/modern.md`.
+
+/// What moves of a sector. The rest never changes in a level.
+@derive(Copy, Eq)
+priv struct SectorState {
+    priv floor: i32
+    priv ceiling: i32
+    priv floor_flat: FlatId
+    priv ceiling_flat: FlatId
+    priv light: i32
+    priv special: i32
+    priv mobjs: Option<MobjId>
+    priv mover: Option<Thinker>
+    priv noise: Option<MobjId>
+    priv over: Option<Thinker>
+    priv drift: Drift
+    priv step: StairStep
+}
+
+/// What differs of an object that only waits, and of nearly all others in the largest maps nothing else does.
+@derive(Copy, Eq)
+priv struct Wait {
+    priv state: Option<StateId>
+    priv tics: i32
+    priv looks_for: i32
+}
+
+/// What objects had where they differed, by their slots. Each is in one of the lists at most.
+priv struct Changed {
+    priv mobjs: Vec<(u32, Mobj)> = []
+    priv waits: Vec<(u32, Wait)> = []
+}
+
+/// So many objects are compared in one go.
+priv const PAGE: u64 = 1024
+
+/// Some objects in a row. All pages but the last one are full.
+priv struct Page {
+    priv mobjs: Vec<Mobj> = []
+    /// What the last comparison found.
+    priv changed: Changed = Changed {}
+}
+
+/// The long lists as they were at the newest moment.
+priv struct Whole {
+    priv pages: Vec<Page> = []
+    priv sides: Vec<Side> = []
+    priv sectors: Vec<SectorState> = []
+    /// The specials of the lines.
+    priv specials: Vec<i32> = []
+    /// The first object in each map block.
+    priv blocks: Vec<Option<MobjId>> = []
+}
+
+priv struct Moment {
+    /// Without what `swap_lists` takes out.
+    priv game: Game
+    /// How many objects there were, and what the lists had here where the next moment has something else.
+    priv count: u64
+    priv mobjs: Changed = Changed {}
+    priv sides: Vec<(u32, Side)> = []
+    priv sectors: Vec<(u32, SectorState)> = []
+    priv specials: Vec<(u32, i32)> = []
+    priv blocks: Vec<(u32, Option<MobjId>)> = []
+}
+
+/// The way from a moment to the one after it, while somebody has gone back and may return.
+priv struct Ahead {
+    /// The later moment, without its differences.
+    priv moment: Moment
+    /// What the lists had there where the earlier moment has something else, and the objects that it does not have yet.
+    priv mobjs: Changed
+    priv added: Vec<Mobj>
+    priv sides: Vec<(u32, Side)>
+    priv sectors: Vec<(u32, SectorState)>
+    priv specials: Vec<(u32, i32)>
+    priv blocks: Vec<(u32, Option<MobjId>)>
+}
+
+pub struct Moments {
+    priv whole: Whole = Whole {}
+    /// From the oldest one on.
+    priv all: std.VecDeque<Moment> = std.VecDeque.new()
+    /// The moments that somebody has gone back from, the next one last.
+    priv ahead: Vec<Ahead> = []
+    /// About how much memory `all` takes. What goes to `ahead` needs no more there.
+    pub bytes: u64 = 0
+}
+
+pub fn Moments.new() -> Moments { Moments {} }
+
+pub fn Moments.len(m: Moments) -> u64 { m.all.len() }
+
+/// The time in the level of the newest moment, and of the oldest one.
+pub fn Moments.newest(m: Moments) -> Option<i32> { if m.all.back() is .Some(last) { .Some(last.game.level.time) } else { .None } }
+pub fn Moments.oldest(m: Moments) -> Option<i32> { if m.all.front() is .Some(first) { .Some(first.game.level.time) } else { .None } }
+
+/// Exchanges what never changes in a level, and the lists of which a moment keeps only the differences.
+priv fn swap_lists(mut a: Game, mut b: Game) {
+    std.mem.swap(mut a.tables, mut b.tables)
+    std.mem.swap(mut a.textures, mut b.textures)
+    std.mem.swap(mut a.texture_heights, mut b.texture_heights)
+    std.mem.swap(mut a.switches, mut b.switches)
+    std.mem.swap(mut a.mobjs, mut b.mobjs)
+    std.mem.swap(mut a.level.vertices, mut b.level.vertices)
+    std.mem.swap(mut a.level.sides, mut b.level.sides)
+    std.mem.swap(mut a.level.lines, mut b.level.lines)
+    std.mem.swap(mut a.level.first_sides, mut b.level.first_sides)
+    std.mem.swap(mut a.level.first_specials, mut b.level.first_specials)
+    std.mem.swap(mut a.level.sectors, mut b.level.sectors)
+    std.mem.swap(mut a.level.segs, mut b.level.segs)
+    std.mem.swap(mut a.level.subsectors, mut b.level.subsectors)
+    std.mem.swap(mut a.level.nodes, mut b.level.nodes)
+    std.mem.swap(mut a.level.shortcuts, mut b.level.shortcuts)
+    std.mem.swap(mut a.level.blockmap, mut b.level.blockmap)
+    std.mem.swap(mut a.level.reject, mut b.level.reject)
+    std.mem.swap(mut a.level.looks, mut b.level.looks)
+    std.mem.swap(mut a.level.near, mut b.level.near)
+    std.mem.swap(mut a.level.waters, mut b.level.waters)
+    std.mem.swap(mut a.level.glass, mut b.level.glass)
+    std.mem.swap(mut a.crowd.floors, mut b.crowd.floors)
+    // Both follow from the rest before the next step, see `think_at_once`.
+    std.mem.swap(mut a.crowd.field, mut b.crowd.field)
+    std.mem.swap(mut a.crowd.centre, mut b.crowd.centre)
+    std.mem.swap(mut a.crowd.ways, mut b.crowd.ways)
+    std.mem.swap(mut a.crowd.minds, mut b.crowd.minds)
+}
+
+priv fn state_of(s: Sector) -> SectorState {
+    SectorState {
+        floor: s.floor, ceiling: s.ceiling, floor_flat: s.floor_flat, ceiling_flat: s.ceiling_flat, light: s.light
+        special: s.special, mobjs: s.mobjs, mover: s.mover, noise: s.noise
+        over: s.over, drift: s.drift, step: s.step
+    }
+}
+
+/// Makes a list the same as the current one, and gives what it had where they differed. Lists only grow.
+priv fn follow_list<T: std.Eq + std.Storable + std.Clone>(mut kept: Vec<T>, now: [T]) -> Vec<(u32, T)> {
+    let places: Vec<u32> = []
+    for i in 0..std.num.min(kept.len(), now.len()) { if kept[i] != now[i] { places.push(i.to_u32()) } }
+    let out: Vec<(u32, T)> = Vec.with_capacity(places.len())
+    for i in places { out.push((i, std.mem.replace(mut kept[i.to_u64()], now[i.to_u64()].clone()))) }
+    for i in kept.len()..std.num.max(now.len(), kept.len()) { kept.push(now[i].clone()) }
+    out
+}
+
+/// Puts back what `follow_list` gave. Returns what was there instead, for the way in the other direction.
+priv fn undo_list<T: std.Storable>(mut kept: Vec<T>, move old: Vec<(u32, T)>) -> Vec<(u32, T)> {
+    let out: Vec<(u32, T)> = Vec.with_capacity(old.len())
+    for (i, value) in move old { out.push((i, std.mem.replace(mut kept[i.to_u64()], move value))) }
+    out
+}
+
+priv fn wait_of(m: Mobj) -> Wait { Wait { state: m.state, tics: m.tics, looks_for: m.looks_for } }
+
+/// Makes a page the same as the current objects from `first` on, and notes what it had where they differed.
+priv fn follow_page(mut p: Page, now: [Mobj], first: u64) {
+    p.changed = Changed {}
+    for i in 0..std.num.min(p.mobjs.len(), now.len() - std.num.min(first, now.len())) {
+        let next: view Mobj = now[first + i]
+        let old = wait_of(p.mobjs[i])
+        let new = wait_of(next)
+        if old != new {
+            p.mobjs[i].state = new.state
+            p.mobjs[i].tics = new.tics
+            p.mobjs[i].looks_for = new.looks_for
+        }
+        if p.mobjs[i] != next {
+            let was = std.mem.replace(mut p.mobjs[i], now[first + i].clone())
+            p.changed.mobjs.push(((first + i).to_u32(), Mobj { state: old.state, tics: old.tics, looks_for: old.looks_for, ..was }))
+        } else if old != new { p.changed.waits.push(((first + i).to_u32(), old)) }
+    }
+}
+
+/// `follow_list` for the objects, on all processors.
+priv fn follow_mobjs(mut w: Whole, now: Vec<Mobj>) -> Changed needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut w.pages.view_of_mut(), 1) { number, mut some => follow_page(mut some[0], now.view_of(), number * PAGE) }
+    let out = Changed {}
+    for page in mut w.pages {
+        out.mobjs.append_move(std.mem.take(mut page.changed.mobjs))
+        out.waits.append_move(std.mem.take(mut page.changed.waits))
+    }
+    for i in w.count()..std.num.max(now.len(), w.count()) { w.push(now[i].clone()) }
+    out
+}
+
+/// `undo_list` for the objects.
+priv fn undo_mobjs(mut w: Whole, move old: Changed) -> Changed {
+    let out = Changed {}
+    let Changed { mobjs, waits } = move old
+    for (i, value) in move mobjs { out.mobjs.push((i, std.mem.replace(mut w.pages[i.to_u64() / PAGE].mobjs[i.to_u64() % PAGE], move value))) }
+    for (i, value) in waits {
+        let (page, at) = (i.to_u64() / PAGE, i.to_u64() % PAGE)
+        out.waits.push((i, wait_of(w.pages[page].mobjs[at])))
+        w.pages[page].mobjs[at].state = value.state
+        w.pages[page].mobjs[at].tics = value.tics
+        w.pages[page].mobjs[at].looks_for = value.looks_for
+    }
+    out
+}
+
+/// How many objects there are.
+priv fn Whole.count(w: Whole) -> u64 { if w.pages.is_empty() { 0 } else { (w.pages.len() - 1) * PAGE + w.pages[w.pages.len() - 1].mobjs.len() } }
+
+priv fn Whole.push(mut w: Whole, move m: Mobj) {
+    if w.count() == w.pages.len() * PAGE { w.pages.push(Page {}) }
+    let last = w.pages.len() - 1
+    w.pages[last].mobjs.push(move m)
+}
+
+/// Takes away all objects from a slot on, and returns them.
+priv fn Whole.cut(mut w: Whole, from: u64) -> Vec<Mobj> {
+    let out: Vec<Mobj> = []
+    for i in from..std.num.max(w.count(), from) { out.push(w.pages[i / PAGE].mobjs[i % PAGE].clone()) }
+    w.pages.truncate((from + PAGE - 1) / PAGE)
+    if from % PAGE != 0 && !w.pages.is_empty() {
+        let last = w.pages.len() - 1
+        w.pages[last].mobjs.truncate(from % PAGE)
+    }
+    out
+}
+
+/// Keeps the game as it is after a tic. The oldest moments go once there are more than `most`, or they take more than
+/// so many bytes. Returns how many have gone.
+pub fn Moments.keep(mut m: Moments, mut g: Game, most: u64, most_bytes: u64) -> u64 needs { std.tasks.Tasks } {
+    let sectors = [state_of(sector) for sector in g.level.sectors]
+    let specials = [line.special for line in g.level.lines]
+    if m.all.is_empty() {
+        m.whole = Whole { sides: g.level.sides.clone(), sectors, specials, blocks: g.level.blockmap.mobjs.clone() }
+        for one in g.mobjs { m.whole.push(one.clone()) }
+    } else {
+        let mobjs = follow_mobjs(mut m.whole, g.mobjs)
+        let sides = follow_list(mut m.whole.sides, g.level.sides)
+        let old_sectors = follow_list(mut m.whole.sectors, sectors)
+        let old_specials = follow_list(mut m.whole.specials, specials)
+        let blocks = follow_list(mut m.whole.blocks, g.level.blockmap.mobjs)
+        if m.all.pop_back() is .Some(last) {
+            let kept = Moment { mobjs: move mobjs, sides: move sides, sectors: move old_sectors, specials: move old_specials, blocks: move blocks, ..last }
+            m.bytes += lists_size(kept)
+            m.all.push_back(move kept)
+        }
+    }
+    let rest = Game {}
+    swap_lists(mut g, mut rest)
+    let game = g.clone()
+    swap_lists(mut g, mut rest)
+    let made = Moment { game: move game, count: g.mobjs.len() }
+    m.bytes += game_size(made)
+    m.all.push_back(move made)
+    let gone: u64 = 0
+    while m.all.len() > 1 && (m.all.len() > most || m.bytes > most_bytes) {
+        if m.all.pop_front() is .Some(first) { m.bytes -= game_size(first) + lists_size(first) }
+        gone += 1
+    }
+    gone
+}
+
+priv fn game_size(m: Moment) -> u64 {
+    std.mem.size_of<Moment>() + m.game.order.len() * std.mem.size_of<Thinker>() + m.game.crowd.resting.len()
+        + (m.game.crowd.corpses.len() + m.game.crowd.spare.len()) * 4
+}
+
+priv fn lists_size(m: Moment) -> u64 {
+    m.mobjs.mobjs.len() * std.mem.size_of<(u32, Mobj)>() + m.mobjs.waits.len() * std.mem.size_of<(u32, Wait)>() + m.sides.len() * std.mem.size_of<(u32, Side)>()
+        + m.sectors.len() * std.mem.size_of<(u32, SectorState)>() + (m.specials.len() + m.blocks.len()) * 12
+}
+
+/// Goes back by one moment, unless there is only one. The one before is the newest then, and `forward` returns.
+pub fn Moments.back(mut m: Moments) -> bool {
+    if m.all.len() < 2 { return false }
+    let .Some(last) = m.all.pop_back() else { return false }
+    let .Some(before) = m.all.pop_back() else { return false }
+    m.bytes -= game_size(last) + lists_size(last) + lists_size(before)
+    let Moment { game, count, mobjs, sides, sectors, specials, blocks } = move before
+    let added = m.whole.cut(count)
+    m.ahead.push(Ahead {
+        moment: move last
+        mobjs: undo_mobjs(mut m.whole, move mobjs)
+        added: move added
+        sides: undo_list(mut m.whole.sides, move sides)
+        sectors: undo_list(mut m.whole.sectors, move sectors)
+        specials: undo_list(mut m.whole.specials, move specials)
+        blocks: undo_list(mut m.whole.blocks, move blocks)
+    })
+    m.all.push_back(Moment { game: move game, count })
+    true
+}
+
+/// Returns by one moment that `back` has left.
+pub fn Moments.forward(mut m: Moments) -> bool {
+    let next: Option<Ahead> = try { .Some(m.ahead.pop()?) } catch { _ => .None }
+    let .Some(way) = next else { return false }
+    let .Some(before) = m.all.pop_back() else { return false }
+    let Ahead { moment, mobjs, added, sides, sectors, specials, blocks } = move way
+    let kept = Moment {
+        mobjs: undo_mobjs(mut m.whole, move mobjs)
+        sides: undo_list(mut m.whole.sides, move sides)
+        sectors: undo_list(mut m.whole.sectors, move sectors)
+        specials: undo_list(mut m.whole.specials, move specials)
+        blocks: undo_list(mut m.whole.blocks, move blocks)
+        ..before
+    }
+    for one in move added { m.whole.push(move one) }
+    m.bytes += lists_size(kept) + game_size(moment)
+    m.all.push_back(move kept)
+    m.all.push_back(move moment)
+    true
+}
+
+/// How many moments `forward` can still return by.
+pub fn Moments.left_ahead(m: Moments) -> u64 { m.ahead.len() }
+
+/// The game goes on from the newest moment, so nobody returns.
+pub fn Moments.settle(mut m: Moments) { m.ahead.clear() }
+
+/// Gives the game the state of the newest moment. It has to be in the same level.
+pub fn Moments.put(m: Moments, mut g: Game) {
+    let .Some(last) = m.all.back() else { return }
+    let next = last.game.clone()
+    swap_lists(mut next, mut g)
+    next.crowd.field.clear()
+    next.crowd.centre = .None
+    next.crowd.ways.clear()
+    forget_thoughts(mut next.crowd.minds)
+    next.mobjs = Vec.with_capacity(m.whole.count())
+    for page in m.whole.pages { for one in page.mobjs { next.mobjs.push(one.clone()) } }
+    next.level.sides = m.whole.sides.clone()
+    for i in 0..next.level.sectors.len() {
+        let s = m.whole.sectors[i]
+        next.level.sectors[i].floor = s.floor
+        next.level.sectors[i].ceiling = s.ceiling
+        next.level.sectors[i].floor_flat = s.floor_flat
+        next.level.sectors[i].ceiling_flat = s.ceiling_flat
+        next.level.sectors[i].light = s.light
+        next.level.sectors[i].special = s.special
+        next.level.sectors[i].mobjs = s.mobjs
+        next.level.sectors[i].mover = s.mover
+        next.level.sectors[i].noise = s.noise
+        next.level.sectors[i].over = s.over
+        next.level.sectors[i].drift = s.drift
+        next.level.sectors[i].step = s.step
+    }
+    for i in 0..next.level.lines.len() { next.level.lines[i].special = m.whole.specials[i] }
+    next.level.blockmap.mobjs = m.whole.blocks.clone()
+    g = move next
+}

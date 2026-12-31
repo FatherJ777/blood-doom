@@ -1,0 +1,2023 @@
+namespace draw
+
+// Modern lighting for the wide 3D view, which the player switches on and off. Fireballs, shots, explosions, torches and
+// lamps give light of their own colour, walls and monsters keep it off what is behind them, corners and the ground
+// under things are darker, and light fades evenly instead of in the 32 steps of `COLORMAP`.
+//
+// It changes only pixels. src/draw/wide.blood finds what is in view as ever, and says for each strip on which surface it
+// lies. Then `paint_lit` paints instead of the usual painter. With classic lighting nothing here runs.
+
+/// The most lamps and shadows on the ground in a picture. The rest are the farthest ones.
+priv const MOST_LAMPS: u64 = 48
+priv const MOST_SPOTS: u64 = 64
+/// Directions around a lamp in which the nearest thing that stops its light is known. A multiple of 4.
+priv const DIRECTIONS: u64 = 512
+/// How far a shadow's edge is spread, in directions.
+priv const SPREAD: f32 = 2.5
+/// How close to each other lamps share their light.
+priv const CROWD: f32 = 260.0
+/// Farther lamps fade out, and are gone at the second distance, in units.
+priv const FADE: f32 = 1800.0
+priv const GONE: f32 = 2600.0
+/// The size of a square of `Corners`, and how far from a wall a floor is darker.
+priv const SQUARE: f32 = 8.0
+priv const CORNER: f32 = 40.0
+/// The most squares of a level. Larger levels go without dark corners on floors.
+priv const MOST_SQUARES: u64 = 16000000
+/// The size of a square of `Spill`, how far from a shining floor its light can get, and the most squares.
+priv const PATCH: f32 = 16.0
+priv const SPILL: f32 = 420.0
+priv const MOST_PATCHES: u64 = 1000000
+/// How much of the light goes on from a square to the next ones, and how often it does.
+priv const PASSED_ON: f32 = 0.988
+priv const SWEEPS: u64 = 24
+/// How strong it is, and how much of its palest part is taken away, so that it keeps its colour far from the floor.
+priv const SPILL_POWER: f32 = 10.0
+priv const PALE: f32 = 0.75
+/// The height over a shining floor at which half of its light is left.
+priv const SPILL_HEIGHT: f32 = 120.0
+/// Marks a strip that always has its full colours, such as the sky, and one of a lamp's haze.
+priv const BARE: u32 = 0xffffffff
+priv const HAZE: u32 = 0xfffffffe
+
+/// What gives light: the name of its pictures, how far it reaches and how strong it is.
+priv struct LampKind {
+    priv name: str
+    priv reach: f32
+    priv power: f32
+    /// The size of the haze around it, or 0.
+    priv haze: f32 = 0.0
+    /// Whether it is a shot or an explosion, which light up at once.
+    priv sudden: bool = false
+    /// Whether it has the colour of fire, and not that of its picture.
+    priv fire: bool = false
+    /// How high in its picture the bulb or flame is that the light comes from, from 0 at the bottom to 1 at the top.
+    priv bulb: f32 = 0.5
+    /// Whether only the slime in it glows, faintly. Its picture is not bright.
+    priv slime: bool = false
+}
+
+/// Only their bright pictures count.
+priv const LAMP_KINDS: [LampKind; 67] = [
+    LampKind { name: "BAL1", reach: 280.0, power: 2.1, haze: 48.0 }
+    LampKind { name: "BAL2", reach: 290.0, power: 2.1, haze: 50.0 }
+    LampKind { name: "BAL7", reach: 290.0, power: 2.1, haze: 50.0 }
+    LampKind { name: "MANF", reach: 260.0, power: 1.8, haze: 64.0 }
+    LampKind { name: "FATB", reach: 200.0, power: 1.5, haze: 40.0 }
+    LampKind { name: "FBXP", reach: 280.0, power: 1.9, haze: 70.0, sudden: true }
+    LampKind { name: "PLSS", reach: 180.0, power: 1.5, haze: 38.0 }
+    LampKind { name: "PLSE", reach: 160.0, power: 1.3, haze: 36.0 }
+    LampKind { name: "APLS", reach: 180.0, power: 1.5, haze: 38.0 }
+    LampKind { name: "APBX", reach: 160.0, power: 1.3, haze: 36.0 }
+    LampKind { name: "BFS1", reach: 400.0, power: 2.0, haze: 110.0 }
+    LampKind { name: "BFE1", reach: 520.0, power: 2.2, haze: 150.0, sudden: true }
+    LampKind { name: "BFE2", reach: 160.0, power: 1.2, haze: 50.0, sudden: true }
+    LampKind { name: "MISL", reach: 400.0, power: 2.2, haze: 100.0, sudden: true, fire: true }
+    LampKind { name: "BEXP", reach: 400.0, power: 2.2, haze: 100.0, sudden: true, fire: true }
+    LampKind { name: "PUFF", reach: 70.0, power: 0.8, sudden: true, fire: true }
+    LampKind { name: "TFOG", reach: 260.0, power: 1.6, haze: 60.0 }
+    LampKind { name: "IFOG", reach: 130.0, power: 1.0, haze: 30.0 }
+    LampKind { name: "FIRE", reach: 260.0, power: 1.7, haze: 60.0, fire: true }
+    LampKind { name: "BOSF", reach: 220.0, power: 1.6, haze: 60.0 }
+    LampKind { name: "SKUL", reach: 180.0, power: 1.3, haze: 40.0, fire: true }
+    LampKind { name: "POSS", reach: 200.0, power: 1.2, sudden: true, fire: true }
+    LampKind { name: "SPOS", reach: 240.0, power: 1.4, sudden: true, fire: true }
+    LampKind { name: "CPOS", reach: 240.0, power: 1.4, sudden: true, fire: true }
+    LampKind { name: "SSWV", reach: 220.0, power: 1.3, sudden: true, fire: true }
+    LampKind { name: "PLAY", reach: 240.0, power: 1.4, sudden: true, fire: true }
+    LampKind { name: "SPID", reach: 300.0, power: 1.6, sudden: true, fire: true }
+    LampKind { name: "BSPI", reach: 180.0, power: 1.2, sudden: true }
+    LampKind { name: "FATT", reach: 240.0, power: 1.4, sudden: true, fire: true }
+    LampKind { name: "SKEL", reach: 200.0, power: 1.3, sudden: true, fire: true }
+    LampKind { name: "HEAD", reach: 160.0, power: 1.0, sudden: true }
+    LampKind { name: "PAIN", reach: 160.0, power: 1.0, sudden: true, fire: true }
+    LampKind { name: "VILE", reach: 200.0, power: 1.2, fire: true }
+    LampKind { name: "COLU", reach: 240.0, power: 1.4, haze: 46.0, bulb: 0.9 }
+    LampKind { name: "TLMP", reach: 280.0, power: 1.5, haze: 60.0, bulb: 0.86 }
+    LampKind { name: "TLP2", reach: 240.0, power: 1.4, haze: 50.0, bulb: 0.87 }
+    LampKind { name: "CAND", reach: 100.0, power: 1.0, haze: 18.0, fire: true, bulb: 0.92 }
+    LampKind { name: "CBRA", reach: 190.0, power: 1.3, haze: 40.0, fire: true, bulb: 0.92 }
+    LampKind { name: "FCAN", reach: 260.0, power: 1.5, haze: 50.0, fire: true, bulb: 0.67 }
+    LampKind { name: "TRED", reach: 280.0, power: 1.6, haze: 60.0, bulb: 0.68 }
+    LampKind { name: "TGRN", reach: 280.0, power: 1.6, haze: 60.0, bulb: 0.68 }
+    LampKind { name: "TBLU", reach: 280.0, power: 1.6, haze: 60.0, bulb: 0.68 }
+    LampKind { name: "SMRT", reach: 220.0, power: 1.5, haze: 46.0, bulb: 0.58 }
+    LampKind { name: "SMGT", reach: 220.0, power: 1.5, haze: 46.0, bulb: 0.58 }
+    LampKind { name: "SMBT", reach: 220.0, power: 1.5, haze: 46.0, bulb: 0.58 }
+    LampKind { name: "CEYE", reach: 170.0, power: 1.2, haze: 36.0, bulb: 0.6 }
+    LampKind { name: "FSKU", reach: 200.0, power: 1.3, haze: 40.0, fire: true }
+    LampKind { name: "POL3", reach: 160.0, power: 1.2, haze: 32.0, fire: true }
+    LampKind { name: "BAR1", reach: 64.0, power: 0.65, haze: 18.0, bulb: 0.95, slime: true }
+    LampKind { name: "PINV", reach: 130.0, power: 1.1, haze: 30.0 }
+    LampKind { name: "SOUL", reach: 140.0, power: 1.2, haze: 32.0 }
+    LampKind { name: "MEGA", reach: 140.0, power: 1.2, haze: 32.0 }
+    LampKind { name: "PINS", reach: 120.0, power: 1.0, haze: 28.0 }
+    LampKind { name: "PSTR", reach: 80.0, power: 0.6 }
+    LampKind { name: "PVIS", reach: 90.0, power: 0.7 }
+    LampKind { name: "PMAP", reach: 100.0, power: 0.8 }
+    LampKind { name: "SUIT", reach: 80.0, power: 0.6 }
+    LampKind { name: "BKEY", reach: 90.0, power: 1.0, haze: 18.0 }
+    LampKind { name: "RKEY", reach: 90.0, power: 1.0, haze: 18.0 }
+    LampKind { name: "YKEY", reach: 90.0, power: 1.0, haze: 18.0 }
+    LampKind { name: "BSKU", reach: 90.0, power: 1.0, haze: 18.0 }
+    LampKind { name: "RSKU", reach: 90.0, power: 1.0, haze: 18.0 }
+    LampKind { name: "YSKU", reach: 90.0, power: 1.0, haze: 18.0 }
+    LampKind { name: "ARM1", reach: 70.0, power: 0.6 }
+    LampKind { name: "ARM2", reach: 70.0, power: 0.6 }
+    LampKind { name: "PLSF", reach: 300.0, power: 0.9, sudden: true }
+    LampKind { name: "BFGF", reach: 380.0, power: 1.7, sudden: true }
+]
+/// The most barrels with slime that glow, and how far away they still do. They never take the place of a lamp.
+priv const MOST_BARRELS: u64 = 16
+priv const BARRELS_GONE: f32 = 900.0
+/// The flashes of the player's other weapons, all of them fire.
+priv const SHOT_REACH: f32 = 330.0
+priv const SHOT_POWER: f32 = 1.25
+
+/// The light of fire.
+priv const FIRE: [f32; 3] = [1.0, 0.64, 0.30]
+
+/// Floors and ceilings that shine, by the start of their names, and how strongly.
+priv const SHINING: [(str, f32); 18] = [
+    ("NUKAGE", 0.75), ("LAVA", 1.0), ("SLIME0", 0.4), ("BLOOD", 0.35), ("FWATER", 0.3), ("RROCK05", 0.5), ("RROCK06", 0.5)
+    ("RROCK07", 0.5), ("RROCK08", 0.5), ("TLITE6", 0.8), ("CEIL1_2", 0.8), ("CEIL1_3", 0.8), ("CEIL3_4", 0.7), ("CEIL3_6", 0.7)
+    ("FLOOR1_7", 0.7), ("GATE", 0.6), ("LAMP", 0.9), ("SLIME09", 0.8)
+]
+/// How bright what shines is itself, for its strength.
+priv const SELF: f32 = 3.0
+/// How far up a wall a shining floor is seen, or down from a ceiling.
+priv const SHINE_ROWS: f32 = 72.0
+
+/// The light that a state of an object gives.
+@derive(Copy)
+priv struct Glow {
+    priv reach: f32
+    priv power: f32
+    priv haze: f32
+    priv sudden: bool
+    priv colour: [f32; 3]
+    /// Where the light comes from, above its feet.
+    priv height: f32
+    /// The same as a part of its picture, and the state with the first of its pictures: a flame that moves does not make
+    /// the light jump.
+    priv bulb: f32 = 0.5
+    priv first: u64 = 0
+    priv slime: bool = false
+}
+
+@derive(Copy)
+priv struct Lamp {
+    priv x: f32
+    priv y: f32
+    priv z: f32
+    priv reach: f32
+    priv colour: [f32; 3]
+    /// The object that it belongs to, which does not stop it.
+    priv owner: u32
+    /// 1 alone, and less the more other lamps are near it.
+    priv share: f32 = 1.0
+    /// Slime in a barrel, which lights what is around the barrel and not its sides.
+    priv slime: bool = false
+}
+
+/// A shadow on the ground under an object.
+@derive(Copy)
+priv struct Spot {
+    priv x: f32
+    priv y: f32
+    priv floor: i32
+    priv radius: f32
+    priv depth: f32
+}
+
+/// A line of the level that can stop light.
+@derive(Copy)
+priv struct Fence {
+    priv x1: f32
+    priv y1: f32
+    priv x2: f32
+    priv y2: f32
+    /// Where light goes through it.
+    priv bottom: f32
+    priv top: f32
+}
+
+/// What all strips of a wall, floor or figure share.
+@derive(Copy)
+priv struct Surface {
+    /// Away from a wall, towards the eye. Both are 0 for a figure, which has no direction.
+    priv nx: f32 = 0.0
+    priv ny: f32 = 0.0
+    /// The brightness of its sector, 0 to 255.
+    priv light: f32 = 0.0
+    /// The lamps that can reach it, and the shadows on a floor, one bit each.
+    priv lamps: u64 = 0
+    priv spots: u64 = 0
+    /// The room of a wall, whose edges are darker, or a floor's own height.
+    priv floor: f32 = -1.0e6
+    priv ceiling: f32 = 1.0e6
+    priv floor_shine: [f32; 3] = [0.0; 3]
+    priv ceiling_shine: [f32; 3] = [0.0; 3]
+    /// The least light that it has.
+    priv least: f32 = 0.0
+    /// 1 for a floor, and -1 for a ceiling.
+    priv faces: f32 = 0.0
+}
+
+/// How a strip or row is lit: its surface, one divided by its distance, and the light at that distance. For a haze it is
+/// the lamp's strength, in `light`, and its number.
+@repr(C)
+@derive(Copy)
+priv struct Lit {
+    priv surface: u32 = BARE
+    priv near: f32 = 0.0
+    priv light: f32 = 1.0
+}
+
+/// How dark the corners of floors and ceilings are, in squares over the level.
+priv struct Corners {
+    priv left: f32 = 0.0
+    priv bottom: f32 = 0.0
+    priv across: u64 = 0
+    priv up: u64 = 0
+    priv floors: Vec<u8> = []
+    priv ceilings: Vec<u8> = []
+}
+
+/// The light that shining floors, such as slime and lava, give to the rooms around them, in squares over the level.
+priv struct Spill {
+    priv left: f32 = 0.0
+    priv bottom: f32 = 0.0
+    priv across: u64 = 0
+    priv up: u64 = 0
+    /// For each square the three colours, and the height of what shines times their sum.
+    priv light: Vec<[f32; 4]> = []
+    /// Whether any light gets to the four squares around a place.
+    priv some: Vec<bool> = []
+}
+
+/// Light from below at one place, and the height that it comes from.
+@derive(Copy)
+priv struct Below {
+    priv red: f32 = 0.0
+    priv green: f32 = 0.0
+    priv blue: f32 = 0.0
+    priv z: f32 = 0.0
+}
+
+/// All that modern lighting remembers.
+priv struct Lighting {
+    /// Whether the player wants it, and whether this picture has it.
+    priv wanted: bool = false
+    priv on: bool = false
+    /// 0 for all flashes, 1 for less, and 2 for none.
+    priv calm: i32 = 0
+    /// The colours without tints, and what each state gives with them.
+    priv palette: Vec<u8> = []
+    priv glows: Vec<Option<Glow>> = []
+    priv shines: Vec<(u32, [f32; 3])> = []
+    priv level: str = ""
+    priv corners: Corners = Corners {}
+    priv spill: Spill = Spill {}
+    priv lamps: Vec<Lamp> = []
+    /// For each lamp and direction, one divided by the distance of what stops its light.
+    priv stops: Vec<f32> = []
+    /// For each lamp, how far nothing stops its light, whatever the direction.
+    priv free: Vec<f32> = []
+    priv edges: Vec<Fence> = []
+    /// Objects that stop light: the place, the radius, the lowest and highest lamp that they stop, and the number.
+    priv bodies: Vec<(f32, f32, f32, f32, f32, u32)> = []
+    priv spots: Vec<Spot> = []
+    priv surfaces: Vec<Surface> = []
+    /// For each of `Wide.strips` and `runs`.
+    priv strips: Vec<Lit> = []
+    priv runs: Vec<Lit> = []
+    /// What the strips that are added next have.
+    priv now: Lit = Lit {}
+    /// The light that gets to `strips`, `PACK` of them in each.
+    priv packs: Vec<Pack> = []
+    /// The floors and ceilings of this picture in their full colours, and for each lump its place among them, or `BARE`.
+    priv flats: Vec<[u32; 4096]> = []
+    priv flat_places: Vec<u32> = []
+}
+
+/// Strips whose light is worked out in one go.
+priv const PACK: u64 = 128
+
+/// The lamps and the light from shining floors that some strips see. The rays of a strip start at its place in `starts`,
+/// and end at the next one.
+priv struct Pack {
+    priv rays: Vec<Ray> = []
+    priv starts: Vec<u32> = []
+    priv below: Vec<Below> = []
+}
+
+/// A lamp as a strip or row sees it.
+@derive(Copy)
+priv struct Ray {
+    priv red: f32 = 0.0
+    priv green: f32 = 0.0
+    priv blue: f32 = 0.0
+    /// The square of the distance across, and the height of the lamp.
+    priv across: f32 = 0.0
+    priv z: f32 = 0.0
+    /// One divided by the square of its reach.
+    priv shrink: f32 = 0.0
+    /// The distance from the wall, or less than 0 for a figure.
+    priv front: f32 = 0.0
+}
+
+/// Rays that count for one strip.
+priv const MOST_RAYS: u64 = 12
+
+/// Chooses the lighting. `calm` is the setting for flashes, and `palette` the colours without tints.
+pub fn Wide.set_lighting(mut r: Wide, art: Art, modern: bool, calm: i32, palette: Vec<u8>) {
+    r.lighting.wanted = modern
+    r.lighting.calm = calm
+    if !modern || r.lighting.palette == palette { return }
+    r.lighting.palette = palette.clone()
+    r.lighting.glows = [glow_of(art, palette, i) for i in 0..art.tables.state_count()]
+    r.lighting.shines.clear()
+    // The light from floors has these colours too.
+    r.lighting.level = ""
+    for i in 0..art.floors {
+        let lump = art.first_floor + i
+        let name = art.wad.lumps[lump].name[0..]
+        let power: f32 = 0.0
+        for (start, strength) in SHINING { if starts(name, start) { power = strength } }
+        if power == 0.0 { continue }
+        let colour = strong_colour(palette, lump_bytes(art, lump))
+        r.lighting.shines.push((lump.to_u32(), scaled(colour, power)))
+    }
+}
+
+priv fn starts(name: [u8], start: str) -> bool {
+    if name.len() < start.len() { return false }
+    for i in 0..start.len() { if name[i] != start.byte(i) { return false } }
+    true
+}
+
+priv fn scaled(colour: [f32; 3], by: f32) -> [f32; 3] { [colour[0] * by, colour[1] * by, colour[2] * by] }
+
+/// The light of a state, by the pictures that are bright.
+priv fn glow_of(art: Art, palette: Vec<u8>, index: u64) -> Option<Glow> {
+    let s = art.tables.state(play.Numbered.of(index))
+    // A former human's shot has no bright picture.
+    let shoots = s.sprite == [80, 79, 83, 83] && s.frame == 5
+    let slime = s.sprite == [66, 65, 82, 49]
+    if !s.bright && !shoots && !slime { return .None }
+    let .Some(number) = art.shown_frames[index] else { return .None }
+    let turn = art.frames[number].turns[0]
+    let data = lump_bytes(art, turn.lump)
+    if data.len() < 8 { return .None }
+    let height = turn.top.to_f32() - (data[2].to_i32() + data[3].to_i32() * 256).to_f32() / 2.0
+    for i in 0..LAMP_KINDS.len() {
+        let kind: view LampKind = LAMP_KINDS[i]
+        let same = true
+        for at in 0u64..4 { if kind.name.byte(at) != s.sprite[at] { same = false } }
+        if !same { continue }
+        let colour = if kind.fire { fire_colour(palette) } else { picture_colour(palette, data, kind.slime) }
+        // No slime in it, as in the pictures of some other WAD.
+        if kind.slime && colour[1] < 0.99 { return .None }
+        let out = Glow { reach: kind.reach, power: kind.power, haze: kind.haze, sudden: kind.sudden, colour, height, bulb: kind.bulb, first: index, slime: kind.slime }
+        if kind.bulb != 0.5 {
+            out.first = first_state(art, index)
+            if art.shown_frames[out.first] is .Some(still) {
+                let shown = art.frames[still].turns[0]
+                let picture = lump_bytes(art, shown.lump)
+                if picture.len() >= 8 {
+                    out.height = shown.top.to_f32() - (picture[2].to_i32() + picture[3].to_i32() * 256).to_f32() * (1.0 - kind.bulb)
+                }
+            }
+        }
+        if kind.name == "MISL" {
+            // The rocket itself, and its explosion that gets weaker.
+            if s.frame == 0 { return .Some(Glow { reach: 200.0, power: 1.5, haze: 44.0, sudden: false, ..out }) }
+        }
+        return .Some(out)
+    }
+    let flash = false
+    for name in ["PISF", "SHTF", "CHGF", "MISF", "SHT2"] { if starts(s.sprite[0..4], name) { flash = true } }
+    if !flash { return .None }
+    .Some(Glow { reach: SHOT_REACH, power: SHOT_POWER, haze: 0.0, sudden: true, colour: fire_colour(palette), height })
+}
+
+/// The state that shows the first picture of the same sprite, or the state itself.
+priv fn first_state(art: Art, index: u64) -> u64 {
+    for i in 0..art.tables.state_count() {
+        if art.tables.state(play.Numbered.of(i)).sprite == art.tables.state(play.Numbered.of(index)).sprite && art.tables.state(play.Numbered.of(i)).frame == 0 && art.shown_frames[i].is_some() { return i }
+    }
+    index
+}
+
+/// Where the light of an object comes from, above its feet. A voxel model can stand higher than the picture.
+priv fn Wide.bulb_height(r: Wide, state: play.StateId, glow: Glow) -> f32 {
+    if glow.bulb == 0.5 || model_of(r.models, state, r.voxels) is .None { return glow.height }
+    let number = if r.models.shown[glow.first] is .Some(still) { still } else { return glow.height }
+    let shape: view Model = r.models.list[number]
+    if shape.levels.is_empty() { return glow.height }
+    let top = shape.levels[0].pivot[2]
+    ((top - shape.levels[0].size[2].to_f64() * (1.0 - glow.bulb.to_f64())) * shape.scale).to_f32()
+}
+
+/// The colour of fire as the palette shows it, which differs with help for weak colours.
+priv fn fire_colour(palette: Vec<u8>) -> [f32; 3] {
+    let best: u64 = 0
+    let least: f32 = 1.0e9
+    for i in 0..palette.len() / 3 {
+        let sum: f32 = 0.0
+        for c in 0u64..3 {
+            let d = palette[i * 3 + c].to_f32() - FIRE[c] * 255.0
+            sum += d * d
+        }
+        if sum < least {
+            least = sum
+            best = i
+        }
+    }
+    if least > 6000.0 { return FIRE }
+    scaled([palette[best * 3].to_f32(), palette[best * 3 + 1].to_f32(), palette[best * 3 + 2].to_f32()], 1.0 / 255.0)
+}
+
+/// The colour that a picture with columns shines in, or only what is green in it.
+priv fn picture_colour(palette: Vec<u8>, data: [u8], green: bool) -> [f32; 3] {
+    let width = data[0].to_u64() + data[1].to_u64() * 256
+    let used: Vec<u8> = []
+    for x in 0..width {
+        let at = column_start(data, x)
+        while at + 1 < data.len() && data[at] != 255 {
+            let count = data[at + 1].to_u64()
+            for i in at + 3..std.num.min(at + 3 + count, data.len()) {
+                if !green || is_green(palette, data[i]) { used.push(data[i]) }
+            }
+            at += count + 4
+        }
+    }
+    strong_colour(palette, used.view_of())
+}
+
+priv fn is_green(palette: Vec<u8>, pixel: u8) -> bool {
+    let at = pixel.to_u64() * 3
+    palette[at + 1].to_i32() * 10 > std.num.max(palette[at].to_i32(), palette[at + 2].to_i32()) * 13
+}
+
+/// The mean of the bright and strong colours, with 1 for its strongest part.
+priv fn strong_colour(palette: Vec<u8>, pixels: [u8]) -> [f32; 3] {
+    let sum: [f32; 3] = [0.001; 3]
+    for pixel in pixels {
+        let c: [f32; 3] = [0.0; 3]
+        for i in 0u64..3 { c[i] = palette[pixel.to_u64() * 3 + i].to_f32() / 255.0 }
+        let most = std.num.max(c[0], std.num.max(c[1], c[2]))
+        let least = std.num.min(c[0], std.num.min(c[1], c[2]))
+        let weight = most * most * most * (0.08 + most - least)
+        for i in 0u64..3 { sum[i] += c[i] * weight }
+    }
+    let most = std.num.max(sum[0], std.num.max(sum[1], sum[2]))
+    // Never quite pure, or a blue light would leave no other colour.
+    for i in 0u64..3 { sum[i] = 0.14 + 0.86 * sum[i] / most }
+    sum
+}
+
+/// Finds the lamps, what stops their light, and the shadows on the ground, before the walls are found.
+priv fn find_lamps(mut r: Wide, g: play.Game, art: Art, eye: Eye) needs { std.tasks.Tasks } {
+    r.lighting.on = r.lighting.wanted && eye.colormap == 0
+    r.lighting.strips.clear()
+    r.lighting.runs.clear()
+    r.lighting.surfaces.clear()
+    r.lighting.lamps.clear()
+    r.lighting.spots.clear()
+    if !r.lighting.on { return }
+    if r.lighting.level != g.level.name {
+        r.lighting.level = g.level.name.clone()
+        r.lighting.corners = find_corners(g.level, art)
+        r.lighting.spill = find_spill(g.level, r.lighting)
+    }
+    let edges = std.mem.take(mut r.lighting.edges)
+    if edges.len() != g.level.lines.len() { edges = Vec.filled(g.level.lines.len(), Fence { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, bottom: 1.0, top: 0.0 }) }
+    std.tasks.par_for_chunks_mut(mut edges.view_of_mut(), 1024) { number, mut some =>
+        for i in 0..some.len() { some[i] = fence_of(g.level, g.level.lines[number * 1024 + i]) }
+    }
+    r.lighting.edges = move edges
+    r.lighting.bodies.clear()
+    let groups: Vec<u64> = [i for i in 0..(g.mobjs.len() + LOOKED_AT - 1) / LOOKED_AT]
+    let all: view Wide = r
+    let made = std.tasks.par_map_dynamic(groups, 1) { i => seen_lamps(all, g, art, i * LOOKED_AT, std.num.min((i + 1) * LOOKED_AT, g.mobjs.len())) }
+    let found: Vec<(f32, Lamp)> = []
+    let barrels: Vec<(f32, Lamp)> = []
+    let spots: Vec<(f32, Spot)> = []
+    for group in move made {
+        found.append_move(move group.found)
+        barrels.append_move(move group.barrels)
+        spots.append_move(move group.spots)
+        r.lighting.bodies.append_move(move group.bodies)
+    }
+    thin_out(mut found)
+    if r.shot_lamp(g, eye) is .Some(lamp) { found.push((-1.0e6, lamp)) }
+    found.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.owner.cmp(b.1.owner) } }
+    for i in 0..std.num.min(found.len(), MOST_LAMPS) { r.lighting.lamps.push(found[i].1) }
+    barrels.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.owner.cmp(b.1.owner) } }
+    for i in 0..std.num.min(barrels.len(), std.num.min(MOST_BARRELS, MOST_LAMPS - r.lighting.lamps.len())) { r.lighting.lamps.push(barrels[i].1) }
+    by_distance(mut spots)
+    for i in 0..std.num.min(spots.len(), MOST_SPOTS) { r.lighting.spots.push(spots[i].1) }
+}
+
+/// The gap of a line between the floors and ceilings beside it, or none.
+priv fn fence_of(level: play.Level, l: play.Line) -> Fence {
+    let from: view play.Vertex = level.vertices[l.from.index.to_u64()]
+    let to: view play.Vertex = level.vertices[l.to.index.to_u64()]
+    let edge = Fence { x1: metres(from.x), y1: metres(from.y), x2: metres(to.x), y2: metres(to.y), bottom: 1.0, top: 0.0 }
+    if l.back_sector is .Some(back) {
+        let one: view play.Sector = level.sectors[l.front_sector.index.to_u64()]
+        let other: view play.Sector = level.sectors[back.index.to_u64()]
+        edge.bottom = metres(std.num.max(one.floor, other.floor))
+        edge.top = metres(std.num.min(one.ceiling, other.ceiling))
+    }
+    edge
+}
+
+/// So many objects are looked at in one go.
+priv const LOOKED_AT: u64 = 512
+
+/// What counts for the light among some objects. The first number of each is how far it is, or how much that counts.
+priv struct SeenLamps {
+    priv found: Vec<(f32, Lamp)> = []
+    priv barrels: Vec<(f32, Lamp)> = []
+    priv spots: Vec<(f32, Spot)> = []
+    priv bodies: Vec<(f32, f32, f32, f32, f32, u32)> = []
+}
+
+priv fn seen_lamps(r: Wide, g: play.Game, art: Art, first: u64, end: u64) -> SeenLamps {
+    let out = SeenLamps {}
+    let watched = g.players[g.watched].mobj
+    for i in first..end {
+        let m: view play.Mobj = g.mobjs[i]
+        if m.removed { continue }
+        let .Some(state) = m.state else { continue }
+        let (x, y, z) = (metres(m.x), metres(m.y), metres(m.z))
+        let (dx, dy) = (units(m.x) - r.x, units(m.y) - r.y)
+        let (aside, ahead) = (dx * r.sine - dy * r.cosine, dx * r.cosine + dy * r.sine)
+        let far = std.f32.sqrt((aside * aside + ahead * ahead).to_f32())
+        if far > GONE { continue }
+        let mine = watched is .Some(id) && id.index.to_u64() == i
+        if (m.flags.solid || m.flags.shootable || mine) && !m.flags.corpse && m.health > 0 {
+            let high = std.num.max(metres(m.height), 32.0)
+            out.bodies.push((x, y, metres(m.radius) * 0.75, z - 4.0, z + high * 1.25, i.to_u32()))
+        }
+        if ahead > -48.0 && !m.flags.missile && !m.flags.shadow && art.shown_frames[state.index()] is .Some(number) {
+            let turn = art.frames[number].turns[0]
+            let radius = std.num.clamp(turn.width.to_f32() * 0.62, 6.0, 80.0)
+            // The higher it is above the ground, the weaker its shadow.
+            let above = metres(m.z.wrapping_sub(m.floor))
+            let depth = (if m.flags.corpse { 0.35f32 } else { 0.62f32 }) * std.num.clamp(1.0 - above / 96.0, 0.0, 1.0) * std.num.clamp((GONE - far) / 400.0, 0.0, 1.0)
+            if depth > 0.02 && turn.top > 2 { out.spots.push((far, Spot { x, y, floor: m.floor, radius, depth })) }
+        }
+        let .Some(glow) = r.lighting.glows[state.index()] else {
+            // Fades in and out where a bright picture follows.
+            continue
+        }
+        if ahead < -glow.reach.to_f64() { continue }
+        let height = std.num.max(r.bulb_height(state, glow), 4.0)
+        if glow.slime {
+            let part = std.num.clamp((BARRELS_GONE - far) / 300.0, 0.0, 1.0)
+            if part > 0.02 { out.barrels.push((far, Lamp { x, y, z: z + height, reach: glow.reach, colour: scaled(glow.colour, glow.power * part), owner: i.to_u32(), slime: true })) }
+            continue
+        }
+        let power = r.power_now(g.tables, state, m.tics, glow) * std.num.clamp((GONE - far) / (GONE - FADE), 0.0, 1.0)
+        if r.lighting.calm == 0 && glow.haze > 0.0 && m.tics >= 0 && !glow.sudden && !m.flags.missile { power *= flicker(g.level.time, i) }
+        if power < 0.02 { continue }
+        out.found.push((far - glow.reach, Lamp {
+            x, y, z: z + height, reach: glow.reach, colour: scaled(glow.colour, power), owner: i.to_u32()
+        }))
+    }
+    // No more of them can count in the end.
+    by_distance(mut out.spots)
+    out.spots.truncate(MOST_SPOTS)
+    out
+}
+
+priv fn by_distance(mut spots: Vec<(f32, Spot)>) { spots.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } } }
+
+/// Lamps close to each other, such as shots in a row, share their light. Otherwise the end of a corridor would turn white,
+/// and nobody could see the monsters there.
+priv fn thin_out(mut found: Vec<(f32, Lamp)>) {
+    let crowds: Vec<f32> = Vec.with_capacity(found.len())
+    for i in 0..found.len() {
+        let one = found[i].1
+        let crowd: f32 = 0.0
+        for k in 0..std.num.min(found.len(), 256) {
+            let other = found[k].1
+            let (dx, dy, dz) = (one.x - other.x, one.y - other.y, one.z - other.z)
+            let part = 1.0 - (dx * dx + dy * dy + dz * dz) / (CROWD * CROWD)
+            if k != i && part > 0.0 { crowd += part }
+        }
+        crowds.push(crowd)
+    }
+    for i in 0..found.len() {
+        let lamp = found[i].1
+        lamp.share = 1.0 / (1.0 + 0.4 * crowds[i])
+        lamp.colour = scaled(lamp.colour, lamp.share)
+        lamp.reach *= 1.0 / (1.0 + 0.06 * std.num.min(crowds[i], 4.0))
+        found[i].1 = lamp
+    }
+}
+
+@inline
+priv fn metres(value: i32) -> f32 { value.to_f32() / 65536.0 }
+
+/// A slow and small change, different for each lamp.
+priv fn flicker(time: i32, number: u64) -> f32 {
+    let t = time.to_f64() * 0.21 + number.to_f64() * 1.7
+    (0.93 + 0.045 * std.f64.sin(t) + 0.025 * std.f64.sin(t * 2.3 + 1.0)).to_f32()
+}
+
+/// How strong the light of a state is now: on the way from its own to that of the next one.
+priv fn Wide.power_now(r: Wide, tables: play.Tables, state: play.StateId, tics: i32, glow: Glow) -> f32 {
+    let s = tables.state(state)
+    if s.tics <= 0 { return glow.power }
+    if r.lighting.calm > 0 {
+        // Neither blinks nor flashes.
+        return if glow.sudden { if r.lighting.calm == 1 { glow.power * 0.3 } else { 0.0 } } else { glow.power * 0.7 }
+    }
+    let after: f32 = 0.0
+    if s.next is .Some(next) && r.lighting.glows[next.index()] is .Some(then) { after = then.power }
+    let left = std.num.clamp(tics.to_f32() / s.tics.to_f32(), 0.0, 1.0)
+    after + (glow.power - after) * left
+}
+
+/// The light of the player's own shot, a little before the eye.
+priv fn Wide.shot_lamp(r: Wide, g: play.Game, eye: Eye) -> Option<Lamp> {
+    let p: view play.Player = g.players[g.watched]
+    let .Some(state) = p.sprites[play.FLASH].state else { return .None }
+    let .Some(glow) = r.lighting.glows[state.index()] else { return .None }
+    let power = r.power_now(g.tables, state, p.sprites[play.FLASH].tics, glow)
+    if power < 0.02 { return .None }
+    .Some(Lamp {
+        x: (r.x + r.cosine * 12.0).to_f32(), y: (r.y + r.sine * 12.0).to_f32(), z: metres(eye.z) - 6.0
+        reach: glow.reach, colour: scaled(glow.colour, power), owner: if p.mobj is .Some(id) { id.index } else { BARE }
+    })
+}
+
+/// Finds for each lamp and direction what stops its light.
+priv fn find_stops(mut r: Wide) needs { std.tasks.Tasks } {
+    if !r.lighting.on { return }
+    let stops = std.mem.take(mut r.lighting.stops)
+    let size = (DIRECTIONS + 1) * r.lighting.lamps.len()
+    if stops.len() != size { stops = Vec.filled(size, 0.0f32) }
+    let all: view Lighting = r.lighting
+    if size > 0 {
+        std.tasks.par_for_chunks_mut(mut stops.view_of_mut(), DIRECTIONS + 1) { number, mut row => lamp_stops(all, all.lamps[number], mut row) }
+    }
+    r.lighting.stops = move stops
+    r.lighting.free.clear()
+    for i in 0..r.lighting.lamps.len() {
+        let near: f32 = 0.0001
+        for k in 0..DIRECTIONS { near = std.f32.max(near, r.lighting.stops[i * (DIRECTIONS + 1) + k]) }
+        r.lighting.free.push(1.0 / near)
+    }
+}
+
+priv fn lamp_stops(l: Lighting, lamp: Lamp, mut row: [f32]) {
+    for value in mut row { value = 0.0001 }
+    let reach = lamp.reach
+    for e in l.edges {
+        if e.x1 > lamp.x + reach && e.x2 > lamp.x + reach || e.x1 < lamp.x - reach && e.x2 < lamp.x - reach { continue }
+        if e.y1 > lamp.y + reach && e.y2 > lamp.y + reach || e.y1 < lamp.y - reach && e.y2 < lamp.y - reach { continue }
+        if lamp.z > e.bottom && lamp.z < e.top { continue }
+        add_stop(mut row, e.x1 - lamp.x, e.y1 - lamp.y, e.x2 - lamp.x, e.y2 - lamp.y)
+    }
+    for b in l.bodies {
+        let (dx, dy) = (b.0 - lamp.x, b.1 - lamp.y)
+        let far = std.f32.sqrt(dx * dx + dy * dy)
+        if b.5 == lamp.owner || far > reach || far < b.2 + 6.0 || lamp.z < b.3 || lamp.z > b.4 { continue }
+        // A straight line through its middle.
+        let (sx, sy) = (-dy / far * b.2, dx / far * b.2)
+        add_stop(mut row, dx - sx, dy - sy, dx + sx, dy + sy)
+    }
+    row[DIRECTIONS] = row[0]
+}
+
+/// The direction of a place, from 0 to `DIRECTIONS`. Between two whole ones, one divided by the distance `|x| + |y|` to a
+/// straight line changes evenly, so nothing is lost in between.
+@inline
+priv fn direction(x: f32, y: f32) -> f32 {
+    let p = x / (x.abs() + y.abs())
+    (if y >= 0.0 { 1.0 - p } else { 3.0 + p }) * (DIRECTIONS / 4).to_f32()
+}
+
+priv fn add_stop(mut row: [f32], x1: f32, y1: f32, x2: f32, y2: f32) {
+    if x1.abs() + y1.abs() < 0.01 || x2.abs() + y2.abs() < 0.01 { return }
+    let (nx, ny) = (y2 - y1, x1 - x2)
+    let c = nx * x1 + ny * y1
+    // The lamp is on the line.
+    if c.abs() < 0.001 * (nx.abs() + ny.abs()) { return }
+    let all = DIRECTIONS.to_f32()
+    let (one, other) = (direction(x1, y1), direction(x2, y2))
+    let first = std.num.min(one, other)
+    let last = std.num.max(one, other)
+    // The shorter way around.
+    if last - first > all / 2.0 {
+        let past = first + all
+        first = last
+        last = past
+    }
+    let quarter = (DIRECTIONS / 4).to_f32()
+    let at = (first + 0.999).to_i32()
+    let end = last.to_i32()
+    while at <= end {
+        let k = at.to_u64() % DIRECTIONS
+        let u = k.to_f32() / quarter
+        let x = if u <= 2.0 { 1.0 - u } else { u - 3.0 }
+        let y = if u <= 2.0 { 1.0 - x.abs() } else { x.abs() - 1.0 }
+        let near = (nx * x + ny * y) / c
+        if near > row[k] { row[k] = near }
+        at += 1
+    }
+}
+
+/// How much of a lamp's light gets to a place that is `x`, `y` from it, 0 to 1. `slack` is how far behind what stops it a
+/// place is still lit.
+@inline
+priv fn reaches(l: Lighting, lamp: u64, x: f32, y: f32, slack: f32) -> f32 {
+    let far = x.abs() + y.abs()
+    if far < 2.0 || lamp < l.free.len() && far <= l.free[lamp] { return 1.0 }
+    let at = direction(x, y)
+    let start = lamp * (DIRECTIONS + 1)
+    let all = DIRECTIONS.to_f32()
+    let sum: f32 = 0.0
+    for step in 0u64..3 {
+        let place = at + (step.to_f32() - 1.0) * SPREAD
+        if place < 0.0 { place += all } else if place >= all { place -= all }
+        let k = std.num.min(place.to_i32().to_u64(), DIRECTIONS - 1)
+        let part = place - k.to_f32()
+        let near = l.stops[start + k] + (l.stops[start + k + 1] - l.stops[start + k]) * part
+        sum += std.f32.min(std.f32.max(1.0 - (far - 1.0 / near - slack) * 0.1, 0.0), 1.0)
+    }
+    sum / 3.0
+}
+
+/// The light of a sector at a distance, 0 to 1: as in `light_table`, but without steps.
+@inline
+priv fn even_light(light: f32, distance: f32) -> f32 {
+    let steps = (15.0 - light / 16.0) * 4.0 - std.num.min(1280.0 / (distance + 12.0), 24.0)
+    let bright = 1.0 - std.f32.min(std.f32.max(steps, 0.0), 30.0) / 32.0
+    bright
+}
+
+/// Adds a surface, and tells its number.
+priv fn Wide.add_surface(mut r: Wide, s: Surface) -> u32 {
+    r.lighting.surfaces.push(s)
+    (r.lighting.surfaces.len() - 1).to_u32()
+}
+
+/// The shining colour of a floor or ceiling.
+priv fn Lighting.shine(l: Lighting, flat: play.FlatId) -> [f32; 3] {
+    for (lump, colour) in l.shines { if lump == flat.lump { return colour } }
+    [0.0; 3]
+}
+
+/// Makes the surface of a wall, whose first end is at the left.
+priv fn wall_surface(mut r: Wide, l: play.Level, art: Art, seg: play.Seg, front: Space) -> u32 {
+    let from: view play.Vertex = l.vertices[seg.from.index.to_u64()]
+    let to: view play.Vertex = l.vertices[seg.to.index.to_u64()]
+    let (x1, y1) = (metres(from.x), metres(from.y))
+    let (dx, dy) = (metres(to.x) - x1, metres(to.y) - y1)
+    let long = std.num.max(std.f32.sqrt(dx * dx + dy * dy), 0.01)
+    let (nx, ny) = (dy / long, -dx / long)
+    let lamps: u64 = 0
+    for i in 0..r.lighting.lamps.len() {
+        let lamp = r.lighting.lamps[i]
+        let (x, y) = (lamp.x - x1, lamp.y - y1)
+        let away = x * nx + y * ny
+        let along = (x * dx + y * dy) / long
+        if away > -1.0 && away < lamp.reach && along > -lamp.reach && along < long + lamp.reach { lamps |= 1 << i }
+    }
+    let sky = front.ceiling_flat == art.sky_floor
+    r.add_surface(Surface {
+        nx, ny, lamps
+        // Walls to the north and south are a little darker than those to the east and west, as ever.
+        light: front.light.to_f32() + 14.0 * (nx * nx - ny * ny)
+        floor: metres(front.floor), ceiling: if sky { 1.0e6 } else { metres(front.ceiling) }
+        floor_shine: r.lighting.shine(shown_floor(l, art, front.floor_flat))
+        ceiling_shine: if sky { [0.0; 3] } else { r.lighting.shine(shown_floor(l, art, front.ceiling_flat)) }
+    })
+}
+
+/// Makes the surface of a floor or ceiling.
+priv fn floor_surface(mut r: Wide, l: play.Level, art: Art, eye: Eye, height: i32, flat: play.FlatId, light: i32) -> u32 {
+    let faces: f32 = if height < eye.z { 1.0 } else { -1.0 }
+    let z = metres(height)
+    let lamps: u64 = 0
+    for i in 0..r.lighting.lamps.len() {
+        // A floor has no bounds here, and the weak light of slime is not worth its time on all of it.
+        if r.lighting.lamps[i].slime { continue }
+        let above = (r.lighting.lamps[i].z - z) * faces
+        if above > -2.0 && above < r.lighting.lamps[i].reach { lamps |= 1 << i }
+    }
+    let spots: u64 = 0
+    if faces > 0.0 { for i in 0..r.lighting.spots.len() { if r.lighting.spots[i].floor == height { spots |= 1 << i } } }
+    let shine = r.lighting.shine(shown_floor(l, art, flat))
+    let most = std.num.max(shine[0], std.num.max(shine[1], shine[2]))
+    r.add_surface(Surface { lamps, spots, light: light.to_f32(), floor: z, faces, least: most * SELF })
+}
+
+/// Makes the surface of a figure at a place, or of a see-through wall.
+priv fn figure_surface(mut r: Wide, x: f32, y: f32, light: i32, least: f32, wide: f32) -> u32 {
+    let surface = figure_light(r.lighting, x, y, light, least, wide)
+    r.add_surface(surface)
+}
+
+priv fn figure_light(l: Lighting, x: f32, y: f32, light: i32, least: f32, wide: f32) -> Surface {
+    let lamps: u64 = 0
+    for i in 0..l.lamps.len() {
+        let lamp: view Lamp = l.lamps[i]
+        let (dx, dy) = (lamp.x - x, lamp.y - y)
+        if lamp.slime && dx.abs() + dy.abs() < 1.0 { continue }
+        let reach = lamp.reach + wide
+        if dx * dx + dy * dy < reach * reach { lamps |= 1 << i }
+    }
+    Surface { lamps, light: light.to_f32(), least }
+}
+
+/// Makes the surface of the player's weapon. The light on it is worked out here, with 1 for the shadows, because the walls
+/// around it do not matter: it has the same light everywhere.
+priv fn weapon_surface(mut r: Wide, least: f32) -> u32 {
+    let sum: [f32; 3] = [0.0; 3]
+    for lamp in r.lighting.lamps {
+        let (dx, dy, dz) = (lamp.x - r.x.to_f32(), lamp.y - r.y.to_f32(), lamp.z - r.z.to_f32() + 12.0)
+        let far = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        let part = 1.0 - far * far / (lamp.reach * lamp.reach)
+        if part <= 0.0 { continue }
+        // More from the front than from behind.
+        let front = (dx * r.cosine.to_f32() + dy * r.sine.to_f32()) / (far + 1.0)
+        for i in 0u64..3 { sum[i] += lamp.colour[i] * part * part * (0.42 - 0.2 * front) }
+    }
+    let below = light_at(r.lighting.spill, r.x.to_f32(), r.y.to_f32())
+    let part = at_height(below, r.z.to_f32() - 12.0) * 0.6
+    sum = [sum[0] + below.red * part, sum[1] + below.green * part, sum[2] + below.blue * part]
+    r.add_surface(Surface { least, floor: -1.0e6, floor_shine: sum, faces: 2.0 })
+}
+
+/// Finds how near each floor and ceiling is to a higher or lower one, or to a wall, when a level starts.
+priv fn find_corners(l: play.Level, art: Art) -> Corners {
+    let (left, right, bottom, top) = (1.0e9f32, -1.0e9f32, 1.0e9f32, -1.0e9f32)
+    for v in l.vertices {
+        left = std.num.min(left, metres(v.x))
+        right = std.num.max(right, metres(v.x))
+        bottom = std.num.min(bottom, metres(v.y))
+        top = std.num.max(top, metres(v.y))
+    }
+    if left > right { return Corners {} }
+    left -= CORNER + SQUARE
+    bottom -= CORNER + SQUARE
+    let across = ((right - left + CORNER) / SQUARE).to_i32().to_u64() + 3
+    let up = ((top - bottom + CORNER) / SQUARE).to_i32().to_u64() + 3
+    if across * up > MOST_SQUARES { return Corners {} }
+    let c = Corners { left, bottom, across, up, floors: Vec.filled(across * up, 0u8), ceilings: Vec.filled(across * up, 0u8) }
+    for line in l.lines {
+        let from: view play.Vertex = l.vertices[line.from.index.to_u64()]
+        let to: view play.Vertex = l.vertices[line.to.index.to_u64()]
+        let ends = (metres(from.x), metres(from.y), metres(to.x), metres(to.y))
+        let front: view play.Sector = l.sectors[line.front_sector.index.to_u64()]
+        let .Some(id) = line.back_sector else {
+            darken_corner(mut c, ends, 1.0, 1.0, if front.ceiling_flat == art.sky_floor { 0.0 } else { 1.0 })
+            continue
+        }
+        let back: view play.Sector = l.sectors[id.index.to_u64()]
+        let step = metres(back.floor.wrapping_sub(front.floor))
+        let drop = if front.ceiling_flat == art.sky_floor && back.ceiling_flat == art.sky_floor { 0.0 } else { metres(front.ceiling.wrapping_sub(back.ceiling)) }
+        darken_corner(mut c, ends, 1.0, std.num.clamp(step / 32.0, 0.0, 1.0), std.num.clamp(drop / 32.0, 0.0, 1.0))
+        darken_corner(mut c, ends, -1.0, std.num.clamp(-step / 32.0, 0.0, 1.0), std.num.clamp(-drop / 32.0, 0.0, 1.0))
+    }
+    c
+}
+
+/// Darkens the squares beside one side of a line: the right one for 1.
+priv fn darken_corner(mut c: Corners, ends: (f32, f32, f32, f32), side: f32, floor: f32, ceiling: f32) {
+    if floor <= 0.0 && ceiling <= 0.0 { return }
+    let (x1, y1, x2, y2) = ends
+    let (dx, dy) = (x2 - x1, y2 - y1)
+    let long = std.f32.sqrt(dx * dx + dy * dy)
+    if long < 0.01 { return }
+    let first_row = ((std.num.min(y1, y2) - CORNER - c.bottom) / SQUARE).to_i32().to_u64()
+    let end_row = ((std.num.max(y1, y2) + CORNER - c.bottom) / SQUARE).to_i32().to_u64() + 1
+    let first = ((std.num.min(x1, x2) - CORNER - c.left) / SQUARE).to_i32().to_u64()
+    let end = ((std.num.max(x1, x2) + CORNER - c.left) / SQUARE).to_i32().to_u64() + 1
+    for row in first_row..std.num.min(end_row + 1, c.up) {
+        for column in first..std.num.min(end + 1, c.across) {
+            let x = c.left + column.to_f32() * SQUARE - x1
+            let y = c.bottom + row.to_f32() * SQUARE - y1
+            let away = (x * dy - y * dx) / long * side
+            // A square on the line itself counts for both sides.
+            if away < -SQUARE * 0.75 || away > CORNER { continue }
+            let along = (x * dx + y * dy) / long
+            let past = std.num.max(std.num.max(-along, along - long), 0.0)
+            let far = std.f32.sqrt(std.num.max(away, 0.0) * std.num.max(away, 0.0) + past * past)
+            if far >= CORNER { continue }
+            let part = 1.0 - far / CORNER
+            let dark = part * part * 255.0
+            let at = row * c.across + column
+            c.floors[at] = std.num.max(c.floors[at], (dark * floor).to_u8())
+            c.ceilings[at] = std.num.max(c.ceilings[at], (dark * ceiling).to_u8())
+        }
+    }
+}
+
+/// How dark a place is, 0 to 1.
+@inline
+priv fn Corners.dark(c: Corners, squares: Vec<u8>, x: f32, y: f32) -> f32 {
+    let across = (x - c.left) / SQUARE
+    let up = (y - c.bottom) / SQUARE
+    if across < 0.0 || up < 0.0 { return 0.0 }
+    let column = across.to_i32().to_u64()
+    let row = up.to_i32().to_u64()
+    if column + 1 >= c.across || row + 1 >= c.up { return 0.0 }
+    let (px, py) = (across - column.to_f32(), up - row.to_f32())
+    let at = row * c.across + column
+    let low = squares[at].to_f32() + (squares[at + 1].to_f32() - squares[at].to_f32()) * px
+    let above = at + c.across
+    let high = squares[above].to_f32() + (squares[above + 1].to_f32() - squares[above].to_f32()) * px
+    (low + (high - low) * py) / 255.0
+}
+
+/// Finds where the light of shining floors gets, when a level starts. It goes from square to square and gets weaker, and walls
+/// stop it, so it also comes a little around corners.
+priv fn find_spill(l: play.Level, lighting: Lighting) -> Spill {
+    let (left, right, bottom, top) = (1.0e9f32, -1.0e9f32, 1.0e9f32, -1.0e9f32)
+    let shining: Vec<[f32; 3]> = [spilled(lighting.shine(s.floor_flat)) for s in l.sectors]
+    for line in l.lines {
+        let near = shines(shining[line.front_sector.index.to_u64()])
+        if line.back_sector is .Some(back) && shines(shining[back.index.to_u64()]) { near = true }
+        if !near { continue }
+        for id in [line.from, line.to] {
+            let v: view play.Vertex = l.vertices[id.index.to_u64()]
+            left = std.num.min(left, metres(v.x))
+            right = std.num.max(right, metres(v.x))
+            bottom = std.num.min(bottom, metres(v.y))
+            top = std.num.max(top, metres(v.y))
+        }
+    }
+    if left > right { return Spill {} }
+    left -= SPILL
+    bottom -= SPILL
+    let across = ((right + SPILL - left) / PATCH).to_i32().to_u64() + 2
+    let up = ((top + SPILL - bottom) / PATCH).to_i32().to_u64() + 2
+    if across * up > MOST_PATCHES { return Spill {} }
+    let s = Spill { left, bottom, across, up, light: Vec.filled(across * up, [0.0f32; 4]) }
+
+    // What each square gives itself.
+    let own: Vec<[f32; 4]> = Vec.filled(across * up, [0.0f32; 4])
+    for row in 0..up {
+        for column in 0..across {
+            let x = left + column.to_f32() * PATCH
+            let y = bottom + row.to_f32() * PATCH
+            if x.abs() > 32000.0 || y.abs() > 32000.0 { continue }
+            let sector = play.sector_at(l, (x * 65536.0).to_i32(), (y * 65536.0).to_i32()).index.to_u64()
+            let c = shining[sector]
+            own[row * across + column] = [c[0], c[1], c[2], (c[0] + c[1] + c[2]) * metres(l.sectors[sector].floor)]
+        }
+    }
+    // Bit 1 where a wall is between a square and the next one to the right, and 2 to the next one above.
+    let walls: Vec<u8> = Vec.filled(across * up, 0u8)
+    for line in l.lines {
+        if line.back_sector is .Some(id) {
+            let front: view play.Sector = l.sectors[line.front_sector.index.to_u64()]
+            let back: view play.Sector = l.sectors[id.index.to_u64()]
+            if std.num.min(front.ceiling, back.ceiling) > std.num.max(front.floor, back.floor) { continue }
+        }
+        let from: view play.Vertex = l.vertices[line.from.index.to_u64()]
+        let to: view play.Vertex = l.vertices[line.to.index.to_u64()]
+        let (x1, y1) = ((metres(from.x) - left) / PATCH, (metres(from.y) - bottom) / PATCH)
+        let (x2, y2) = ((metres(to.x) - left) / PATCH, (metres(to.y) - bottom) / PATCH)
+        block_way(mut walls, across, up, x1, y1, x2, y2, false)
+        block_way(mut walls, across, up, y1, x1, y2, x2, true)
+    }
+
+    for sweep in 0..SWEEPS {
+        // From each corner in turn, so that light gets far in one go.
+        for i in 0..up {
+            let row = if sweep & 1 == 0 { i } else { up - 1 - i }
+            for k in 0..across {
+                let column = if sweep & 2 == 0 { k } else { across - 1 - k }
+                let at = row * across + column
+                let sum: [f32; 4] = [0.0; 4]
+                if column > 0 && walls[at - 1] & 1 == 0 { add_light(mut sum, s.light[at - 1]) }
+                if column + 1 < across && walls[at] & 1 == 0 { add_light(mut sum, s.light[at + 1]) }
+                if row > 0 && walls[at - across] & 2 == 0 { add_light(mut sum, s.light[at - across]) }
+                if row + 1 < up && walls[at] & 2 == 0 { add_light(mut sum, s.light[at + across]) }
+                let given = own[at]
+                for c in 0u64..4 { s.light[at][c] = given[c] * (1.0 - PASSED_ON) + sum[c] * 0.25 * PASSED_ON }
+            }
+        }
+    }
+    s.some = Vec.filled(across * up, false)
+    for row in 0..up - 1 {
+        for column in 0..across - 1 {
+            let at = row * across + column
+            for near in [at, at + 1, at + across, at + across + 1] { if shines([s.light[near][0], s.light[near][1], s.light[near][2] - 0.006]) { s.some[at] = true } }
+        }
+    }
+    s
+}
+
+/// What a shining floor of this colour gives to what is around it: slime and lava much, water and blood little.
+priv fn spilled(colour: [f32; 3]) -> [f32; 3] {
+    let pale = std.num.min(colour[0], std.num.min(colour[1], colour[2])) * PALE
+    scaled([colour[0] - pale, colour[1] - pale, colour[2] - pale], SPILL_POWER * std.num.max(colour[0], std.num.max(colour[1], colour[2])))
+}
+
+@inline
+priv fn shines(colour: [f32; 3]) -> bool { colour[0] + colour[1] + colour[2] > 0.0 }
+
+@inline
+priv fn add_light(mut sum: [f32; 4], more: [f32; 4]) { for c in 0u64..4 { sum[c] += more[c] } }
+
+/// Marks the squares whose way to the next one in the first direction a line crosses. With `upright` the first is up.
+priv fn block_way(mut walls: Vec<u8>, across: u64, up: u64, x1: f32, y1: f32, x2: f32, y2: f32, upright: bool) {
+    if y1 == y2 { return }
+    let (along, rows) = if upright { (up, across) } else { (across, up) }
+    let row = std.num.max(std.num.min(y1, y2), 0.0)
+    let last = std.num.min(std.num.max(y1, y2), rows.to_f32() - 1.0)
+    let at = row.to_i32()
+    if at.to_f32() < row { at += 1 }
+    while at.to_f32() <= last {
+        let x = x1 + (x2 - x1) * (at.to_f32() - y1) / (y2 - y1)
+        if x >= 0.0 && x < along.to_f32() - 1.0 {
+            let k = x.to_i32().to_u64()
+            if upright { walls[k * across + at.to_u64()] |= 2 } else { walls[at.to_u64() * across + k] |= 1 }
+        }
+        at += 1
+    }
+}
+
+/// The light from shining floors at a place.
+@inline
+priv fn light_at(s: Spill, x: f32, y: f32) -> Below {
+    let across = (x - s.left) / PATCH
+    let up = (y - s.bottom) / PATCH
+    if s.across == 0 || across < 0.0 || up < 0.0 { return Below {} }
+    let column = across.to_i32().to_u64()
+    let row = up.to_i32().to_u64()
+    if column + 1 >= s.across || row + 1 >= s.up { return Below {} }
+    let at = row * s.across + column
+    if !s.some[at] { return Below {} }
+    let (px, py) = (across - column.to_f32(), up - row.to_f32())
+    let (a, b, c, d) = ((1.0 - px) * (1.0 - py), px * (1.0 - py), (1.0 - px) * py, px * py)
+    let (one, two, three, four): ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) = (s.light[at], s.light[at + 1], s.light[at + s.across], s.light[at + s.across + 1])
+    let red = one[0] * a + two[0] * b + three[0] * c + four[0] * d
+    let green = one[1] * a + two[1] * b + three[1] * c + four[1] * d
+    let blue = one[2] * a + two[2] * b + three[2] * c + four[2] * d
+    let sum = red + green + blue
+    if sum < 0.004 { return Below {} }
+    Below { red, green, blue, z: (one[3] * a + two[3] * b + three[3] * c + four[3] * d) / sum }
+}
+
+/// How much of the light from below gets to a height.
+@inline
+priv fn at_height(below: Below, z: f32) -> f32 {
+    let up = (z - below.z) / SPILL_HEIGHT
+    1.0 / (1.0 + up * up)
+}
+
+/// Light as the painters use it, in 1/65536 of a colour's own brightness.
+@derive(Copy)
+priv struct Shade {
+    priv red: i32 = 65536
+    priv green: i32 = 65536
+    priv blue: i32 = 65536
+}
+
+@inline
+priv fn mixed(red: f32, green: f32, blue: f32) -> Shade {
+    Shade { red: (soft(red) * 65536.0).to_i32(), green: (soft(green) * 65536.0).to_i32(), blue: (soft(blue) * 65536.0).to_i32() }
+}
+
+/// Light above a colour's own brightness counts less and less, up to five thirds of it, so that it never looks burnt.
+@inline
+priv fn soft(light: f32) -> f32 { if light <= 0.9 { light } else { 0.9 + (light - 0.9) / (1.0 + (light - 0.9) * 1.3) } }
+
+/// A colour in this light.
+@inline(always)
+@overflow(wrap)
+priv fn lit(colour: u32, red: i32, green: i32, blue: i32) -> u32 {
+    let r = (colour >> 16 & 255) * (red >> 8).to_u32() >> 8
+    let g = (colour >> 8 & 255) * (green >> 8).to_u32() >> 8
+    let b = (colour & 255) * (blue >> 8).to_u32() >> 8
+    // What is too bright for one of the three turns to white.
+    let more = std.num.max(std.num.max(r, std.num.max(g, b)), 255) - 255 >> 1
+    std.num.min(r + more, 255) << 16 | std.num.min(g + more, 255) << 8 | std.num.min(b + more, 255)
+}
+
+/// The same for light without a colour, up to a colour's own brightness.
+@inline(always)
+@overflow(wrap)
+priv fn grey_lit(colour: u32, light: i32) -> u32 {
+    let part = (light >> 8).to_u32()
+    (colour & 0xff00ff) * part >> 8 & 0xff00ff | (colour & 0xff00) * part >> 8 & 0xff00
+}
+
+/// Eight numbers that go up evenly.
+@inline(always)
+@overflow(wrap)
+priv fn ramp(start: i32, more: i32) -> simd<u32, 8> {
+    let (a, m) = (start.to_u32(), more.to_u32())
+    std.simd.u32x8.wrapping_add(std.simd.u32x8.splat(a), std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) * std.simd.u32x8.splat(m))
+}
+
+/// Which of the three does for pixels between two places: 0, 1 or 2 from the simplest one on.
+@inline
+priv fn way_to_mix(one: Shade, other: Shade) -> u64 {
+    let most = std.num.max(std.num.max(one.red, std.num.max(one.green, one.blue)), std.num.max(other.red, std.num.max(other.green, other.blue)))
+    if most > 65536 { return 2 }
+    if one.red == one.green && one.green == one.blue && other.red == other.green && other.green == other.blue { 0 } else { 1 }
+}
+
+/// Rows, or pixels of a row, between two places where the light is worked out. A whole number of them fills a band.
+priv fn light_step(rows: u64) -> i32 { if rows >= 1300 { 16 } else if rows >= 1000 { 12 } else if rows >= 600 { 8 } else if rows >= 300 { 4 } else { 2 } }
+
+/// Finds the rays for a strip, and gives how many there are.
+priv fn Wide.rays(r: Wide, s: Surface, at: Lit, column: u32, mut rays: [Ray; 12]) -> u64 {
+    if s.lamps == 0 { return 0 }
+    let l: view Lighting = r.lighting
+    let ahead = 1.0 / at.near
+    let aside = ((column.to_f64() + 0.5 - r.centre_x) / r.focal_x).to_f32() * ahead
+    let (cosine, sine) = (r.cosine.to_f32(), r.sine.to_f32())
+    let x = r.x.to_f32() + ahead * cosine + aside * sine
+    let y = r.y.to_f32() + ahead * sine - aside * cosine
+    let wall = s.nx != 0.0 || s.ny != 0.0
+    let count: u64 = 0
+    let left = s.lamps
+    while left != 0 && count < MOST_RAYS {
+        let i = left.trailing_zeros()
+        left &= left - 1
+        let lamp: view Lamp = l.lamps[i]
+        let (dx, dy) = (x - lamp.x, y - lamp.y)
+        let across = dx * dx + dy * dy
+        if across >= lamp.reach * lamp.reach { continue }
+        let front: f32 = -1.0
+        let slack: f32 = 10.0
+        let power: f32 = 1.0
+        if wall {
+            front = std.num.max(-(dx * s.nx + dy * s.ny), 0.0)
+            // Along a wall, the next direction meets it much farther away.
+            let far = std.f32.sqrt(across)
+            slack = 4.0 + 0.05 * far * std.num.min(far / std.num.max(front, 1.0), 12.0)
+        } else {
+            // A figure shows the side that is towards the eye.
+            let far = std.f32.sqrt(across) + 1.0
+            power = 0.62 - 0.38 * (-dx * cosine - dy * sine) / far
+        }
+        power *= reaches(l, i, dx, dy, slack)
+        if power < 0.01 { continue }
+        rays[count] = Ray {
+            red: lamp.colour[0] * power, green: lamp.colour[1] * power, blue: lamp.colour[2] * power
+            across, z: lamp.z, shrink: 1.0 / (lamp.reach * lamp.reach), front
+        }
+        count += 1
+    }
+    count
+}
+
+/// Works out what the painters share: the rays of each strip, which reaches over many bands, and the colours of the floors.
+priv fn prepare_light(mut r: Wide, art: Art) needs { std.tasks.Tasks } {
+    if !r.lighting.on { return }
+    let all: view Wide = r
+    let numbers: Vec<u64> = [i for i in 0..(r.lighting.strips.len() + PACK - 1) / PACK]
+    let packs = std.tasks.par_map_dynamic(numbers, 4) { i => pack_of(all, i * PACK) }
+    r.lighting.packs = move packs
+    let places = std.mem.take(mut r.lighting.flat_places)
+    let flats = std.mem.take(mut r.lighting.flats)
+    if places.len() != art.wad.lumps.len() { places = Vec.filled(art.wad.lumps.len(), BARE) } else { for place in mut places { place = BARE } }
+    flats.clear()
+    for run in r.runs {
+        let lump = run.lump.to_u64()
+        if places[lump] != BARE { continue }
+        places[lump] = flats.len().to_u32()
+        let texels = lump_bytes(art, lump)
+        let flat: [u32; 4096] = [0; 4096]
+        for i in 0u64..4096 { flat[i] = r.colours[byte_or_0(texels, i).to_u64()] }
+        flats.push(flat)
+    }
+    r.lighting.flat_places = move places
+    r.lighting.flats = move flats
+}
+
+priv fn pack_of(r: Wide, first: u64) -> Pack {
+    let l: view Lighting = r.lighting
+    // Lists that grow would make the processors wait for each other's memory.
+    let out = Pack { starts: Vec.with_capacity(PACK + 1), rays: Vec.with_capacity(PACK * 4), below: Vec.with_capacity(PACK) }
+    let rays: [Ray; 12] = [Ray {}; 12]
+    out.starts.push(0)
+    for i in first..std.num.min(first + PACK, l.strips.len()) {
+        let how = l.strips[i]
+        if how.surface == BARE { out.below.push(Below {}) } else {
+            let surface: view Surface = l.surfaces[how.surface.to_u64()]
+            let count = r.rays(surface, how, r.strips[i].x, mut rays)
+            for k in 0..count { out.rays.push(rays[k]) }
+            out.below.push(r.below(surface, how, r.strips[i].x))
+        }
+        out.starts.push(out.rays.len().to_u32())
+    }
+    out
+}
+
+/// The light from shining floors where a strip stands.
+@inline
+priv fn Wide.below(r: Wide, s: Surface, at: Lit, column: u32) -> Below {
+    if r.lighting.spill.across == 0 || at.near <= 0.0 || s.faces == 2.0 { return Below {} }
+    let ahead = 1.0 / at.near
+    let aside = ((column.to_f64() + 0.5 - r.centre_x) / r.focal_x).to_f32() * ahead
+    let (cosine, sine) = (r.cosine.to_f32(), r.sine.to_f32())
+    // A little before a wall, or it would get light from behind it.
+    light_at(r.lighting.spill, r.x.to_f32() + ahead * cosine + aside * sine + s.nx * PATCH, r.y.to_f32() + ahead * sine - aside * cosine + s.ny * PATCH)
+}
+
+/// The light of a strip at a height.
+@inline
+priv fn strip_shade(s: Surface, light: f32, rays: [Ray; 12], count: u64, below: Below, z: f32) -> Shade {
+    let base = std.num.max(light, s.least)
+    // The player's weapon.
+    if s.faces == 2.0 { return mixed(base + s.floor_shine[0], base + s.floor_shine[1], base + s.floor_shine[2]) }
+    let (low, high) = (z - s.floor, s.ceiling - z)
+    let (red, green, blue) = (0.0f32, 0.0f32, 0.0f32)
+    if low < SHINE_ROWS {
+        if low < 28.0 {
+            let part = 1.0 - std.f32.max(low, 0.0) / 28.0
+            base *= 1.0 - 0.38 * part * part
+        }
+        if s.floor_shine[0] + s.floor_shine[1] > 0.0 {
+            let part = 1.0 - std.f32.max(low, 0.0) / SHINE_ROWS
+            red += s.floor_shine[0] * part * part
+            green += s.floor_shine[1] * part * part
+            blue += s.floor_shine[2] * part * part
+        }
+    }
+    if high < SHINE_ROWS {
+        if high < 28.0 {
+            let part = 1.0 - std.f32.max(high, 0.0) / 28.0
+            base *= 1.0 - 0.32 * part * part
+        }
+        if s.ceiling_shine[0] + s.ceiling_shine[1] > 0.0 {
+            let part = 1.0 - std.f32.max(high, 0.0) / SHINE_ROWS
+            red += s.ceiling_shine[0] * part * part
+            green += s.ceiling_shine[1] * part * part
+            blue += s.ceiling_shine[2] * part * part
+        }
+    }
+    if below.z != 0.0 || below.red > 0.0 {
+        let part = at_height(below, z)
+        red += below.red * part
+        green += below.green * part
+        blue += below.blue * part
+    }
+    for i in 0..count {
+        let ray: view Ray = rays[i]
+        let up = z - ray.z
+        let far = ray.across + up * up
+        let part = 1.0 - far * ray.shrink
+        if part <= 0.0 { continue }
+        let power = part * part
+        if ray.front >= 0.0 { power *= 0.25 + 0.75 * ray.front / std.f32.sqrt(far + 1.0) }
+        red += ray.red * power
+        green += ray.green * power
+        blue += ray.blue * power
+    }
+    mixed(base + red, base + green, base + blue)
+}
+
+/// Paints a strip without light, or as it is with `bare`.
+@overflow(wrap)
+priv fn paint_plain(r: Wide, art: Art, mut out: [u32], s: WideStrip, from: i32, to: i32, top: i32, bare: bool) {
+    let width = r.stride
+    let texels = art.column(play.TextureId { index: s.source }, s.at.to_u64())
+    let place = s.place + from.to_u32() * s.step
+    let at = (from - top).to_u64() * width + s.x.to_u64()
+    let rows = art.textures[s.source.to_u64()].rows().to_u32()
+    let first = if bare { s.colours.to_u64() } else { 0 }
+    let colours = r.colours[first..first + 256]
+    if rows & (rows - 1) == 0 {
+        let mask = rows - 1
+        for _ in from..to {
+            out[at] = colours[byte_or_0(texels, (place >> 16 & mask).to_u64()).to_u64()]
+            place += s.step
+            at += width
+        }
+        return
+    }
+    // Counts on from the first texel, because a remainder for every pixel takes long.
+    let size = rows << 16
+    let texel = (place >> 16) % rows << 16 | place & 0xffff
+    let more = s.step % size
+    for _ in from..to {
+        out[at] = colours[byte_or_0(texels, (texel >> 16).to_u64()).to_u64()]
+        texel += more
+        if texel >= size { texel -= size }
+        at += width
+    }
+}
+
+/// Works out the light of a strip between the places of a band, for `light_beside`. The light changes evenly from one to
+/// the next, and the strip's own first and last row count instead of those beyond it.
+@overflow(wrap)
+priv fn strip_light(r: Wide, s: Surface, how: Lit, rays: [Ray], below: Below, from: i32, to: i32, top: i32, step: i32, mut light: [i32], lane: u64) {
+    let row_size = 1.0 / (how.near * r.focal_y.to_f32())
+    let height = r.z.to_f32() + (r.centre_y.to_f32() - 0.5) * row_size
+    let part = (from - top) / step
+    let last = (to - 1 - top) / step
+    // Four places at a time make three parts, with the last place the first of the next ones.
+    while part <= last {
+        let rows: [i32; 4] = [0; 4]
+        for k in 0u64..4 { rows[k] = std.num.clamp(top + (part + k.to_i32()) * step, from, to) }
+        let y = std.simd.f32x4.from_array([rows[0].to_f32(), rows[1].to_f32(), rows[2].to_f32(), rows[3].to_f32()])
+        let shades = strip_shades(s, how.light, rays, below, std.simd.f32x4.splat(height) - y * std.simd.f32x4.splat(row_size))
+        let all = [std.simd.f32x4.to_array(softened(shades.red)), std.simd.f32x4.to_array(softened(shades.green)), std.simd.f32x4.to_array(softened(shades.blue))]
+        for k in 0u64..3 {
+            if part > last { break }
+            let long = rows[k + 1] - rows[k]
+            if long > 0 {
+                let share = 1.0 / long.to_f32()
+                let before = rows[k] - (top + part * step)
+                let at = part.to_u64() * 48 + lane
+                for c in 0u64..3 {
+                    let more = ((all[c][k + 1] - all[c][k]) * share).to_i32()
+                    light[at + c * 16] = all[c][k].to_i32() - more * before
+                    light[at + c * 16 + 8] = more
+                }
+            }
+            part += 1
+        }
+    }
+}
+
+/// Lights the pixels of up to eight strips beside each other.
+@overflow(wrap)
+priv fn light_beside(mut out: [u32], b: Beside, light: [i32], width: u64, top: i32, step: i32) {
+    if b.count == 8 && b.first < b.end {
+        let low = std.simd.u32x8.splat(255)
+        let y = b.first
+        while y < b.end {
+            let part = (y - top) / step
+            let start = top + part * step
+            let next = std.num.min(start + step, b.end)
+            let at = part.to_u64() * 48
+            let (red_more, green_more, blue_more) = (eight(light, at + 8), eight(light, at + 24), eight(light, at + 40))
+            let past = std.simd.u32x8.splat((y - start).to_u32())
+            let red = std.simd.u32x8.wrapping_add(eight(light, at), red_more * past)
+            let green = std.simd.u32x8.wrapping_add(eight(light, at + 16), green_more * past)
+            let blue = std.simd.u32x8.wrapping_add(eight(light, at + 32), blue_more * past)
+            let place = (y - top).to_u64() * width + b.x
+            for _ in y..next {
+                let colour = std.simd.u32x8.load_slice(out, place)
+                std.simd.u32x8.store_slice(lit_8(colour, red, green, blue, low), mut out, place)
+                red = std.simd.u32x8.wrapping_add(red, red_more)
+                green = std.simd.u32x8.wrapping_add(green, green_more)
+                blue = std.simd.u32x8.wrapping_add(blue, blue_more)
+                place += width
+            }
+            y = next
+        }
+        for lane in 0u64..8 {
+            light_strip(mut out, b, light, width, top, step, lane, b.from[lane], b.first)
+            light_strip(mut out, b, light, width, top, step, lane, b.end, b.to[lane])
+        }
+        return
+    }
+    for lane in 0..b.count { light_strip(mut out, b, light, width, top, step, lane, b.from[lane], b.to[lane]) }
+}
+
+@inline(always)
+priv fn eight(light: [i32], at: u64) -> simd<u32, 8> {
+    let v = light[at..at + 8]
+    std.simd.u32x8.from_array([v[0].to_u32(), v[1].to_u32(), v[2].to_u32(), v[3].to_u32(), v[4].to_u32(), v[5].to_u32(), v[6].to_u32(), v[7].to_u32()])
+}
+
+/// Lights some rows of one strip.
+@overflow(wrap)
+priv fn light_strip(mut out: [u32], b: Beside, light: [i32], width: u64, top: i32, step: i32, lane: u64, from: i32, to: i32) {
+    let y = from
+    while y < to {
+        let part = (y - top) / step
+        let start = top + part * step
+        let next = std.num.min(start + step, to)
+        let at = part.to_u64() * 48 + lane
+        let past = y - start
+        let (red, green, blue) = (light[at] + light[at + 8] * past, light[at + 16] + light[at + 24] * past, light[at + 32] + light[at + 40] * past)
+        let place = (y - top).to_u64() * width + b.x + lane
+        for _ in y..next {
+            out[place] = lit(out[place], red, green, blue)
+            red += light[at + 8]
+            green += light[at + 24]
+            blue += light[at + 40]
+            place += width
+        }
+        y = next
+    }
+}
+
+/// Red, green and blue of four places.
+@derive(Copy)
+priv struct Shades {
+    priv red: simd<f32, 4>
+    priv green: simd<f32, 4>
+    priv blue: simd<f32, 4>
+}
+
+/// The same as `strip_shade` at four heights, without `mixed`.
+@inline
+priv fn strip_shades(s: Surface, light: f32, rays: [Ray], below: Below, z: simd<f32, 4>) -> Shades {
+    let (none, all) = (std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(1.0))
+    let base = std.simd.f32x4.splat(std.num.max(light, s.least))
+    let low = std.simd.f32x4.max(z - std.simd.f32x4.splat(s.floor), none)
+    let high = std.simd.f32x4.max(std.simd.f32x4.splat(s.ceiling) - z, none)
+    let near_floor = std.simd.f32x4.max(all - low * std.simd.f32x4.splat(1.0 / 28.0), none)
+    let near_ceiling = std.simd.f32x4.max(all - high * std.simd.f32x4.splat(1.0 / 28.0), none)
+    base = base * (all - std.simd.f32x4.splat(0.38) * near_floor * near_floor) * (all - std.simd.f32x4.splat(0.32) * near_ceiling * near_ceiling)
+    let (red, green, blue) = (base, base, base)
+    if s.floor_shine[0] + s.floor_shine[1] > 0.0 {
+        let part = std.simd.f32x4.max(all - low * std.simd.f32x4.splat(1.0 / SHINE_ROWS), none)
+        part = part * part
+        red = red + std.simd.f32x4.splat(s.floor_shine[0]) * part
+        green = green + std.simd.f32x4.splat(s.floor_shine[1]) * part
+        blue = blue + std.simd.f32x4.splat(s.floor_shine[2]) * part
+    }
+    if s.ceiling_shine[0] + s.ceiling_shine[1] > 0.0 {
+        let part = std.simd.f32x4.max(all - high * std.simd.f32x4.splat(1.0 / SHINE_ROWS), none)
+        part = part * part
+        red = red + std.simd.f32x4.splat(s.ceiling_shine[0]) * part
+        green = green + std.simd.f32x4.splat(s.ceiling_shine[1]) * part
+        blue = blue + std.simd.f32x4.splat(s.ceiling_shine[2]) * part
+    }
+    if below.z != 0.0 || below.red > 0.0 {
+        let up = (z - std.simd.f32x4.splat(below.z)) * std.simd.f32x4.splat(1.0 / SPILL_HEIGHT)
+        let part = all / (all + up * up)
+        red = red + std.simd.f32x4.splat(below.red) * part
+        green = green + std.simd.f32x4.splat(below.green) * part
+        blue = blue + std.simd.f32x4.splat(below.blue) * part
+    }
+    for i in 0..rays.len() {
+        let ray: view Ray = rays[i]
+        let up = z - std.simd.f32x4.splat(ray.z)
+        let far = std.simd.f32x4.splat(ray.across) + up * up
+        let part = std.simd.f32x4.max(all - far * std.simd.f32x4.splat(ray.shrink), none)
+        let power = part * part
+        if ray.front >= 0.0 { power = power * (std.simd.f32x4.splat(0.25) + std.simd.f32x4.splat(0.75 * ray.front) / std.simd.f32x4.sqrt(far + all)) }
+        red = red + std.simd.f32x4.splat(ray.red) * power
+        green = green + std.simd.f32x4.splat(ray.green) * power
+        blue = blue + std.simd.f32x4.splat(ray.blue) * power
+    }
+    Shades { red, green, blue }
+}
+
+/// `soft` for four, in 1/65536.
+@inline
+priv fn softened(light: simd<f32, 4>) -> simd<f32, 4> {
+    let knee = std.simd.f32x4.splat(0.9)
+    let over = std.simd.f32x4.max(light - knee, std.simd.f32x4.splat(0.0))
+    (std.simd.f32x4.min(light, knee) + over / (std.simd.f32x4.splat(1.0) + over * std.simd.f32x4.splat(1.3))) * std.simd.f32x4.splat(65536.0)
+}
+
+/// Strips beside each other, whose pixels have their full colours and wait for the light.
+@derive(Copy)
+priv struct Beside {
+    priv x: u64 = 0
+    priv count: u64 = 0
+    /// The rows that each of them has, and those that all of them have.
+    priv from: [i32; 8] = [0; 8]
+    priv to: [i32; 8] = [0; 8]
+    priv first: i32 = 0
+    priv end: i32 = 0
+}
+
+/// How many `Beside` wait at once: those of the walls over and under an opening, and one more.
+priv const WAITING: u64 = 3
+
+/// The most parts of a band between places where the light is worked out, with the smallest `light_step`.
+priv const MOST_PARTS: u64 = 24
+
+/// The same as `paint_band`, in modern light.
+@overflow(wrap)
+priv fn paint_lit(r: Wide, art: Art, mut out: [u32], top: i32) {
+    let width = r.stride
+    let end = top + (out.len() / width).to_i32()
+    let step = light_step(r.height)
+    let l: view Lighting = r.lighting
+    let band = top.to_u64() / r.band
+    let covered = covered_in(r, top, end)
+    let waiting: [Beside; 3] = [Beside {}; 3]
+    // For each of them, each part of the band and each colour: the light of eight strips at its first row, and what each row adds.
+    let light: Vec<i32> = Vec.filled(WAITING * MOST_PARTS * 48, 0i32)
+    let oldest: u64 = 0
+    for number in in_band(r.strip_bands, band) {
+        let i = number.to_u64()
+        let s: view WideStrip = r.strips[i]
+        let (from, to) = shown_rows(covered, s.x.to_u64(), std.num.max(s.top, top), std.num.min(s.end, end), top, step)
+        if from == to { continue }
+        let how = l.strips[i]
+        paint_plain(r, art, mut out, s, from, to, top, how.surface == BARE)
+        if how.surface == BARE { continue }
+
+        let x = s.x.to_u64()
+        let place = WAITING
+        for k in 0..WAITING {
+            let b: view Beside = waiting[k]
+            if b.count > 0 && b.x + b.count == x && from < b.end && to > b.first { place = k }
+        }
+        if place == WAITING {
+            for k in 0..WAITING { if waiting[k].count == 0 { place = k } }
+            if place == WAITING {
+                place = oldest
+                oldest = (oldest + 1) % WAITING
+                light_beside(mut out, waiting[place], light[place * MOST_PARTS * 48..(place + 1) * MOST_PARTS * 48], width, top, step)
+            }
+            waiting[place] = Beside { x, first: from, end: to }
+        }
+        let lane = waiting[place].count
+        let pack: view Pack = l.packs[i / PACK]
+        let at = i % PACK
+        strip_light(
+            r, l.surfaces[how.surface.to_u64()], how, pack.rays[pack.starts[at].to_u64()..pack.starts[at + 1].to_u64()], pack.below[at]
+            from, to, top, step, mut light[place * MOST_PARTS * 48..(place + 1) * MOST_PARTS * 48], lane
+        )
+        waiting[place].from[lane] = from
+        waiting[place].to[lane] = to
+        waiting[place].first = std.num.max(waiting[place].first, from)
+        waiting[place].end = std.num.min(waiting[place].end, to)
+        waiting[place].count = lane + 1
+        if lane == 7 {
+            light_beside(mut out, waiting[place], light[place * MOST_PARTS * 48..(place + 1) * MOST_PARTS * 48], width, top, step)
+            waiting[place].count = 0
+        }
+    }
+    for place in 0..WAITING {
+        if waiting[place].count > 0 { light_beside(mut out, waiting[place], light[place * MOST_PARTS * 48..(place + 1) * MOST_PARTS * 48], width, top, step) }
+    }
+    let room = r.width / 2 + 16
+    let scratch = Scratch { places: Vec.filled(room, 0i32), red: Vec.filled(room, 0i32), green: Vec.filled(room, 0i32), blue: Vec.filled(room, 0i32), shown: Vec.filled(room, false) }
+    for i in in_band(r.run_bands, band) { paint_lit_run(r, covered, mut out, top, i.to_u64(), step, mut scratch) }
+    for i in 0..r.slabs.len() {
+        let slab: view Slab = r.slabs[i]
+        let (from, to) = (slab.starts[band].to_u64(), slab.starts[band + 1].to_u64())
+        if from == to { continue }
+        paint_lit_posts(r, art, mut out, top, step, slab.posts.strips[from..to], slab.posts.lit[from..to], covered.shows[covered.starts[i]..covered.starts[i + 1]], slab.texels)
+    }
+    paint_lit_posts(r, art, mut out, top, step, r.posts.strips, r.posts.lit, covered.shows[covered.starts[r.slabs.len()]..covered.shows.len()], [])
+}
+
+/// A lamp or a shadow over a row of a floor, and the pixels that it reaches.
+@derive(Copy)
+priv struct Reach {
+    priv number: u64 = 0
+    priv first: i32 = 0
+    priv end: i32 = 0
+}
+
+/// The part of a straight row within a distance, whose square is given, of a place that is `x`, `y` from the row's start.
+@inline
+priv fn within(x: f32, y: f32, step_x: f32, step_y: f32, square: f32) -> Option<(i32, i32)> {
+    let a = step_x * step_x + step_y * step_y
+    let b = x * step_x + y * step_y
+    let c = x * x + y * y - square
+    let root = b * b - a * c
+    if root <= 0.0 || a <= 0.0 { return .None }
+    let half = std.f32.sqrt(root)
+    .Some((std.num.clamp((b - half) / a, -1.0e6, 1.0e6).to_i32() - 1, std.num.clamp((b + half) / a, -1.0e6, 1.0e6).to_i32() + 2))
+}
+
+/// Where a row of a floor lies.
+@derive(Copy)
+priv struct Row {
+    priv x: f32
+    priv y: f32
+    priv step_x: f32
+    priv step_y: f32
+    priv eye_x: f32
+    priv eye_y: f32
+}
+
+/// What the rows of a band need while the light is worked out: the pixels at which that happens, and the light there.
+priv struct Scratch {
+    priv places: Vec<i32>
+    priv red: Vec<i32>
+    priv green: Vec<i32>
+    priv blue: Vec<i32>
+    /// Whether something shows between each place and the next one.
+    priv shown: Vec<bool>
+}
+
+/// The light of a floor or ceiling at the first `count` of `places`, eight at a time. There is room for eight more.
+priv fn row_shades(l: Lighting, surface: Surface, row: Row, lamps: [Reach], spots: [Reach], mut s: Scratch, count: u64) {
+    let (none, all) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0))
+    // As in `even_light`.
+    let dimmer = std.simd.f32x8.splat((15.0 - surface.light / 16.0) * 4.0)
+    let has_corners = surface.least == 0.0 && l.corners.across > 0
+    let has_spill = surface.least == 0.0 && l.spill.across > 0
+    let floor = std.simd.f32x8.splat(surface.floor)
+    let first: u64 = 0
+    while first < count {
+        let some = first > 0 && s.shown[first - 1]
+        for k in first..first + 8 { some = some || s.shown[k] }
+        if !some {
+            first += 8
+            continue
+        }
+        let at = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(s.places, first))
+        let x = std.simd.f32x8.splat(row.x) + std.simd.f32x8.splat(row.step_x) * at
+        let y = std.simd.f32x8.splat(row.y) + std.simd.f32x8.splat(row.step_y) * at
+        let (from_x, from_y) = (x - std.simd.f32x8.splat(row.eye_x), y - std.simd.f32x8.splat(row.eye_y))
+        let distance = std.simd.f32x8.sqrt(from_x * from_x + from_y * from_y)
+        let steps = dimmer - std.simd.f32x8.min(std.simd.f32x8.splat(1280.0) / (distance + std.simd.f32x8.splat(12.0)), std.simd.f32x8.splat(24.0))
+        let base = all - std.simd.f32x8.min(std.simd.f32x8.max(steps, none), std.simd.f32x8.splat(30.0)) * std.simd.f32x8.splat(1.0 / 32.0)
+        let (xs, ys) = (std.simd.f32x8.to_array(x), std.simd.f32x8.to_array(y))
+        if has_corners {
+            let dark: [f32; 8] = [0.0; 8]
+            if surface.faces > 0.0 {
+                for k in 0u64..8 { dark[k] = l.corners.dark(l.corners.floors, xs[k], ys[k]) }
+            } else {
+                for k in 0u64..8 { dark[k] = l.corners.dark(l.corners.ceilings, xs[k], ys[k]) }
+            }
+            base = base * (all - std.simd.f32x8.splat(0.42) * std.simd.f32x8.from_array(dark))
+        }
+        let (start, end) = (s.places[first], s.places[first + 7])
+        for i in 0..spots.len() {
+            if end < spots[i].first || start > spots[i].end { continue }
+            let spot: view Spot = l.spots[spots[i].number]
+            let (dx, dy) = (x - std.simd.f32x8.splat(spot.x), y - std.simd.f32x8.splat(spot.y))
+            let part = std.simd.f32x8.max(all - (dx * dx + dy * dy) * std.simd.f32x8.splat(1.0 / (spot.radius * spot.radius)), none)
+            base = base * (all - std.simd.f32x8.splat(spot.depth) * part * (std.simd.f32x8.splat(2.0) - part))
+        }
+        base = std.simd.f32x8.max(base, std.simd.f32x8.splat(surface.least))
+        let (red, green, blue) = (base, base, base)
+        if has_spill {
+            let light: [[f32; 8]; 3] = [[0.0; 8]; 3]
+            let some = false
+            for k in 0u64..8 {
+                let below = light_at(l.spill, xs[k], ys[k])
+                if below.red + below.green + below.blue <= 0.0 { continue }
+                some = true
+                // A floor beside it only gets what comes back from the walls.
+                let part = at_height(below, surface.floor) * (if surface.faces > 0.0 { 0.45f32 } else { 1.0f32 })
+                light[0][k] = below.red * part
+                light[1][k] = below.green * part
+                light[2][k] = below.blue * part
+            }
+            if some {
+                red = red + std.simd.f32x8.from_array(light[0])
+                green = green + std.simd.f32x8.from_array(light[1])
+                blue = blue + std.simd.f32x8.from_array(light[2])
+            }
+        }
+        for i in 0..lamps.len() {
+            if end < lamps[i].first || start > lamps[i].end { continue }
+            let lamp: view Lamp = l.lamps[lamps[i].number]
+            let (dx, dy) = (x - std.simd.f32x8.splat(lamp.x), y - std.simd.f32x8.splat(lamp.y))
+            let up = (std.simd.f32x8.splat(lamp.z) - floor) * std.simd.f32x8.splat(surface.faces)
+            let far = dx * dx + dy * dy + up * up
+            let part = std.simd.f32x8.max(all - far * std.simd.f32x8.splat(1.0 / (lamp.reach * lamp.reach)), none)
+            let power = part * part * (std.simd.f32x8.splat(0.25) + std.simd.f32x8.splat(0.75) * std.simd.f32x8.max(up, none) / std.simd.f32x8.sqrt(far + all))
+            let strong = std.simd.f32x8.to_array(power)
+            let (away_x, away_y) = (std.simd.f32x8.to_array(dx), std.simd.f32x8.to_array(dy))
+            let some = false
+            for k in 0u64..8 {
+                if strong[k] < 0.012 { strong[k] = 0.0 } else {
+                    strong[k] *= reaches(l, lamps[i].number, away_x[k], away_y[k], 3.0)
+                    some = true
+                }
+            }
+            if !some { continue }
+            power = std.simd.f32x8.from_array(strong)
+            red = red + std.simd.f32x8.splat(lamp.colour[0]) * power
+            green = green + std.simd.f32x8.splat(lamp.colour[1]) * power
+            blue = blue + std.simd.f32x8.splat(lamp.colour[2]) * power
+        }
+        std.simd.i32x8.store_slice(softened_8(red), mut s.red, first)
+        std.simd.i32x8.store_slice(softened_8(green), mut s.green, first)
+        std.simd.i32x8.store_slice(softened_8(blue), mut s.blue, first)
+        first += 8
+    }
+}
+
+/// `soft` for eight, in 1/65536.
+@inline(always)
+priv fn softened_8(light: simd<f32, 8>) -> simd<i32, 8> {
+    let knee = std.simd.f32x8.splat(0.9)
+    let over = std.simd.f32x8.max(light - knee, std.simd.f32x8.splat(0.0))
+    std.simd.f32x8.to_i32((std.simd.f32x8.min(light, knee) + over / (std.simd.f32x8.splat(1.0) + over * std.simd.f32x8.splat(1.3))) * std.simd.f32x8.splat(65536.0))
+}
+
+@overflow(wrap)
+priv fn paint_lit_run(r: Wide, covered: Covered, mut out: [u32], top: i32, index: u64, usual_step: i32, mut scratch: Scratch) {
+    let s: view WideRun = r.runs[index]
+    let y = (s.y - top).to_u64()
+    let (first, end) = (s.first.to_u64(), s.end.to_u64())
+    if first_shown(covered, y, first, end) == end { return }
+    let l: view Lighting = r.lighting
+    let how = l.runs[index]
+    let surface: view Surface = l.surfaces[how.surface.to_u64()]
+    // The place of the first pixel, and the way to the next one.
+    let ahead = 1.0 / how.near
+    let (cosine, sine) = (r.cosine.to_f32(), r.sine.to_f32())
+    let one = ahead / r.focal_x.to_f32()
+    let aside = (s.first.to_f32() + 0.5 - r.centre_x.to_f32()) * one
+    let start_x = r.x.to_f32() + ahead * cosine + aside * sine
+    let start_y = r.y.to_f32() + ahead * sine - aside * cosine
+    let (step_x, step_y) = (one * sine, -one * cosine)
+    let count = (s.end - s.first).to_i32()
+
+    let lamps: [Reach; 12] = [Reach {}; 12]
+    let lamp_count: u64 = 0
+    let left = surface.lamps
+    while left != 0 && lamp_count < 12 {
+        let i = left.trailing_zeros()
+        left &= left - 1
+        let lamp: view Lamp = l.lamps[i]
+        let up = lamp.z - surface.floor
+        if within(lamp.x - start_x, lamp.y - start_y, step_x, step_y, lamp.reach * lamp.reach - up * up) is .Some(part) {
+            if part.0 >= count + usual_step || part.1 <= -usual_step { continue }
+            lamps[lamp_count] = Reach { number: i, first: part.0, end: part.1 }
+            lamp_count += 1
+        }
+    }
+    let spots: [Reach; 12] = [Reach {}; 12]
+    let spot_count: u64 = 0
+    // The pixels between which there are shadows.
+    let (shadow, bright) = (count, 0i32)
+    left = surface.spots
+    while left != 0 && spot_count < 12 {
+        let i = left.trailing_zeros()
+        left &= left - 1
+        let spot: view Spot = l.spots[i]
+        if within(spot.x - start_x, spot.y - start_y, step_x, step_y, spot.radius * spot.radius) is .Some(part) {
+            if part.0 >= count || part.1 <= 0 { continue }
+            spots[spot_count] = Reach { number: i, first: part.0, end: part.1 }
+            spot_count += 1
+            shadow = std.num.min(shadow, part.0)
+            bright = std.num.max(bright, part.1)
+        }
+    }
+
+    // Where the light is worked out: in the same columns in all rows, and closer together in small shadows.
+    let fine = std.num.max(usual_step / 4, 2)
+    let places: u64 = 1
+    scratch.places[0] = 0
+    let x: i32 = 0
+    // The first pixel from here on that shows.
+    let shown: u64 = 0
+    while x < count {
+        let next = x + usual_step - (x + s.first.to_i32()) % usual_step
+        if next > shadow && x < bright {
+            let shaded = false
+            for i in 0..spot_count { if spots[i].first < next && spots[i].end > x { shaded = true } }
+            if shaded { next = x + fine - (x + s.first.to_i32()) % fine }
+        }
+        next = std.num.min(next, count)
+        if shown < first + x.to_u64() { shown = first_shown(covered, y, first + x.to_u64(), end) }
+        scratch.shown[places - 1] = shown < first + next.to_u64()
+        x = next
+        scratch.places[places] = x
+        places += 1
+    }
+    for i in places..places + 7 {
+        scratch.places[i] = count
+        scratch.shown[i - 1] = false
+    }
+    scratch.shown[places + 6] = false
+    let place = Row { x: start_x, y: start_y, step_x, step_y, eye_x: r.x.to_f32(), eye_y: r.y.to_f32() }
+    row_shades(l, surface, place, lamps[0..lamp_count], spots[0..spot_count], mut scratch, places)
+
+    let start = y * r.stride + first
+    let flat: view [u32; 4096] = l.flats[l.flat_places[s.lump.to_u64()].to_u64()]
+    let i: u64 = 0
+    while i < places - 1 {
+        if !scratch.shown[i] {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < places - 1 && scratch.shown[i] { i += 1 }
+        let (x, last) = (scratch.places[from].to_u64(), scratch.places[i].to_u64())
+        paint_flat(mut out[start + x..start + last], flat, s.across + x.to_u32() * s.across_step, s.down + x.to_u32() * s.down_step, s.across_step, s.down_step)
+        for part in from..i { light_part(mut out[start..start + count.to_u64()], scratch, part) }
+    }
+}
+
+/// Paints a row of a floor in its full colours.
+@overflow(wrap)
+priv fn paint_flat(mut row: [u32], flat: [u32; 4096], start: u32, start_down: u32, across_step: u32, down_step: u32) {
+    let (across, down) = (start, start_down)
+    for pixel in mut row {
+        pixel = flat[(down >> 10 & 0xfc0 | across >> 16 & 63).to_u64()]
+        across += across_step
+        down += down_step
+    }
+}
+
+/// Lights the pixels between two places.
+@inline
+@overflow(wrap)
+priv fn light_part(mut row: [u32], s: Scratch, i: u64) {
+    let (from, to) = (s.places[i], s.places[i + 1])
+    let long = to - from
+    if long <= 0 { return }
+    let (red, green, blue) = (s.red[i], s.green[i], s.blue[i])
+    let (then_red, then_green, then_blue) = (s.red[i + 1], s.green[i + 1], s.blue[i + 1])
+    // Most parts have the same length, and a division for each colour would take as long as the pixels.
+    let (more_red, more_green, more_blue) = if long == 16 { (then_red - red >> 4, then_green - green >> 4, then_blue - blue >> 4) }
+        else if long == 4 { (then_red - red >> 2, then_green - green >> 2, then_blue - blue >> 2) }
+        else { ((then_red - red) / long, (then_green - green) / long, (then_blue - blue) / long) }
+    let at = from.to_u64()
+    let end = to.to_u64()
+    let grey = red == green && green == blue && then_red == then_green && then_green == then_blue && red <= 65536 && then_red <= 65536
+    if grey {
+        if at + 8 <= end {
+            let part = ramp(red, more_red)
+            let step = std.simd.u32x8.splat((more_red * 8).to_u32())
+            let (sides, middle) = (std.simd.u32x8.splat(0xff00ff), std.simd.u32x8.splat(0xff00))
+            while at + 8 <= end {
+                let colour = std.simd.u32x8.load_slice(row, at)
+                let light = part >> 8
+                std.simd.u32x8.store_slice((colour & sides) * light >> 8 & sides | (colour & middle) * light >> 8 & middle, mut row, at)
+                part = std.simd.u32x8.wrapping_add(part, step)
+                at += 8
+            }
+        }
+        if at + 4 <= end {
+            let first = red + more_red * (at - from.to_u64()).to_i32()
+            let part = std.simd.u32x4.from_array([first.to_u32(), (first + more_red).to_u32(), (first + more_red * 2).to_u32(), (first + more_red * 3).to_u32()]) >> 8
+            let (sides, middle) = (std.simd.u32x4.splat(0xff00ff), std.simd.u32x4.splat(0xff00))
+            let colour = std.simd.u32x4.load_slice(row, at)
+            std.simd.u32x4.store_slice((colour & sides) * part >> 8 & sides | (colour & middle) * part >> 8 & middle, mut row, at)
+            at += 4
+        }
+        let light = red + more_red * (at - from.to_u64()).to_i32()
+        while at < end {
+            row[at] = grey_lit(row[at], light)
+            light += more_red
+            at += 1
+        }
+        return
+    }
+    if at + 8 <= end {
+        let low = std.simd.u32x8.splat(255)
+        let (reds, greens, blues) = (ramp(red, more_red), ramp(green, more_green), ramp(blue, more_blue))
+        let (red_step, green_step, blue_step) = (std.simd.u32x8.splat((more_red * 8).to_u32()), std.simd.u32x8.splat((more_green * 8).to_u32()), std.simd.u32x8.splat((more_blue * 8).to_u32()))
+        while at + 8 <= end {
+            std.simd.u32x8.store_slice(lit_8(std.simd.u32x8.load_slice(row, at), reds, greens, blues, low), mut row, at)
+            reds = std.simd.u32x8.wrapping_add(reds, red_step)
+            greens = std.simd.u32x8.wrapping_add(greens, green_step)
+            blues = std.simd.u32x8.wrapping_add(blues, blue_step)
+            at += 8
+        }
+    }
+    let past = (at - from.to_u64()).to_i32()
+    red += more_red * past
+    green += more_green * past
+    blue += more_blue * past
+    while at < end {
+        row[at] = lit(row[at], red, green, blue)
+        red += more_red
+        green += more_green
+        blue += more_blue
+        at += 1
+    }
+}
+
+/// `lit` for eight pixels. `low` is 255 in each.
+@inline(always)
+@overflow(wrap)
+priv fn lit_8(colour: simd<u32, 8>, red: simd<u32, 8>, green: simd<u32, 8>, blue: simd<u32, 8>, low: simd<u32, 8>) -> simd<u32, 8> {
+    let r = (colour >> 16 & low) * (red >> 8) >> 8
+    let g = (colour >> 8 & low) * (green >> 8) >> 8
+    let b = (colour & low) * (blue >> 8) >> 8
+    let spill = std.simd.u32x8.max(std.simd.u32x8.max(r, std.simd.u32x8.max(g, b)), low) - low >> 1
+    r = std.simd.u32x8.min(r + spill, low)
+    g = std.simd.u32x8.min(g + spill, low)
+    b = std.simd.u32x8.min(b + spill, low)
+    r << 16 | g << 8 | b
+}
+
+/// How strong a haze is so many rows from its middle, in 1/65536 of a colour's steps.
+@inline
+priv fn haze_at(how: Lit, rows: i32) -> i32 {
+    let up = rows.to_f32() * how.near
+    let part = std.num.max(1.0 - how.light - up * up, 0.0)
+    (part * part * part * 78.0 * 65536.0).to_i32()
+}
+
+/// What is already bright gets less, so that shapes stay visible behind many shots.
+@inline(always)
+@overflow(wrap)
+priv fn hazy(old: u32, more: u32) -> u32 {
+    let light = std.num.min(more, 255)
+    old + ((255 - old) * light >> 8)
+}
+
+@overflow(wrap)
+priv fn paint_lit_posts(r: Wide, art: Art, mut out: [u32], top: i32, step: i32, posts: [WideStrip], lit_so: [Lit], shows: [u64], cast: [u8]) {
+    let width = r.stride
+    let end = top + (out.len() / width).to_i32()
+    let l: view Lighting = r.lighting
+    let rays: [Ray; 12] = [Ray {}; 12]
+    let eye_z = r.z.to_f32()
+    let middle = r.centre_y.to_f32()
+    let grain = std.num.max(r.down.to_i32(), 1)
+    // Those of the last strip, because a picture often has several posts in a column.
+    let (count, below) = (0u64, Below {})
+    let (last_x, last_surface, last_near) = (0u32, BARE, 0.0f32)
+    for i in 0..posts.len() {
+        if shows[i] == 0 { continue }
+        let s: view WideStrip = posts[i]
+        let from = std.num.max(s.top, top)
+        let to = std.num.min(s.end, end)
+        let at = (from - top).to_u64() * width + s.x.to_u64()
+        let how = lit_so[i]
+        if how.surface == HAZE {
+            // `near` is the size of a pixel in parts of the haze's radius, `light` the square of the distance aside, and
+            // `place` the middle row.
+            let c = l.lamps[s.source.to_u64()].colour
+            let colour = [(c[0] * 256.0).to_u32(), (c[1] * 256.0).to_u32(), (c[2] * 256.0).to_u32()]
+            let y = from
+            let now = haze_at(how, y - s.place.to_i32())
+            while y < to {
+                let next = std.num.min(y + 8, to)
+                let then = haze_at(how, next - s.place.to_i32())
+                let more = (then - now) / (next - y)
+                let power = now
+                for _ in y..next {
+                    let old = out[at]
+                    let part = (power >> 8).to_u32()
+                    let red = hazy(old >> 16 & 255, colour[0] * part >> 16)
+                    let green = hazy(old >> 8 & 255, colour[1] * part >> 16)
+                    let blue = hazy(old & 255, colour[2] * part >> 16)
+                    out[at] = red << 16 | green << 8 | blue
+                    power += more
+                    at += width
+                }
+                now = then
+                y = next
+            }
+            continue
+        }
+        if s.colours == SHADE {
+            for y in from..to {
+                let pattern = ((y / grain).to_u32() + s.x / grain.to_u32() * 23 + r.flicker) % 50
+                let other = if SHADOW_ROWS[pattern.to_u64()] == '+' { y + grain } else { y - grain }
+                other = std.num.clamp(other, top, end - 1)
+                let colour = out[(other - top).to_u64() * width + s.x.to_u64()]
+                out[at] = colour - (colour >> 2 & 0x3f3f3f)
+                at += width
+            }
+            continue
+        }
+        if s.colours >= SPIRIT {
+            paint_spirit(r, art, mut out, top, s, from, to)
+            continue
+        }
+        let texels = if s.source == CAST { cast } else { lump_bytes(art, s.source.to_u64()) }
+        let place = s.place + from.to_u32() * s.step
+        // Only the clothes count, not the table.
+        let colours = (s.colours & 0xffff) - (s.colours >> 8 & 255) % TABLES.to_u32() * 256
+        let glass: Option<Blend> = if s.colours >= GLASS { .Some(r.blends[(s.colours >> 16 & 255).to_u64()]) } else { .None }
+        let surface: view Surface = l.surfaces[how.surface.to_u64()]
+        if s.x != last_x || how.surface != last_surface || how.near != last_near {
+            count = r.rays(surface, how, s.x, mut rays)
+            below = r.below(surface, how, s.x)
+            last_x = s.x
+            last_surface = how.surface
+            last_near = how.near
+        }
+        let row_size = 1.0 / (how.near * r.focal_y.to_f32())
+        let now = Shade { red: 0, green: 0, blue: 0 }
+        let known = false
+        let y = from
+        while y < to {
+            let next = std.num.min(y - (y - top) % step + step, to)
+            if shows[i] & bits((y - top).to_u64(), (next - top).to_u64()) == 0 {
+                place += (next - y).to_u32() * s.step
+                at += (next - y).to_u64() * width
+                y = next
+                known = false
+                continue
+            }
+            if !known { now = strip_shade(surface, how.light, rays, count, below, eye_z - (y.to_f32() + 0.5 - middle) * row_size) }
+            known = true
+            let then = strip_shade(surface, how.light, rays, count, below, eye_z - (next.to_f32() + 0.5 - middle) * row_size)
+            let long = next - y
+            let (red, green, blue) = (now.red, now.green, now.blue)
+            let (more_red, more_green, more_blue) = ((then.red - red) / long, (then.green - green) / long, (then.blue - blue) / long)
+            let way = way_to_mix(now, then)
+            for _ in y..next {
+                let row = place >> 16
+                if row >= s.count { row = if row >= 0x8000 { 0 } else { s.count - 1 } }
+                let colour = r.colours[(colours + byte_or_0(texels, (s.at + row).to_u64()).to_u32()).to_u64()]
+                let shown = if way == 0 { grey_lit(colour, red) } else { lit(colour, red, green, blue) }
+                out[at] = if glass is .Some(b) { blended(out[at], shown, b) } else { shown }
+                red += more_red
+                green += more_green
+                blue += more_blue
+                place += s.step
+                at += width
+            }
+            now = then
+            y = next
+        }
+    }
+}

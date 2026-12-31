@@ -1,0 +1,80 @@
+namespace ui
+
+// The page of the menus with the mods that somebody has, each with a tick. The program finds them, see src/mods.blood.
+
+/// A mod.
+pub struct ModRow {
+    pub label: str
+    /// A word in place of the tick if there can be none, and a line about it.
+    pub value: str = ""
+    pub hint: str = ""
+    pub on: bool = false
+    /// Whether it can have a tick.
+    pub can: bool = true
+    /// Whether the game has to start anew for it.
+    pub reloads: bool = false
+    /// Whether it has levels, which are on the page with the games.
+    pub levels: bool = false
+    /// The tick when the page opened.
+    pub before: bool = false
+}
+
+priv const MODS_LABEL: str = "Open mods folder"
+/// Below the line about a row.
+priv const ADD_MODS: str = "DROP MODS HERE, OR IN THE MODS FOLDER"
+
+pub fn Menu.mod_items(m: Menu) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..m.mods.len() {
+        let row: view ModRow = m.mods[i]
+        out.push(text_row(if row.label.len() > GAME_LETTERS { "${short(row.label)}..." } else { row.label.clone() }, row.value, .Mod { index: i }))
+    }
+    out.push(text_row(MODS_LABEL, "", .OpenMods))
+    out
+}
+
+/// Takes the mods that the program has found. Ticks that somebody has just changed stay changed.
+pub fn Menu.list_mods(mut m: Menu, rows: Vec<ModRow>) {
+    let old = std.mem.replace(mut m.mods, rows.clone())
+    for row in mut m.mods {
+        row.before = row.on
+        for other in old { if other.label == row.label && row.can { row.on = other.on } }
+    }
+    m.item = std.num.min(m.item, m.mods.len())
+}
+
+/// Whether the page is open, whose files can change while another program has the focus.
+pub fn Menu.shows_mods(m: Menu) -> bool { m.open && m.page == .Mods }
+
+/// Sets a tick or takes it away.
+pub fn Menu.tick_mod(mut m: Menu, index: u64) {
+    if m.mods[index].levels {
+        m.show(.Games)
+    } else if m.mods[index].can {
+        m.mods[index].on = !m.mods[index].on
+    } else {
+        m.sound(.Oof)
+    }
+}
+
+/// Whether somebody has left the page and has changed ticks there.
+pub fn Menu.left_mods(m: Menu) -> bool { !m.shows_mods() && m.prompt is .None && m.mods.any({ row => row.on != row.before }) }
+
+/// Whether one of the changes needs a new start of the game.
+pub fn Menu.reloads_mods(m: Menu) -> bool { m.mods.any({ row => row.on != row.before && row.reloads }) }
+
+/// Asks before the game that runs would end for them.
+pub fn Menu.ask_for_mods(mut m: Menu) { m.ask(.UseMods) }
+
+/// The game goes on, so these ticks are as before.
+pub fn Menu.undo_mods(mut m: Menu) {
+    for row in mut m.mods { if row.reloads { row.on = row.before } }
+}
+
+/// The changed ticks by their rows. They count as done.
+pub fn Menu.take_mods(mut m: Menu) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for i in 0..m.mods.len() { if m.mods[i].on != m.mods[i].before { out.push((i, m.mods[i].on)) } }
+    m.mods = []
+    out
+}

@@ -1,0 +1,255 @@
+namespace boom
+
+// Runs as files to send around. A demo has no room for the name of its game, so that follows the end marker, where
+// v1.9 does not look: a small WAD like the one of PrBoom+ and DSDA-Doom, in which `CMDLINE` has the options for the
+// WAD files. Only their names are in it, no folders and nothing about the player. See `docs/races.md`.
+
+priv const RUN_WAD: str = "PWAD"
+priv const PORT: str = "Blood Doom"
+
+/// A demo with the end marker, and behind it the game that it belongs to.
+priv fn labelled(demo: [u8], options: Options, doom2: bool, ultimate: bool, mark: u64 = 0) -> Vec<u8> {
+    let names = "-iwad \"${file_name(options.iwad)}\" "
+    if !options.files.is_empty() {
+        names.push("-file ")
+        for path in options.files { names.push("\"${file_name(path)}\" ") }
+    }
+    // Only mods that change the rules matter to a run.
+    let patches: Vec<str> = if mark == 0 { [] } else { [file_name(path) for path in options.ruling] }
+    if !patches.is_empty() { names.push("-deh \"${std.text.join(patches, "\" \"")}\" ") }
+    let small = stem(options.iwad)
+    names.push("-complevel ${if small == "tnt" || small == "plutonia" { "4" } else if ultimate && !doom2 { "3" } else { "2" }}")
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(demo)
+    let lumps: Vec<(str, str)> = [("PORTNAME", PORT), ("CMDLINE\0", names)]
+    if mark != 0 { lumps.push(("RULES\0\0\0", "$mark ${std.text.join(patches, ", ")}")) }
+    out.push_str(RUN_WAD)
+    out.push_u32_le(lumps.len().to_u32())
+    let size: u64 = 0
+    for lump in lumps { size += lump.1.len() }
+    out.push_u32_le((12 + size).to_u32())
+    for lump in lumps { out.push_str(lump.1) }
+    let at: u64 = 12
+    for lump in lumps {
+        out.push_u32_le(at.to_u32())
+        out.push_u32_le(lump.1.len().to_u32())
+        out.push_str(lump.0)
+        at += lump.1.len()
+    }
+    out.into_vec()
+}
+
+/// The length of a demo of one player with its end marker.
+priv fn demo_length(demo: play.Demo) -> u64 { DEMO_HEADER + 4 * demo.commands.len() + 1 }
+
+/// The game that a file names after its demo: the names of the WAD files, the game itself first. Empty if it names none.
+priv fn game_of(data: [u8], length: u64) -> Vec<str> { if label_of(data, length, b"CMDLINE\0") is .Some(line) { game_files(words_of(line)) } else { [] } }
+
+/// Why a run does not go with the rules of this game, or nothing. A run of another program tells no rules, so it has to
+/// prove itself.
+priv fn wrong_rules(data: [u8], length: u64, mark: u64) -> str {
+    let .Some(port) = label_of(data, length, b"PORTNAME") else { return "" }
+    if port != std.bytes.of_str(PORT) { return "" }
+    let .Some(rules) = label_of(data, length, b"RULES\0\0\0") else { return if mark == 0 { "" } else { "was made without your mods. Turn them off in the menu under Mods to race it" } }
+    let words = words_of(rules)
+    if words.is_empty() || words[0] == "$mark" { return "" }
+    let names = std.text.join(words[1..].to_vec(), " ")
+    if mark == 0 { "was made with the mod $names. Turn that on in the menu under Mods to race it" } else { "was made with other mods, or another version of them: $names" }
+}
+
+/// What a file has under one of its names after the demo.
+priv fn label_of(data: [u8], length: u64, name: [u8; 8]) -> Option<Vec<u8>> {
+    let start = length
+    while start + 12 <= data.len() && data[start..start + 4] != std.bytes.of_str(RUN_WAD) { start += 1 }
+    if start + 12 > data.len() { return .None }
+    let wad = data[start..]
+    let count = std.bytes.load_u32_le(wad, 4).to_u64()
+    let table = std.bytes.load_u32_le(wad, 8).to_u64()
+    for i in 0..std.num.min(count, 64) {
+        let entry = table + 16 * i
+        if entry + 16 > wad.len() { break }
+        if wad[entry + 8..entry + 16] != name { continue }
+        let at = std.bytes.load_u32_le(wad, entry).to_u64()
+        let size = std.bytes.load_u32_le(wad, entry + 4).to_u64()
+        if size > 4096 || at + size > wad.len() { break }
+        return .Some(wad[at..at + size].to_vec())
+    }
+    .None
+}
+
+/// The words of a line, of which those in quotes can have gaps.
+priv fn words_of(line: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let quoted = false
+    for c in line {
+        if c == '"' {
+            quoted = !quoted
+        } else if c <= ' ' && !quoted {
+            if word != "" { out.push(std.mem.take(mut word)) }
+        } else if c >= ' ' && c < 127 { word.push(std.text.from_scalar(c.to_u32())) }
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
+/// The WAD files that the options name.
+priv fn game_files(words: Vec<str>) -> Vec<str> {
+    let iwad = ""
+    let files: Vec<str> = []
+    let option = ""
+    for word in words {
+        if word.starts_with("-") { option = word.clone() } else if option == "-iwad" { iwad = file_name(word) } else if option == "-file" { files.push(file_name(word)) }
+    }
+    if iwad == "" { return [] }
+    let out: Vec<str> = [iwad]
+    for file in files { out.push(file.clone()) }
+    out
+}
+
+/// Whether that is the game with these files.
+priv fn is_game(names: Vec<str>, now: Choice) -> bool {
+    if names.len() != now.files.len() + 1 || stem(names[0]) != stem(now.iwad) { return false }
+    for i in 0..now.files.len() { if stem(names[i + 1]) != stem(now.files[i]) { return false } }
+    true
+}
+
+/// Finds that game among those that somebody has, or tells which file is missing.
+priv fn find_choice(all: Vec<Found>, names: Vec<str>) -> Choice fails { Error } {
+    let choice = Choice {}
+    for i in 0..names.len() {
+        let place = ""
+        for found in all { if place == "" && found.game == (i == 0) && stem(found.path) == stem(names[i]) { place = found.path.clone() } }
+        if place == "" { fail Error { message: names[i].clone() } }
+        if i == 0 { choice.iwad = place } else { choice.files.push(place) }
+    }
+    choice
+}
+
+/// How a run is called among the ghosts: level, difficulty and time first, so that the folder is in order, and then
+/// what its file was called.
+priv fn ghost_file(name: str, level: str, skill: i32, tics: i32) -> str {
+    let full = run_name(level, skill, tics)
+    let start = full[..full.len() - RUN_ENDING.len()].clone()
+    if name == start || name.starts_with("$start ") { "$name$RUN_ENDING" } else { "$start $name$RUN_ENDING" }
+}
+
+/// What such a name tells: the name it had, the difficulty and the tics.
+priv fn read_ghost(file: str, level: str) -> Option<(str, i32, i32)> {
+    if !file.ends_with(RUN_ENDING) { return .None }
+    let whole = file[..file.len() - RUN_ENDING.len()].clone()
+    let end = whole.len()
+    for at in 0..whole.len() { if end == whole.len() && whole.byte(at) == ' ' { end = at } }
+    for skill in 1i32..=5 {
+        if tics_of_run("${whole[..end].clone()}$RUN_ENDING", level, skill) is .Some(tics) {
+            return .Some((if end < whole.len() { whole[end + 1..].clone() } else { whole }, skill, tics))
+        }
+    }
+    .None
+}
+
+/// Whether what somebody has dropped on the window is a run.
+priv fn are_runs(paths: Vec<str>) -> bool { !paths.is_empty() && paths.all({ path => std.text.ascii_lower_str(path).ends_with(RUN_ENDING) }) }
+
+/// Copies runs that somebody has dropped to the ghosts of their level, and shows the page for races with the last one.
+/// If one belongs to another game, gives that instead, unless `again` says that this already is the other one.
+priv fn take_runs(
+    mut a: App, art: draw.Art, g: play.Game, options: Options, mut library: Library, now: Choice, paths: Vec<str>, again: bool,
+) -> Option<Choice> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let w: view wad.Wad = art.wad
+    for path in paths {
+        let name = plain_name(file_name(path))[..file_name(path).len() - RUN_ENDING.len()].clone()
+        let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Error { message: "$name: $kind" } }
+        // The formats of later programs start with their own numbers.
+        if !data.is_empty() && data[0] >= 110 { fail Error { message: "$name was recorded with another Doom program, such as Boom or MBF. Only runs in the original format of Doom 1.9 work as ghosts" } }
+        let demo = read_demo(name, data)?
+        if demo.players.len() != 1 { fail Error { message: "$name has several players. A ghost needs a run of one" } }
+        let trouble = wrong_rules(data, demo_length(demo), art.tables.mark)
+        let at = limited(w, g, demo_map(demo))
+        let level = map_name(w, at)
+        // Another game comes first.
+        if trouble != "" && (game_of(data, demo_length(demo)).is_empty() || is_game(game_of(data, demo_length(demo)), now)) { fail Error { message: "$name $trouble" } }
+        let there = (is_doom2(w) || demo.episode.to_u64() == at.episode && demo.map.to_u64() == at.map) && w.find(std.bytes.of_str(level)) is .Some(_)
+        let leg: Option<Leg> = .None
+        if there {
+            let p = prove(art, options, demo, true)?
+            if !p.legs.is_empty() && p.legs[0].level == level && p.legs[0].time is .Some(_) { leg = .Some(p.legs[0].clone()) }
+        }
+        let time = if leg is .Some(found) { found.time ?? 0 } else { 0 }
+        if leg is .None {
+            let names = game_of(data, demo_length(demo))
+            if names.is_empty() || again || is_game(names, now) { fail Error { message: why_not(name, demo, there, level, names) } }
+            library.found = find_games(library.home, library.shipped, now)
+            let choice = find_choice(library.found, names) catch {
+                Error { message } => fail Error { message: "$name is a run of ${std.text.join(names, " with ")}. Put $message in the WADs folder, then drop the run again" }
+            }
+            library.run = path.clone()
+            library.led = true
+            return .Some(choice)
+        }
+        let skill = std.num.clamp(demo.skill.to_i32() + 1, 1, 5)
+        let folder = ghost_folder(a.race_folder)
+        let place = put_file(folder, ghost_file(name, level, skill, time), data) catch { std.sys.IoError { kind, path: where } => fail Error { message: "$where: $kind" } }
+        a.menu.race.episode = at.episode
+        a.menu.race.map = at.map
+        a.menu.race.skill = skill
+        a.menu.show_race()
+        a.menu.race.asks = false
+        list_ghosts(mut a.menu, w, g, a.race_folder)
+        a.menu.race.choose_file(place)
+    }
+    .None
+}
+
+/// Why a run cannot be a ghost here.
+priv fn why_not(name: str, demo: play.Demo, there: bool, level: str, names: Vec<str>) -> str {
+    if !names.is_empty() { return "$name does not reach the exit of $level here. ${names[0]} may be another version than the one it was made with" }
+    if demo.map > 9 { return "$name is a run of map ${demo.map} of DOOM II or an add-on for it. Choose that game under Change Game, then drop the run again" }
+    if !there { return "$name is a run of episode ${demo.episode}, map ${demo.map}, which this game does not have. Choose its game under Change Game, then drop the run again" }
+    "$name does not reach the exit of $level in this game, and does not say which game it needs. Choose that under Change Game, then drop the run again"
+}
+
+/// Writes a file under a name, or under one with a number if there is another file already. Gives its path.
+priv fn put_file(folder: str, name: str, data: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder[..folder.len() - 1].clone())?
+    let start = name[..name.len() - RUN_ENDING.len()].clone()
+    let place = "$folder$name"
+    let number: u64 = 2
+    while std.sys.Fs.exists(place)? && std.sys.Fs.read(place)? != data {
+        place = "$folder$start-$number$RUN_ENDING"
+        number += 1
+    }
+    if !std.sys.Fs.exists(place)? { std.sys.Fs.write(place, data)? }
+    place
+}
+
+/// Where runs to send are, from all games.
+priv fn export_folder(home: str) -> str { "${home}races/exported/" }
+
+/// Copies the best run of the level on the page for races into a file with a name that somebody has chosen, or with
+/// its level and time if that is empty. Gives the path.
+priv fn export_run(a: App, w: wad.Wad, g: play.Game, options: Options, home: str, chosen: str) -> str needs { std.sys.Fs } fails { Error } {
+    let level = map_name(w, MapNumber { episode: a.menu.race.episode, map: a.menu.race.map })
+    let .Some((path, tics)) = best_run(a.race_folder, level, a.menu.race.skill) else { fail Error { message: "There is no run to export yet" } }
+    let full = run_name(level, a.menu.race.skill, tics)
+    let name = safe_name(chosen)
+    if name == "" { name = full[..full.len() - RUN_ENDING.len()].clone() }
+    try {
+        let data = std.sys.Fs.read(path)?
+        let demo = read_demo(level, data)?
+        let length = std.num.min(demo_length(demo), data.len())
+        put_file(export_folder(home), "$name$RUN_ENDING", labelled(data[..length], options, is_doom2(w), g.ultimate, g.tables.mark))?
+    } catch {
+        std.sys.IoError { kind, path: where } => fail Error { message: "$where: $kind" }
+        Error { message } => fail Error { message }
+    }
+}
+
+/// A name that every system takes for a file. Windows keeps some short ones for itself.
+priv fn safe_name(name: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(name) { if ui.is_name_letter(c) && !(out == "" && c == ' ') { out.push(std.text.from_scalar(c.to_u32())) } }
+    while out.ends_with(" ") { out = out[..out.len() - 1].clone() }
+    let kept = ["CON", "PRN", "AUX", "NUL"].to_vec().contains(out) || out.len() == 4 && (out.starts_with("COM") || out.starts_with("LPT"))
+    if kept { "$out-RUN" } else { out }
+}

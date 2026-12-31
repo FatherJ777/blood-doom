@@ -1,0 +1,379 @@
+namespace play
+
+// The lines of Boom and of the engines after it, MBF and MBF21. Only a relaxed WAD gets here, so demos and strict runs
+// never do. The numbers are those of Boom's own reference for level makers (boomref.txt) and of MBF21's specification.
+// The movers of the lines above 12,159, whose number says bit by bit what they do, are in `boom_movers.blood`.
+
+priv const GENERAL_CRUSHERS: i32 = 0x2f80
+priv const GENERAL_STAIRS: i32 = 0x3000
+priv const GENERAL_LIFTS: i32 = 0x3400
+priv const GENERAL_LOCKED: i32 = 0x3800
+priv const GENERAL_DOORS: i32 = 0x3c00
+priv const GENERAL_CEILINGS: i32 = 0x4000
+priv const GENERAL_FLOORS: i32 = 0x6000
+priv const AFTER_FLOORS: i32 = 0x8000
+
+/// Set in the flags of a line that lets the hand of a player go on to the next one, and of one that monsters on foot or
+/// players cannot cross. The flags above the first count only without the last one here.
+priv const PASSES_USE: i32 = 512
+priv const RESERVED_FLAG: i32 = 0x800
+priv const STOPS_WALKERS: i32 = 4096
+priv const STOPS_PLAYERS: i32 = 8192
+
+/// How a line is set off.
+@derive(Copy, Eq)
+priv enum Touch { Cross, Use, Shoot }
+
+/// Whether this engine does what a line of Boom or a later engine asks for.
+pub fn knows_line(special: i32) -> bool {
+    special >= 142 && special <= 269 || special is 78 | 85 | 271 | 272 | 1024 | 1025 | 1026 || is_general(special)
+}
+
+/// Whether a map wants the rules of Boom: it has a line, a flag or a sector that only Boom and later engines know, or
+/// its file says so. `COMPLVL` is a word that level makers put in for this.
+priv fn is_for_boom(w: wad.Wad, l: Level) -> bool {
+    if w.find(b"COMPLVL") is .Some(lump) && (try w.bytes(lump)).ok() is .Some(text) && text.len() > 0 {
+        return text[0] != 'v' && text[0] != 'V'
+    }
+    l.lines.any({ line => knows_line(line.special) || line.flags & RESERVED_FLAG == 0 && line.flags & (STOPS_WALKERS | STOPS_PLAYERS) != 0 })
+        || l.sectors.any({ sector => sector.special > 31 })
+}
+
+/// Whether one of MBF21's flags keeps an object from crossing a line. The one for monsters that walk also stops barrels.
+priv fn stops_more(m: Mobj, flags: i32) -> bool {
+    if flags & RESERVED_FLAG != 0 { return false }
+    if m.player is .Some(_) { flags & STOPS_PLAYERS != 0 } else { flags & STOPS_WALKERS != 0 && !m.flags.missile && !m.flags.float && !m.has(FRIEND) }
+}
+
+/// Whether the number of a line says what it does.
+priv fn is_general(special: i32) -> bool { special >= GENERAL_CRUSHERS && special < AFTER_FLOORS }
+
+/// How somebody sets a general line off. The last two of the eight ways move what is behind the line.
+priv fn general_touch(special: i32) -> Touch {
+    match special & 7 {
+        0 | 1 => .Cross
+        4 | 5 => .Shoot
+        _ => .Use
+    }
+}
+
+/// Whether something that is no player can set it off.
+priv fn lets_monsters(special: i32) -> bool {
+    if special < GENERAL_LOCKED { return special & 0x20 != 0 }
+    if special < GENERAL_DOORS { return false }
+    if special < GENERAL_CEILINGS { return special & 0x80 != 0 }
+    // For a floor or a ceiling that changes its look this bit says whose look it takes.
+    special & 0xc00 == 0 && special & 0x20 != 0
+}
+
+/// Sets a general line off. One that works once stays as it is until something starts.
+priv fn touch_general(mut g: Game, id: MobjId, line: LineId, touch: Touch) {
+    let at = line.index.to_u64()
+    let special = g.level.lines[at].special
+    if general_touch(special) != touch { return }
+    let user = g.mobjs[id.index.to_u64()].player
+    if user is .None {
+        if !lets_monsters(special) { return }
+        let hides = touch == .Use || special >= GENERAL_DOORS && special < GENERAL_CEILINGS
+        if hides && g.level.lines[at].flags & SECRET_LINE != 0 { return }
+    }
+    let sectors: Vec<SectorId> = []
+    if special & 7 >= 6 {
+        let .Some(behind) = g.level.lines[at].back_sector else { return }
+        sectors.push(behind)
+    } else {
+        // Without a tag it would move everything that has none. Boom only lets a locked door that somebody crosses and a
+        // lift that somebody shoots at do that.
+        let is_locked = special >= GENERAL_LOCKED && special < GENERAL_DOORS
+        let is_lift = special >= GENERAL_LIFTS && special < GENERAL_LOCKED
+        if g.level.lines[at].tag == 0 && !(is_locked && touch == .Cross) && !(is_lift && touch == .Shoot) { return }
+        sectors = tagged_sectors(g.level, g.level.lines[at].tag)
+    }
+    if special >= GENERAL_LOCKED && special < GENERAL_DOORS && user is .Some(player) {
+        if !has_keys(mut g, player.to_u64(), special) { return }
+    }
+    let started = false
+    if special < GENERAL_STAIRS { started = wake_ceilings(mut g, g.level.lines[at].tag) }
+    if special >= GENERAL_LIFTS && special < GENERAL_LOCKED && special >> 8 & 3 == 3 { let _ = wake_lifts(mut g, g.level.lines[at].tag) }
+    for sector in sectors {
+        let is_door = special >= GENERAL_LOCKED && special < GENERAL_CEILINGS
+        let over = is_door || special < GENERAL_STAIRS || special >= GENERAL_CEILINGS && special < GENERAL_FLOORS
+        if (if over { ceiling_moves(g.level, sector) } else { g.level.sectors[sector.index.to_u64()].mover is .Some(_) }) {
+            // Somebody can turn a door around at the door itself.
+            if is_door && special & 7 == 7 && g.level.sectors[sector.index.to_u64()].over is .Some(.Door(index)) {
+                turn_mover(mut g, .Door(index), user is .Some(_))
+            }
+            continue
+        }
+        if special >= GENERAL_STAIRS && special < GENERAL_LIFTS && g.level.sectors[sector.index.to_u64()].step.lock != 0 { continue }
+        started = true
+        if special >= GENERAL_FLOORS {
+            let floor = general_floor(g, sector, line, special)
+            add_floor(mut g, move floor)
+        } else if special >= GENERAL_CEILINGS {
+            let ceiling = general_ceiling(g, sector, line, special)
+            add_ceiling(mut g, move ceiling)
+        } else if is_door {
+            start_general_door(mut g, sector, special)
+            if special & 7 >= 6 { g.doors[g.doors.len() - 1].more.light_tag = g.level.lines[at].tag }
+        } else if special >= GENERAL_LIFTS {
+            start_general_lift(mut g, sector, line, special)
+        } else if special >= GENERAL_STAIRS {
+            start_general_stairs(mut g, sector, special)
+        } else {
+            start_general_crusher(mut g, sector, line, special)
+        }
+    }
+    if !started { return }
+    // Stairs that work again go the other way the next time.
+    if special >= GENERAL_STAIRS && special < GENERAL_LIFTS { g.level.lines[at].special = special ^ 0x100 }
+    let again = special & 1 != 0
+    if touch == .Cross || special & 7 >= 6 {
+        if !again { g.level.lines[at].special = 0 }
+    } else { change_switch(mut g, line, again) }
+}
+
+/// Which keys a general line asks for. The places are those of `Player.keys`, and `Any` and `All` need no more.
+@derive(Copy, Eq, play.Kept)
+pub enum Need {
+    Any
+    /// The card or the skull of a colour, or one of the two.
+    Card { key: Key }
+    Skull { key: Key }
+    /// One of each colour, or really all.
+    AllColours
+    AllSix
+}
+
+/// Whether a player has what a locked general line asks for. If not, they are told.
+priv fn has_keys(mut g: Game, player: u64, special: i32) -> bool {
+    let keys: view [bool; 6] = g.players[player].keys
+    let both = special & 0x200 != 0
+    let wanted = special >> 6 & 7
+    let colour: Key = match wanted {
+        1 | 4 => .Red
+        2 | 5 => .Blue
+        _ => .Yellow
+    }
+    let place = colour.index()
+    let (has, need) = match wanted {
+        0 => (keys[0] || keys[1] || keys[2] || keys[3] || keys[4] || keys[5], Need.Any)
+        1 | 2 | 3 => (keys[place] || both && keys[place + 3], Need.Card(colour))
+        4 | 5 | 6 => (keys[place + 3] || both && keys[place], Need.Skull(colour))
+        _ => if both {
+            ((keys[0] || keys[3]) && (keys[1] || keys[4]) && (keys[2] || keys[5]), Need.AllColours)
+        } else { (keys[0] && keys[1] && keys[2] && keys[3] && keys[4] && keys[5], Need.AllSix) }
+    }
+    if has { return true }
+    start_sound(mut g, .Oof, .None)
+    g.players[player].message = .Some(if both && need is .Card(key) | .Skull(key) { .Locked { key, door: true } } else { .Needs(need) })
+    false
+}
+
+/// What a line that is not in the original does, and how it is set off.
+priv fn later(special: i32) -> Option<(Touch, Trigger)> {
+    let effect: Effect = match special {
+        175 | 196 => .Door { kind: .Reopen, speed: DOOR_SPEED }
+        159 | 177 => .Floor(.DownWithCopy)
+        219 | 220 | 221 | 222 => .Floor(.DownToNext)
+        161 | 180 => .Floor(.Up(24))
+        160 | 179 => .Floor(.UpWithCopy)
+        158 | 176 => .Floor(.UpByTexture)
+        142 | 147 | 178 => .Floor(.Up(512))
+        153 | 154 | 189 | 190 => .Look { by_height: false }
+        78 | 239 | 240 | 241 => .Look { by_height: true }
+        145 | 152 => .Ceiling(.Lower)
+        151 | 166 | 186 => .Ceiling(.Raise)
+        167 | 187 => .Ceiling(.Lower8)
+        199 | 201 | 203 | 205 => .CeilingTo { floor: false }
+        200 | 202 | 204 | 206 => .CeilingTo { floor: true }
+        143 | 148 => .Lift(.Raise(24))
+        144 | 149 => .Lift(.Raise(32))
+        162 | 181 => .Lift(.Cycle)
+        163 | 182 => .StopLifts
+        211 | 212 => .Lift(.Toggle)
+        184 => .Ceiling(.Cycle)
+        164 | 183 => .Ceiling(.FastCycle)
+        150 | 165 | 185 => .Ceiling(.SilentCycle)
+        168 | 188 => .StopCeilings
+        256 | 258 => .Stairs { height: 8 * UNIT, speed: UNIT / 4 }
+        257 | 259 => .Stairs { height: 16 * UNIT, speed: FAST_FLOOR_SPEED }
+        227 | 228 | 229 | 230 => .Elevator(.Up)
+        231 | 232 | 233 | 234 => .Elevator(.Down)
+        235 | 236 | 237 | 238 => .Elevator(.Here)
+        170 => .Light(35)
+        171 => .Light(255)
+        169 | 192 => .BrightestLight
+        157 | 173 | 194 => .DarkestLight
+        156 | 172 | 193 => .Strobe
+        197 => .Exit(.Normal)
+        198 => .Exit(.Secret)
+        174 | 195 => .Teleport
+        207 | 208 | 209 | 210 | 268 | 269 => .QuietTeleport
+        243 | 244 | 266 | 267 => .LineTeleport { turned: false }
+        262 | 263 | 264 | 265 => .LineTeleport { turned: true }
+        146 | 155 | 191 => .Donut
+        _ => return .None
+    }
+    let touch: Touch = match special {
+        142 | 143 | 144 | 145 | 146 | 147 | 148 | 149 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 199 | 200 | 201 | 202
+            | 207 | 208 | 212 | 219 | 220 | 227 | 228 | 231 | 232 | 235 | 236 | 239 | 240 | 243 | 244 | 256 | 257
+            | 262 | 263 | 264 | 265 | 266 | 267 | 268 | 269 => .Cross
+        197 | 198 => .Shoot
+        _ => .Use
+    }
+    let again = match special {
+        147 | 148 | 149 | 150 | 151 | 152 | 154 | 155 | 156 | 157 | 201 | 202 | 208 | 212 | 220 | 228 | 232 | 236 | 240
+            | 244 | 256 | 257 | 263 | 265 | 267 | 269 => true
+        78 | 176 | 177 | 178 | 179 | 180 | 181 | 182 | 183 | 184 | 185 | 186 | 187 | 188 | 190 | 191 | 192 | 193 | 194
+            | 195 | 196 | 205 | 206 | 210 | 211 | 222 | 230 | 234 | 238 | 258 | 259 => true
+        _ => false
+    }
+    .Some((touch, Trigger { effect, again }))
+}
+
+/// Whether a line needs no tag. Boom keeps all others from acting on every sector without one.
+priv fn works_without_tag(effect: Effect) -> bool {
+    match effect {
+        .DoorBehind { .. } | .Light(_) | .BrightestLight | .DarkestLight | .Strobe | .Teleport | .Exit(_) => true
+        .QuietTeleport => true
+        _ => false
+    }
+}
+
+/// Sets a line off by the rules of Boom. Whoever uses it has made sure of the side. Returns whether it was a teleport
+/// that worked.
+priv fn touch_line(mut g: Game, id: MobjId, line: LineId, touch: Touch, behind: bool) -> bool {
+    let at = line.index.to_u64()
+    let special = g.level.lines[at].special
+    let user = g.mobjs[id.index.to_u64()].player
+    if touch == .Cross && user is .None {
+        if g.mobjs[id.index.to_u64()].kind is .Rocket | .Plasma | .Bfg | .Troopshot | .Headshot | .Bruisershot { return false }
+    }
+    if is_general(special) {
+        touch_general(mut g, id, line, touch)
+        return false
+    }
+    let known = match touch {
+        .Cross => crossed(special)
+        .Use => used(special)
+        .Shoot => shot(special)
+    }
+    if known is .None && later(special) is .Some((way, trigger)) && way == touch { known = .Some(trigger) }
+    let .Some(trigger) = known else { return false }
+    let can = if user is .Some(_) { !(special is 125 | 126 | 264 | 265 | 266 | 267 | 268 | 269) } else {
+        match touch {
+            .Cross => special is 4 | 10 | 39 | 88 | 97 | 125 | 126 | 207 | 208 | 243 | 244 | 262 | 263 | 264 | 265 | 266 | 267 | 268 | 269
+            .Use => special is 1 | 174 | 195 | 209 | 210 && g.level.lines[at].flags & SECRET_LINE == 0
+            .Shoot => special == 46
+        }
+    }
+    if !can || g.level.lines[at].tag == 0 && !works_without_tag(trigger.effect) { return false }
+    if trigger.key is .Some(key) && user is .Some(player) && lacks_key(mut g, player.to_u64(), key, trigger) { return false }
+    // The dead end no level.
+    if trigger.effect is .Exit(_) && g.mobjs[id.index.to_u64()].health <= 0 { return false }
+    let teleports = trigger.effect is .Teleport | .QuietTeleport | .LineTeleport { .. }
+    if teleports && behind { return false }
+    // Even a teleport that something blocks ends the list of lines, which its test has emptied.
+    if !start_effect(mut g, id, line, trigger) { return teleports && g.last_specials.is_empty() }
+    if touch == .Cross {
+        if !trigger.again { g.level.lines[at].special = 0 }
+    } else { change_switch(mut g, line, trigger.again) }
+    teleports
+}
+
+/// Bits 3 and 4 are the speed, 5 and 6 the kind and 8 and 9 the wait. A locked one only has two kinds and one wait.
+priv fn start_general_door(mut g: Game, sector: SectorId, special: i32) {
+    let speed = DOOR_SPEED << (special >> 3 & 3)
+    let kind: DoorKind = match special >> 5 & 3 {
+        0 => .Normal
+        1 => .Open
+        2 => .Reopen
+        _ => .Close
+    }
+    let is_locked = special < GENERAL_DOORS
+    if is_locked { kind = if special & 0x20 == 0 { .Normal } else { .Open } }
+    start_door(mut g, sector, kind, speed)
+    let door = g.doors.len() - 1
+    g.doors[door].wait = if is_locked { OPEN_TICS } else { match special >> 8 & 3 {
+        0 => 35
+        1 => OPEN_TICS
+        2 => 2 * OPEN_TICS
+        _ => CLOSED_TICS
+    } }
+    start_sound(mut g, if g.doors[door].motion == .Down { closing_sound(speed) } else { opening_sound(speed) }, .Sector(sector))
+}
+
+/// Bits 3 and 4 are the speed, 5 whose look it takes, 6 the direction, 7 to 9 the goal, 10 and 11 what changes, and
+/// 12 whether it crushes.
+@overflow(wrap)
+priv fn general_floor(g: Game, sector: SectorId, line: LineId, special: i32) -> Floor {
+    let l: view Level = g.level
+    let own: view Sector = l.sectors[sector.index.to_u64()]
+    let up = special & 0x40 != 0
+    let sign: i32 = if up { 1 } else { -1 }
+    let target = special >> 7 & 7
+    let goal = match target {
+        0 => highest_neighbour(l, sector)
+        1 => lowest_floor(l, sector)
+        2 => nearest_floor(l, sector, up)
+        3 => lowest_ceiling(l, sector)
+        4 => own.ceiling
+        5 => own.floor + sign * lowest_texture(g, sector)
+        6 => own.floor + sign * 24 * UNIT
+        _ => own.floor + sign * 32 * UNIT
+    }
+    let change = special >> 10 & 3
+    let look: Option<Surface> = .None
+    if change != 0 {
+        let model: Option<SectorId> = if special & 0x20 == 0 { .Some(l.lines[line.index.to_u64()].front_sector) }
+            else { neighbour_at(l, sector, goal, target == 3 || target == 4) }
+        if model is .Some(other) {
+            let model_look = surface(l, other)
+            look = .Some(match change {
+                1 => Surface { special: 0, ..model_look }
+                2 => Surface { special: own.special, ..model_look }
+                _ => model_look
+            })
+        }
+    }
+    Floor {
+        sector, up, goal, surface: look
+        speed: FLOOR_SPEED << (special >> 3 & 3)
+        crush: if special & 0x1000 != 0 { .Through } else { .Never }
+    }
+}
+
+/// The highest floor of a sector's neighbours, however low.
+priv fn highest_neighbour(l: Level, sector: SectorId) -> i32 {
+    let highest: Option<i32> = .None
+    for line in l.sectors[sector.index.to_u64()].lines {
+        let .Some(other) = neighbour(l, line, sector) else { continue }
+        let floor = l.sectors[other.index.to_u64()].floor
+        highest = .Some(std.num.max(highest ?? floor, floor))
+    }
+    highest ?? -32000 * UNIT
+}
+
+/// The next floor above or below that of a sector among its neighbours, or its own if there is none.
+priv fn nearest_floor(l: Level, sector: SectorId, up: bool) -> i32 {
+    let own = l.sectors[sector.index.to_u64()].floor
+    let next: Option<i32> = .None
+    for line in l.sectors[sector.index.to_u64()].lines {
+        let .Some(other) = neighbour(l, line, sector) else { continue }
+        let floor = l.sectors[other.index.to_u64()].floor
+        if up && floor > own { next = .Some(std.num.min(next ?? floor, floor)) }
+        if !up && floor < own { next = .Some(std.num.max(next ?? floor, floor)) }
+    }
+    next ?? own
+}
+
+/// The first neighbour whose floor or ceiling has a height.
+priv fn neighbour_at(l: Level, sector: SectorId, height: i32, by_ceiling: bool) -> Option<SectorId> {
+    for line in l.sectors[sector.index.to_u64()].lines {
+        let .Some(other) = neighbour(l, line, sector) else { continue }
+        let one: view Sector = l.sectors[other.index.to_u64()]
+        if (if by_ceiling { one.ceiling } else { one.floor }) == height { return .Some(other) }
+    }
+    .None
+}

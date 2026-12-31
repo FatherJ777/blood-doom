@@ -1,0 +1,12 @@
+namespace boom
+
+test "a picture that takes long leaves a note with the longest part first" {
+    let s = Stalls {}
+    spend(mut s, "window", 1000000)
+    spend(mut s, "keys", 1002000)
+    spend(mut s, "graphics card", 1702000)
+    spend(mut s, "keys", 1703000)
+    assert end_picture(mut s) == .Some("703 ms without a picture: graphics card 700, keys 3")
+    spend(mut s, "keys", 1709000)
+    assert end_picture(mut s) is .None
+}

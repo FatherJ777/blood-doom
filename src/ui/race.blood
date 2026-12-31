@@ -1,0 +1,157 @@
+namespace ui
+
+// The page of the menus for races. What the ghosts are the program finds out, see src/races.blood.
+
+/// What the next race is like: one level, from its start with a pistol, by the plain rules.
+pub struct Race {
+    pub doom2: bool = false
+    /// The level. The episode is 1 in DOOM II, and 0 as long as nobody has opened the page.
+    pub episode: u64 = 0
+    pub map: u64 = 1
+    pub skill: i32 = 4
+    /// Whom one can race there, and who is chosen.
+    pub ghosts: Vec<Ghost> = []
+    pub chosen: u64 = 0
+    /// Whether they have to be found anew. Whoever does it takes this back and calls `list_ghosts`.
+    pub asks: bool = false
+    /// The best time there, or empty.
+    pub own: str = ""
+}
+
+pub struct Ghost {
+    pub label: str
+    /// Its time, if that is known.
+    pub value: str = ""
+    pub hint: str
+    /// The file of the run, or empty for nobody and for the best run, which changes.
+    pub path: str = ""
+}
+
+pub fn Race.ghost_hint(r: Race, index: u64) -> str { if index < r.ghosts.len() { r.ghosts[index].hint.clone() } else { "" } }
+
+/// Takes the ghosts for the level. The one that was chosen stays if it is still there, and otherwise the first one is.
+pub fn Race.list_ghosts(mut r: Race, move ghosts: Vec<Ghost>) {
+    let before = if r.chosen < r.ghosts.len() { r.name() } else { "" }
+    r.ghosts = move ghosts
+    r.chosen = 0
+    for i in 0..r.ghosts.len() { if before != NOBODY && r.ghosts[i].label == before { r.chosen = i } }
+}
+
+/// Chooses the ghost with a file.
+pub fn Race.choose_file(mut r: Race, path: str) {
+    for i in 0..r.ghosts.len() { if r.ghosts[i].path == path { r.chosen = i } }
+}
+
+pub const NOBODY: str = "Nobody"
+pub const BEST: str = "Your best run"
+
+/// What the chosen ghost is called.
+pub fn Race.name(r: Race) -> str { if r.chosen < r.ghosts.len() { r.ghosts[r.chosen].label.clone() } else { NOBODY } }
+
+pub fn Race.path(r: Race) -> str { if r.chosen < r.ghosts.len() { r.ghosts[r.chosen].path.clone() } else { "" } }
+
+pub fn Menu.open_race(mut m: Menu) {
+    // So that one key starts it.
+    m.item = 0
+    m.race.asks = true
+    if m.race.episode != 0 || m.levels.is_empty() { return }
+    m.race.episode = m.levels[0].episode
+    m.race.map = m.levels[0].maps[0]
+}
+
+/// Opens the page without a sound.
+pub fn Menu.show_race(mut m: Menu) { m.show(.Race) }
+
+pub fn Menu.start_race(mut m: Menu) {
+    m.wishes.push(.Race)
+    m.open = false
+}
+
+/// Letters for which there is room beside the label.
+priv const GHOST_LETTERS: u64 = 18
+/// The most letters of the name of a run to export, and those it can have, in the order of the arrow keys.
+priv const RUN_LETTERS: u64 = 16
+priv const LETTERS_OF_NAMES: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- "
+
+pub fn is_name_letter(c: u8) -> bool { std.bytes.of_str(LETTERS_OF_NAMES).contains(c) }
+
+pub fn Menu.race_items(m: Menu) -> Vec<Item> {
+    let r: view Race = m.race
+    [
+        text_row("Start race", "", .RaceStart)
+        text_row("Level", level_name(r.doom2, r.episode, r.map), .RaceLevel)
+        text_row("Difficulty", SKILL_NAMES[r.skill.to_u64() - 1], .RaceSkill)
+        text_row("Ghost", shortened(r.name()), .Go(.Ghosts))
+        text_row("Export my best run", if m.naming is .Some(name) { "${name}_" } else if r.own == "" { "None yet" } else { r.own.clone() }, .ExportRun)
+        text_row("Open runs folder", "", .OpenGhosts)
+    ]
+}
+
+priv fn shortened(name: str) -> str { if name.len() > GHOST_LETTERS { "${name[..GHOST_LETTERS - 2].clone()}.." } else { name.clone() } }
+
+/// The runs for the level.
+pub fn Menu.ghost_items(m: Menu) -> Vec<Item> {
+    [text_row(shortened(m.race.ghosts[i].label), m.race.ghosts[i].value, .Ghost { index: i }) for i in 0..m.race.ghosts.len()]
+}
+
+/// Takes a ghost, and goes back to the page with the race.
+pub fn Menu.take_ghost(mut m: Menu, index: u64) {
+    m.race.chosen = index
+    m.show(.Race)
+}
+
+/// Asks for a name for the file, if there is a run.
+pub fn Menu.name_run(mut m: Menu) { if m.race.own == "" { m.sound(.Oof) } else { m.naming = .Some("") } }
+
+/// A key while somebody types that name. The arrow keys can do it all, for those who have a controller.
+pub fn Menu.type_name(mut m: Menu, key: MenuKey) {
+    let name = if m.naming is .Some(typed) { typed.clone() } else { "" }
+    let last = if name == "" { "" } else { name[..name.len() - 1].clone() }
+    match key {
+        .Escape => {
+            m.naming = .None
+            return
+        }
+        .Enter => {
+            m.naming = .None
+            m.exports = .Some(name.clone())
+            m.sound(.Pistol)
+            return
+        }
+        .Backspace | .Left => name = last
+        .Character(c) => if name.len() < RUN_LETTERS && is_name_letter(c) { name.push(std.text.from_scalar(c.to_u32())) }
+        .Right => if name.len() < RUN_LETTERS { name.push("A") }
+        .Up | .Down => {
+            let all = std.bytes.of_str(LETTERS_OF_NAMES)
+            let at: u64 = if key == .Down { all.len() - 1 } else { 1 }
+            if name != "" { for i in 0..all.len() { if all[i] == name.byte(name.len() - 1) { at = i } } }
+            let next = (at + if key == .Down { 1 } else { all.len() - 1 }) % all.len()
+            name = "$last${std.text.from_scalar(all[next].to_u32())}"
+        }
+        _ => {}
+    }
+    m.naming = .Some(name.clone())
+}
+
+pub fn Menu.name_hint(m: Menu) -> str {
+    if m.pad() is .Some(playstation) { "UP, DOWN: LETTER   RIGHT: NEXT   ${button(.South, playstation)}: DONE" } else { "TYPE A NAME, THEN PRESS ENTER." }
+}
+
+pub fn Menu.adjust_race(mut m: Menu, act: Act, up: bool) {
+    if act == .RaceSkill {
+        m.race.skill = std.num.clamp(if up { m.race.skill + 1 } else { m.race.skill - 1 }, 1, 5)
+    } else {
+        // All maps of all pages of the level select in a row.
+        let all: Vec<(u64, u64)> = []
+        for group in m.levels {
+            for map in group.maps { all.push((group.episode, map)) }
+        }
+        if all.is_empty() { return }
+        let at: u64 = 0
+        for i in 0..all.len() { if all[i].0 == m.race.episode && all[i].1 == m.race.map { at = i } }
+        let (episode, map) = all[(at + if up { 1 } else { all.len() - 1 }) % all.len()]
+        m.race.episode = episode
+        m.race.map = map
+    }
+    m.race.asks = true
+}

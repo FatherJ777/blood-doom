@@ -1,0 +1,434 @@
+namespace draw
+
+// The weapon wheel, and the row of weapons that the mouse wheel goes through. They lie over the finished picture in the
+// monitor's own pixels. The icons are the pictures of the guns in the player's WAD files.
+
+/// A pixel of an icon that shows what is behind it.
+priv const HOLE: u16 = 256
+/// Where the letters follow the weapons in `SelectorArt.pictures`: `!` to `_`.
+priv const LETTERS: u64 = 9
+priv const LETTER_COUNT: u64 = 63
+/// The width of a letter without a picture.
+priv const SPACE: f64 = 4.0
+
+/// The pictures of the weapons as they lie on the floor. Nobody drops the first two, so theirs are those in the hand.
+priv const ICONS: [str; 9] = ["PUNGC0", "PISGA0", "SHOTA0", "MGUNA0", "LAUNA0", "PLASA0", "BFUGA0", "CSAWA0", "SGN2A0"]
+priv const WEAPON_NAMES: [str; 9] = [
+    "FIST", "PISTOL", "SHOTGUN", "CHAINGUN", "ROCKET LAUNCHER", "PLASMA RIFLE", "BFG 9000", "CHAINSAW", "SUPER SHOTGUN"
+]
+
+/// Colours, as red, green and blue.
+priv const PANEL: u32 = 0x0e0b0a
+priv const PANEL_RIM: u32 = 0x4a3f36
+priv const MARKED: u32 = 0x7a120c
+priv const MARKED_RIM: u32 = 0xff4a24
+priv const WHITE: u32 = 0xf4ece0
+priv const GREY: u32 = 0xa89c8c
+priv const WARNING: u32 = 0xff5038
+
+/// The parts of the wheel in heights of the picture.
+priv const OUTER: f64 = 0.36
+priv const INNER: f64 = 0.155
+priv const HUB: f64 = 0.145
+priv const RIM: f64 = 0.005
+priv const SPLIT: f64 = 0.006
+
+/// The marks of a pixel of the wheel, over its cover in the low byte: the hub, or a slice and whether it is in the rim.
+priv const IN_HUB: u16 = 0x8000
+priv const IN_RIM: u16 = 0x4000
+
+/// A picture without the empty edges.
+priv struct Icon {
+    priv width: u64 = 0
+    priv height: u64 = 0
+    /// How far down it starts.
+    priv down: i64 = 0
+    /// Colours of the palette, or `HOLE`.
+    priv pixels: Vec<u16> = []
+}
+
+pub struct SelectorArt {
+    priv pictures: Vec<Icon>
+    /// The shape of the wheel for one size and number of slices.
+    priv ring: Vec<u16> = []
+    priv side: u64 = 0
+    priv slices: u64 = 0
+}
+
+/// One weapon of the wheel or the row.
+@derive(Copy)
+pub struct Slot {
+    pub weapon: play.Weapon
+    pub carried: bool
+    /// What is left for it, and whether that is enough for a shot.
+    pub ammo: Option<i32>
+    pub loaded: bool
+}
+
+/// What shows now.
+pub struct SelectorView {
+    pub slots: Vec<Slot> = []
+    pub marked: u64 = 0
+    /// How far the wheel and the row have come up, 0 to 1.
+    pub wheel: f64 = 0.0
+    pub row: f64 = 0.0
+    /// Where the wheel is pointed at, to the right and down, 0 to 1.
+    pub right: f64 = 0.0
+    pub down: f64 = 0.0
+    /// Whether the picture under the wheel gets darker.
+    pub dims: bool = false
+    /// The middle of the wheel, in heights of the picture.
+    pub middle: f64 = 0.5
+}
+
+@derive(Copy)
+priv enum Paint {
+    Own
+    Flat(u32)
+    /// A colour as bright as the picture.
+    Lit(u32)
+}
+
+/// A picture at a place, with so many pixels for each of its own.
+@derive(Copy)
+priv struct Stamp {
+    priv picture: u64
+    priv left: f64
+    priv top: f64
+    priv scale: f64
+    priv paint: Paint
+    /// 0 to 256.
+    priv alpha: u32
+}
+
+@derive(Copy)
+priv struct Panel {
+    priv left: i64
+    priv top: i64
+    priv right: i64
+    priv bottom: i64
+    priv colour: u32
+    priv alpha: u32
+}
+
+pub fn SelectorArt.new(w: wad.Wad) -> SelectorArt {
+    let out = SelectorArt { pictures: [] }
+    for name in ICONS { out.pictures.push(read_icon(w, name)) }
+    for number in 33..33 + LETTER_COUNT { out.pictures.push(read_icon(w, "STCFN0$number")) }
+    out
+}
+
+/// Reads a picture. One that is missing or broken stays empty, and the names still tell the weapons apart.
+priv fn read_icon(w: wad.Wad, name: str) -> Icon {
+    let .Some(lump) = w.find(std.bytes.of_str(name)) else { return Icon {} }
+    let data = w.bytes(lump) catch { _ => return Icon {} }
+    if data.len() < 8 { return Icon {} }
+    let width = std.bytes.load_u16_le(data, 0).to_u64()
+    let height = std.bytes.load_u16_le(data, 2).to_u64()
+    if width == 0 || height == 0 || width > 1024 || height > 1024 || data.len() < 8 + width * 4 { return Icon {} }
+    let whole: Vec<u16> = Vec.filled(width * height, HOLE)
+    let (left, right, top, bottom) = (width, 0u64, height, 0u64)
+    for column in 0..width {
+        let at = std.bytes.load_u32_le(data, 8 + column * 4).to_u64()
+        while at + 1 < data.len() && data[at] != 255 {
+            let first = data[at].to_u64()
+            let count = data[at + 1].to_u64()
+            for row in 0..count {
+                if first + row >= height || at + 3 + row >= data.len() { break }
+                whole[(first + row) * width + column] = data[at + 3 + row].to_u16()
+                left = std.num.min(left, column)
+                right = std.num.max(right, column + 1)
+                top = std.num.min(top, first + row)
+                bottom = std.num.max(bottom, first + row + 1)
+            }
+            at += count + 4
+        }
+    }
+    if left >= right { return Icon {} }
+    let out = Icon { width: right - left, height: bottom - top, down: top.to_i64() - std.bytes.load_i16_le(data, 6).to_i64() }
+    for row in top..bottom {
+        for column in left..right { out.pixels.push(whole[row * width + column]) }
+    }
+    out
+}
+
+/// The slice of a wheel at a direction to the right and down. The first one is at the top, and they go clockwise.
+pub fn slice_at(right: f64, down: f64, slices: u64) -> u64 {
+    let turn = std.f64.atan2(right, -down) / 6.283185307179586
+    if turn < 0.0 { turn += 1.0 }
+    std.f64.floor(turn * slices.to_f64() + 0.5).to_i64().to_u64() % slices
+}
+
+/// How much of a pixel is inside, if its middle is so far from the edge.
+@inline
+priv fn cover_of(inside: f64) -> f64 { std.num.clamp(inside + 0.5, 0.0, 1.0) }
+
+/// Finds which part of the wheel each pixel belongs to.
+priv fn SelectorArt.shape(mut s: SelectorArt, height: u64, slices: u64) needs { std.tasks.Tasks } {
+    let h = height.to_f64()
+    let side = (h * OUTER * 2.0).to_i64().to_u64() + 2
+    if s.side == side && s.slices == slices { return }
+    s.side = side
+    s.slices = slices
+    s.ring = Vec.filled(side * side, 0u16)
+    let middle = side.to_f64() / 2.0
+    let half = 3.141592653589793 / slices.to_f64()
+    std.tasks.par_for_chunks_mut(mut s.ring.view_of_mut(), side * BAND) { band, mut rows =>
+        for at in 0..rows.len() {
+            let x = (at % side).to_f64() + 0.5 - middle
+            let y = (band * BAND + at / side).to_f64() + 0.5 - middle
+            let away = std.f64.hypot(x, y)
+            if away > h * OUTER + 1.0 { continue }
+            if away < h * HUB + 1.0 {
+                rows[at] = IN_HUB | (cover_of(h * HUB - away) * 255.0).to_i32().to_u16()
+                continue
+            }
+            let slice = slice_at(x, y, slices)
+            let turn = std.f64.atan2(x, -y) - slice.to_f64() * 2.0 * half
+            if turn < -3.141592653589793 { turn += 6.283185307179586 }
+            let aside = std.f64.abs(turn)
+            let cover = cover_of(h * OUTER - away) * cover_of(away - h * INNER) * cover_of(away * std.f64.sin(half - aside) - h * SPLIT / 2.0)
+            let rim = if away > h * (OUTER - RIM) { IN_RIM } else { 0u16 }
+            rows[at] = rim | slice.to_u16() << 8 | (cover * 255.0).to_i32().to_u16()
+        }
+    }
+}
+
+/// Lays a colour over another one, with an `alpha` of 0 to 256.
+@inline
+@overflow(wrap)
+priv fn blend(under: u32, over: u32, alpha: u32) -> u32 {
+    let rest = 256 - alpha
+    let outer = ((under & 0xff00ff) * rest + (over & 0xff00ff) * alpha) >> 8 & 0xff00ff
+    let green = ((under & 0xff00) * rest + (over & 0xff00) * alpha) >> 8 & 0xff00
+    // How much shows through, if the graphics card paints what is below.
+    let open = (under >> 24) * rest >> 8 << 24
+    outer | green | open
+}
+
+priv fn alpha(part: f64) -> u32 { (std.num.clamp(part, 0.0, 1.0) * 256.0).to_i32().to_u32() }
+
+/// Adds a text around a middle, with its letters' top at `top`.
+priv fn SelectorArt.write(s: SelectorArt, mut stamps: Vec<Stamp>, text: str, middle: f64, top: f64, scale: f64, colour: u32, alpha: u32) {
+    let width = 0.0
+    for c in std.bytes.of_str(text) { width += s.letter_width(c) * scale }
+    let left = middle - width / 2.0
+    for c in std.bytes.of_str(text) {
+        if c > ' ' && c <= '_' {
+            let picture = LETTERS + (c - '!').to_u64()
+            let place = top + s.pictures[picture].down.to_f64() * scale
+            stamps.push(Stamp { picture, left: left + scale, top: place + scale, scale, paint: .Flat(0), alpha: alpha * 3 / 4 })
+            stamps.push(Stamp { picture, left, top: place, scale, paint: .Lit(colour), alpha })
+        }
+        left += s.letter_width(c) * scale
+    }
+}
+
+priv fn SelectorArt.letter_width(s: SelectorArt, c: u8) -> f64 {
+    if c <= ' ' || c > '_' { return SPACE }
+    let icon: view Icon = s.pictures[LETTERS + (c - '!').to_u64()]
+    if icon.width == 0 { SPACE } else { icon.width.to_f64() + 1.0 }
+}
+
+/// Adds the icon of a weapon around a middle, as large as fits. One that the player lacks is a shadow.
+priv fn SelectorArt.show(s: SelectorArt, mut stamps: Vec<Stamp>, slot: Slot, x: f64, y: f64, width: f64, height: f64, part: f64) {
+    let picture = slot.weapon.index()
+    let icon: view Icon = s.pictures[picture]
+    if icon.width == 0 {
+        let scale = height / 40.0
+        s.write(mut stamps, WEAPON_NAMES[picture], x, y - 4.0 * scale, scale, if slot.carried { WHITE } else { GREY }, alpha(if slot.carried { part } else { part * 0.4 }))
+        return
+    }
+    let scale = std.num.min(width / icon.width.to_f64(), height / icon.height.to_f64())
+    let left = x - icon.width.to_f64() * scale / 2.0
+    let top = y - icon.height.to_f64() * scale / 2.0
+    if !slot.carried {
+        stamps.push(Stamp { picture, left, top, scale, paint: .Flat(0), alpha: alpha(part * 0.55) })
+        return
+    }
+    let drop = height / 24.0
+    stamps.push(Stamp { picture, left: left + drop, top: top + drop, scale, paint: .Flat(0), alpha: alpha(part * 0.5) })
+    stamps.push(Stamp { picture, left, top, scale, paint: .Own, alpha: alpha(if slot.loaded { part } else { part * 0.6 }) })
+}
+
+/// Lays the wheel and the row over the picture that `paint` has made.
+pub fn Wide.draw_selector(mut r: Wide, mut s: SelectorArt, v: SelectorView) needs { std.tasks.Tasks } {
+    if r.width == 0 || v.slots.is_empty() || v.wheel <= 0.0 && v.row <= 0.0 { return }
+    let stamps: Vec<Stamp> = []
+    let panels: Vec<Panel> = []
+    let h = r.height.to_f64()
+    let wide = r.width.to_f64()
+    // The original's picture can have pixels that are taller than wide. The icons then are a little narrow.
+    if v.wheel > 0.0 {
+        s.shape(r.height, v.slots.len())
+        place_wheel(s, mut stamps, v, wide / 2.0, h)
+    } else {
+        place_row(s, mut stamps, mut panels, v, wide / 2.0, h)
+    }
+    let pixels = std.mem.take(mut r.pixels)
+    let (all, art): (view Wide, view SelectorArt) = (r, s)
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), r.stride * BAND) { band, mut rows =>
+        let top = (band * BAND).to_i64()
+        if v.wheel > 0.0 { paint_wheel(all, art, v, mut rows, top) }
+        for panel in panels { paint_panel(all, panel, mut rows, top) }
+        for stamp in stamps { paint_stamp(all, art, stamp, mut rows, top) }
+    }
+    r.pixels = move pixels
+    r.inked = Vec.filled(r.inked.len(), true)
+}
+
+priv fn ammo_colour(slot: Slot) -> u32 { if slot.loaded { GREY } else { WARNING } }
+
+priv fn place_wheel(s: SelectorArt, mut stamps: Vec<Stamp>, v: SelectorView, middle: f64, h: f64) {
+    let count = v.slots.len()
+    let away = h * (OUTER + INNER) / 2.0
+    for i in 0..count {
+        let slot = v.slots[i]
+        let turn = i.to_f64() / count.to_f64() * 6.283185307179586
+        let x = middle + std.f64.sin(turn) * away
+        let y = h * v.middle - std.f64.cos(turn) * away
+        let size = if i == v.marked { 1.18 } else { 1.0 }
+        let raised = if slot.carried && slot.ammo.is_some() { h * 0.014 } else { 0.0 }
+        s.show(mut stamps, slot, x, y - raised, h * 0.155 * size, h * 0.082 * size, v.wheel)
+        if slot.carried && slot.ammo is .Some(left) {
+            s.write(mut stamps, "$left", x, y + h * 0.037, h / 400.0, if i == v.marked && slot.loaded { WHITE } else { ammo_colour(slot) }, alpha(v.wheel))
+        }
+    }
+    if v.marked >= count { return }
+    let slot = v.slots[v.marked]
+    let name = WEAPON_NAMES[slot.weapon.index()].clone()
+    // A long name takes two lines.
+    let words = if name.len() > 9 { name.split(" ") } else { Vec.filled(1, name.clone()) }
+    let scale = h / 300.0
+    let line = scale * 10.0
+    let rows = words.len().to_f64() + if slot.ammo.is_some() { 1.3 } else { 0.0 }
+    let y = h * v.middle - rows * line / 2.0
+    for word in words {
+        s.write(mut stamps, word, middle, y, scale, WHITE, alpha(v.wheel))
+        y += line
+    }
+    if slot.ammo is .Some(left) { s.write(mut stamps, "$left", middle, y + line * 0.3, scale * 1.2, ammo_colour(slot), alpha(v.wheel)) }
+}
+
+/// The weapons that the player has, from left to right.
+priv fn place_row(s: SelectorArt, mut stamps: Vec<Stamp>, mut panels: Vec<Panel>, v: SelectorView, middle: f64, h: f64) {
+    let carried: Vec<u64> = [i for i in 0..v.slots.len() if v.slots[i].carried]
+    let step = h * 0.118
+    let left = middle - step * carried.len().to_f64() / 2.0
+    let top = h * 0.075
+    for i in carried {
+        let slot = v.slots[i]
+        let marked = i == v.marked
+        let edge = h * 0.003
+        let (x1, x2, y2) = (left + edge, left + step - edge, top + h * 0.088)
+        let (from, to, down) = (std.f64.floor(x1).to_i64(), std.f64.floor(x2).to_i64(), std.f64.floor(y2).to_i64())
+        let up = std.f64.floor(top).to_i64()
+        panels.push(Panel { left: from, top: up, right: to, bottom: down, colour: if marked { MARKED } else { PANEL }, alpha: alpha(v.row * if marked { 0.8 } else { 0.55 }) })
+        if marked {
+            let thick = std.num.max((h * 0.004).to_i64(), 1)
+            panels.push(Panel { left: from, top: down - thick, right: to, bottom: down, colour: MARKED_RIM, alpha: alpha(v.row) })
+        }
+        let raised = if slot.ammo.is_some() { h * 0.009 } else { 0.0 }
+        s.show(mut stamps, slot, left + step / 2.0, top + h * 0.044 - raised, h * 0.1, h * 0.05, v.row)
+        if slot.ammo is .Some(count) {
+            s.write(mut stamps, "$count", left + step / 2.0, top + h * 0.066, h / 480.0, if marked && slot.loaded { WHITE } else { ammo_colour(slot) }, alpha(v.row))
+        }
+        if marked { s.write(mut stamps, WEAPON_NAMES[slot.weapon.index()], middle, top + h * 0.1, h / 330.0, WHITE, alpha(v.row)) }
+        left += step
+    }
+}
+
+/// Darkens the picture, and lays the wheel over it.
+@overflow(wrap)
+priv fn paint_wheel(r: Wide, s: SelectorArt, v: SelectorView, mut out: [u32], first: i64) {
+    let (width, stride) = (r.width.to_i64(), r.stride.to_i64())
+    let rows = out.len().to_i64() / stride
+    if v.dims {
+        let dark = alpha(v.wheel * 0.38)
+        for at in 0..out.len() { out[at] = blend(out[at], 0, dark) }
+    }
+    let side = s.side.to_i64()
+    let left = (width - side) / 2
+    let top = (r.height.to_f64() * v.middle).to_i64() - side / 2
+    let fade = alpha(v.wheel)
+    let colours: Vec<(u32, u32, u32, u32)> = []
+    for i in 0..v.slots.len() {
+        colours.push(if i == v.marked { (MARKED, 222, MARKED_RIM, 256) } else if v.slots[i].carried { (PANEL, 212, PANEL_RIM, 235) } else { (PANEL, 130, PANEL, 160) })
+    }
+    let from = std.num.max(-left, 0)
+    let to = std.num.min(side, width - left)
+    for y in std.num.max(first, top)..std.num.min(first + rows, top + side) {
+        let source = (y - top) * side
+        let row = (y - first) * stride + left
+        for x in from..to {
+            let mark = s.ring[(source + x).to_u64()]
+            let cover = (mark & 255).to_u32()
+            if cover == 0 { continue }
+            let (colour, strength) = if mark & IN_HUB != 0 { (PANEL, 218u32) } else {
+                let (inside, strong, rim, bright) = colours[(mark >> 8 & 15).to_u64()]
+                if mark & IN_RIM != 0 { (rim, bright) } else { (inside, strong) }
+            }
+            let at = (row + x).to_u64()
+            out[at] = blend(out[at], colour, strength * cover * fade / 65280)
+        }
+    }
+    // A dot shows where the mouse points.
+    let away = std.f64.hypot(v.right, v.down)
+    if away < 0.05 { return }
+    let h = r.height.to_f64()
+    let reach = h * (HUB - 0.012) * std.num.min(away, 1.0) / away
+    let (x, y, size) = (r.width.to_f64() / 2.0 + v.right * reach, h * v.middle + v.down * reach, h * 0.006)
+    for row in std.num.max((y - size - 1.0).to_i64(), first)..std.num.min((y + size + 2.0).to_i64(), first + rows) {
+        for column in (x - size - 1.0).to_i64()..(x + size + 2.0).to_i64() {
+            if column < 0 || column >= width { continue }
+            let cover = cover_of(size - std.f64.hypot(column.to_f64() + 0.5 - x, row.to_f64() + 0.5 - y))
+            let at = ((row - first) * stride + column).to_u64()
+            out[at] = blend(out[at], MARKED_RIM, alpha(cover * v.wheel))
+        }
+    }
+}
+
+priv fn paint_panel(r: Wide, p: Panel, mut out: [u32], first: i64) {
+    let (width, stride) = (r.width.to_i64(), r.stride.to_i64())
+    let rows = out.len().to_i64() / stride
+    for y in std.num.max(p.top, first)..std.num.min(p.bottom, first + rows) {
+        for x in std.num.max(p.left, 0)..std.num.min(p.right, width) {
+            let at = ((y - first) * stride + x).to_u64()
+            out[at] = blend(out[at], p.colour, p.alpha)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn paint_stamp(r: Wide, s: SelectorArt, stamp: Stamp, mut out: [u32], first: i64) {
+    let icon: view Icon = s.pictures[stamp.picture]
+    if icon.width == 0 || stamp.scale <= 0.0 { return }
+    let (width, stride) = (r.width.to_i64(), r.stride.to_i64())
+    let rows = out.len().to_i64() / stride
+    let top = std.num.max(std.f64.floor(stamp.top).to_i64(), first)
+    let end = std.num.min(std.f64.floor(stamp.top + icon.height.to_f64() * stamp.scale).to_i64() + 1, first + rows)
+    let left = std.num.max(std.f64.floor(stamp.left).to_i64(), 0)
+    let right = std.num.min(std.f64.floor(stamp.left + icon.width.to_f64() * stamp.scale).to_i64() + 1, width)
+    for y in top..end {
+        let row = (y.to_f64() + 0.5 - stamp.top) / stamp.scale
+        if row < 0.0 || row >= icon.height.to_f64() { continue }
+        let source = row.to_i64().to_u64() * icon.width
+        for x in left..right {
+            let column = (x.to_f64() + 0.5 - stamp.left) / stamp.scale
+            if column < 0.0 || column >= icon.width.to_f64() { continue }
+            let index = icon.pixels[source + column.to_i64().to_u64()]
+            if index == HOLE { continue }
+            let own = r.plain[index.to_u64()]
+            let colour = match stamp.paint {
+                .Own => own
+                .Flat(flat) => flat
+                .Lit(colour) => {
+                    let light = std.num.max(std.num.max(own >> 16 & 255, own >> 8 & 255), own & 255)
+                    blend(0, colour, light + (light >> 7))
+                }
+            }
+            let at = ((y - first) * stride + x).to_u64()
+            out[at] = blend(out[at], colour, stamp.alpha)
+        }
+    }
+}

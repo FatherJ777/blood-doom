@@ -1,0 +1,1156 @@
+namespace boom
+
+/// Tics in a second.
+priv const RATE: u64 = 35
+/// If the machine was busy for longer, the game goes on where it was.
+priv const MOST_TICS: u64 = 4
+/// How many keys one tic takes from SDL. The rest waits for the next one. A script has room for 60 events
+/// in a tic, and a lost focus can let go of all keys at once.
+priv const MOST_KEYS: u64 = 30
+/// How many events wait for a tic while the weapon wheel is open. The rest stays with SDL.
+priv const MOST_WAITING: u64 = 1000
+/// How long the last sound has before the program ends, 1.5 seconds.
+priv const QUIT_TICS: u64 = 53
+
+/// The microseconds after which a freed mouse counts.
+priv const SETTLED: u64 = 150000
+
+/// What a person does at the window.
+/// How much faster a replay can run.
+priv const FAST: u64 = 8
+
+priv struct Player {
+    /// While another window has the focus, the mouse does not count.
+    priv focused: bool = false
+    /// Whether the controller counts, which it can also do without the focus.
+    priv pad_counts: bool = false
+    priv attention: Attention = Attention {}
+    /// A note about the program that took the focus.
+    priv lost_to: Option<str> = .None
+    priv quit: bool = false
+    /// Whether the mouse belongs to the game, and since when it is free. Then it points at the rows of the menus.
+    priv captured: bool = false
+    priv free_since: u64 = 0
+    /// How the window lies on the screen, and where the picture is in it.
+    priv mode: sdl.Mode = .Borderless
+    priv place: [i32; 4] = [0; 4]
+    /// How far to the right the mouse went for the last tic.
+    priv moved: i32 = 0
+    /// Everything so far, as lines of an input script.
+    priv script: str = ""
+    /// The events of `--input`, and the next one of them.
+    priv events: Script = Script {}
+    priv next: u64 = 0
+    priv pad: PadPlayer = PadPlayer {}
+    priv pointer: Pointer = Pointer {}
+    /// The arrow key that somebody holds on a long bar, and how long.
+    priv slides: Option<Key> = .None
+    priv repeat: Repeat = Repeat {}
+    /// What has come in for the next tic, while the weapon wheel looked for its own events.
+    priv waiting: Vec<sdl.Event> = []
+    /// Files that somebody has dropped on the window, and whether all of them are here.
+    priv dropped: Vec<str> = []
+    priv has_dropped: bool = false
+}
+
+/// Runs a level or the title sequence in a window until it is closed, the menu ends the program or the demo of
+/// `-playdemo` is over. Then the settings go into the file. Gives the game that somebody has chosen to play next.
+priv fn play_live(move files: wad.Wad, options: Options, settings: Settings, path: str, mut library: Library, mut stage: Stage) -> Option<Choice> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, sdl.Sdl, sdl.Copier, sdl.Calls, draw.Pieces, std.tasks.Tasks } fails { Error, sdl.Error, std.sys.IoError } {
+    let run = Run {}
+    let data = move files
+    let trouble = if options.horde { horde.prepare(mut data, mut run) } else { "" }
+    if trouble != "" { fail Error { message: trouble } }
+    let art = read_art(move data, options)?
+    let w: view wad.Wad = art.wad
+    let g = new_game(art, options)?
+    let a = new_app(settings)
+    a.cheats.changed = art.tables.codes.clone()
+    a.run = move run
+    a.menu.horde = options.horde
+    if options.wave != "" { a.run.first = std.num.max(leading_number(options.wave), 1).to_u64() }
+    a.menu.compares = options.compare
+    a.run.cores = std.tasks.Tasks.width()
+    a.run.seed = if options.input == "" { sdl.now() } else { 1 }
+    a.extras = extras(options)
+    a.menu.rules = ui.Rules { fast: options.fast, respawn: options.respawn, nomonsters: options.nomonsters }
+    a.controls.turbo = options.turbo
+    a.menu.live = true
+    a.rewind.allowed = options.record == "" && options.record_script == "" && options.demo == "" && options.replay == ""
+    a.replay_folder = "${library.home}replays/"
+    if !options.horde { open_folder(mut a, w, g, options, library.home) }
+    a.race_folder = "${library.home}races/${folder_of(options.iwad, set_apart(options))["saves/".len()..].clone()}"
+    a.menu.race.doom2 = g.doom2
+    let speaker: Option<sdl.Speaker> = .None
+    if stage.speaker is .Some(_) { speaker = stage.speaker } else if !options.nosound {
+        speaker = try { .Some(sdl.open_speaker()?) } catch {
+            sdl.Error { message } => {
+                std.sys.Stdio.eprintln("boom: $message, so the game is silent")
+                .None
+            }
+        }
+    }
+    stage.speaker = speaker
+    a.mixer.muted = speaker is .None
+    if speaker is .Some(_) { set_up_sound(mut a, g, options, [library.home.clone(), library.shipped.clone()])? }
+    let s = new_screen(w, settings)?
+    let map = "title"
+    if in_level(options) {
+        let number = first_map(w, options)?
+        if options.demo != "" {
+            let demo = read_demo(options.demo, demo_data(w, options.demo)?)?
+            g = demo_game(art, options, demo)?
+            a.title = Title { on: true, due: false, single: true }
+            a.map.shows_all = true
+            take_demo(mut a.title, demo)
+            number = demo_map(demo)
+        }
+        if options.skill != "" { g.skill = skill(options.skill)? }
+        map = map_name(w, limited(w, g, number))
+        start_game(mut a, mut s, mut g, art, map, 0)?
+        follow_changes(mut a, w)?
+        a.recording = start_recording(options, g)?
+        a.saves_start = options.demo == "" && a.menu.has(.Autosave)
+    } else {
+        a.title.on = true
+        // A broken title picture or palette stops the program before there is a window.
+        draw_title(mut s, g, w, "TITLEPIC", false)?
+        if options.loadgame != "" { load_first(mut a, options.loadgame)? }
+    }
+
+    if a.menu.horde && a.title.on && options.replay == "" { a.menu.show_start() }
+    if options.replay != "" { watch_replay(mut a, mut s, mut g, art, options, options.replay, 0)? }
+
+    s.live = true
+    let now = Choice { iwad: options.iwad.clone(), files: options.files.clone(), horde: options.horde }
+    if std.mem.take(mut library.asks) { a.menu.show_games() }
+    if std.mem.take(mut library.shows_menu) { a.menu.show_main() }
+    let notice = std.mem.take(mut library.notice)
+    if notice != "" { a.menu.tell(notice) }
+    tell_notes(mut a.menu, art.tables.notes, library.home)
+    if options.windowed { a.menu.set_extra(.Windowed, 1) }
+    if options.novert { a.menu.set_extra(.MouseWalks, 0) }
+    let player = Player { mode: sdl.mode_of(a.menu.extra(.Windowed)) }
+    let (window, pad) = enter_stage(mut stage, mut player, mut a, options)?
+    // The next game goes on with them, also after a failure.
+    defer leave_stage(mut stage, move window, move pad, player, a)
+    let smooth = Smooth {}
+    let wide = draw.Wide.new()
+    let playpal = lump(w, "PLAYPAL")?
+    let models = if options.voxels != "" { find_models(options.voxels, playpal, art.tables) } else { ticked_models(library.home, options.packs, playpal, art.tables) }
+    a.menu.has_voxels = !models.is_empty()
+    wide.models = move models
+    let icons = draw.SelectorArt.new(w)
+    // Whether there is a picture yet, how many there were, and since when.
+    let drawn = false
+    let shown: u64 = 0
+    let drawing: u64 = 0
+    let different: u64 = 0
+    let last: Vec<u32> = []
+    let slowest: u64 = 0
+    // The time for all tics that the game ran, and for the longest one.
+    let playing: u64 = 0
+    let longest: u64 = 0
+    // The time from each picture to the next one.
+    let gaps: Vec<u64> = []
+    let ended: u64 = 0
+    let start = sdl.now()
+    player.attention.works = !options.hidden && options.frames == 0 && options.input == ""
+    if options.input != "" {
+        let input = read_text(options.input)?
+        player.events = read_script(input) catch {
+            Error { message } => fail Error { message: "${options.input}: $message" }
+        }
+    }
+    // A run that has led to this game, or that somebody has opened the program with.
+    let retries = false
+    if library.run != "" && !a.menu.horde {
+        player.dropped = [std.mem.take(mut library.run)]
+        player.has_dropped = true
+        retries = library.led
+        library.led = false
+    }
+    let failure: Option<str> = .None
+    // What to play next, if somebody has dropped that on the window.
+    let wanted: Option<Choice> = .None
+    let tic: u64 = 0
+    let clock = new_flow(sdl.now())
+    let drag = Drag {}
+    let kept = settings_file(settings).into_vec()
+    // A screen wipe under an open menu, or in the title sequence.
+    let melt: Option<ui.Wipe> = .None
+    let stalls = Stalls {}
+    while !player.quit && failure is .None {
+        spend(mut stalls, "game", sdl.now())
+        // The sound of each tic.
+        let made: Vec<std.bytes.Bytes> = []
+        if IN_PAGE && tic % RATE == 0 { keep_settings(path, current_settings(a, s), mut kept) }
+        let mode = sdl.mode_of(a.menu.extra(.Windowed))
+        if player.mode != mode {
+            window.set_mode(mode)
+            player.mode = mode
+        }
+        player.free_mouse(a)
+        spend(mut stalls, "window", sdl.now())
+        clock.slows = drawn && turn_wheel(mut player, mut a, g, pad, sdl.now()) && a.menu.has(.SlowWheel) && !a.race.on
+        // One reading of the time for both, or a picture could show a tic too early.
+        let due = if drawn { move_clock(mut clock, sdl.now()) } else { wait(mut clock) }
+        if due == 0 {
+            // No tic yet, so the same picture from further on.
+            let part = tic_part(clock)
+            if speaker is .Some(out) {
+                made = drag_sound(mut drag, mut a, mut clock, move made)
+                if !made.is_empty() { out.play(made) }
+            }
+            spend(mut stalls, "sound", sdl.now())
+            let ahead = if player.focused && number_of(a.settings, .UseMouse) != 0 { player.mouse_ahead() } else { 0 }
+            let waiting = mouse_turn(a, g, ahead).wrapping_add(if in_race(a.race) { turn_of(a.race.rest) } else { 0 })
+            spend(mut stalls, "mouse", sdl.now())
+            let painted = window.gl.is_some()
+            let place = fit_window(mut wide, mut a, mut s, mut window) catch { sdl.Error { message } => {
+                failure = .Some(message)
+                break
+            } }
+            player.place = place
+            // A new window does not hold the mouse yet.
+            if window.gl.is_some() != painted { player.captured = false }
+            spend(mut stalls, "size and frame rate", sdl.now())
+            if melt is .Some(wipe) { wide.slide_to(wipe.rows(part.to_f64() / WHOLE.to_f64())) }
+            let began = sdl.now()
+            draw_wide(mut wide, mut smooth, a, s, mut g, art, way_part(a.rewind, part), waiting)
+            let selector = selector_view(mut a.selector, g, began, is_wide_view(a, s), s.size > 10 && !a.map.open)
+            wide.draw_selector(mut icons, selector)
+            let took = sdl.now() - began
+            drawing += took
+            if shown > 5 { slowest = std.num.max(slowest, took) }
+            if options.frames != 0 && options.size == "" && wide.picture(art) != last {
+                different += 1
+                last = wide.picture(art)
+            }
+            spend(mut stalls, "drawing", sdl.now())
+            wide.show(art, mut window, place) catch { sdl.Error { message } => failure = .Some(message) }
+            spend(mut stalls, "graphics card", sdl.now())
+            if end_picture(mut stalls) is .Some(note) && shown > 0 && !IN_PAGE && options.input == "" && options.frames == 0 {
+                keep_note(library.home, "${if a.menu.horde { "horde, " } else { "" }}${g.level.name}${if a.race.on { ", race" } else { "" }}${if a.menu.open { ", menu open" } else { "" }}${if pad.is_there() { ", controller" } else { "" }}, frame rate setting ${a.menu.extra(.FrameRate)}, ${wide.width}x${wide.height}: $note")
+            }
+            shown += 1
+            let now = sdl.now()
+            count_picture(mut smooth.counter, now)
+            if options.frames != 0 {
+                if shown > 5 { gaps.push(now - ended) }
+                ended = now
+            }
+            if options.frames != 0 && shown >= options.frames { player.quit = true }
+            continue
+        }
+        let times: u64 = if watches(a) && a.watched.fast { FAST } else { 1 }
+        // What the menu covers, as far as a wipe needs it, and whether the last tic only moved a wipe on.
+        let bare: Vec<u32> = []
+        let held = false
+        for round in 0..std.num.min(due, MOST_TICS) * times {
+            held = false
+            if a.menu.open && melt is .None && can_wipe(a, g) { bare = picture_below(mut wide, mut smooth, a, mut s, mut g, art) }
+            tic += 1
+            let commands: [play.Command; 4] = [play.Command {}; 4]
+            let before = player.script.len()
+            try {
+                spend(mut stalls, "game", sdl.now())
+                commands[0] = take_events(mut player, mut a, s, wide, window, w, g, tic, mut pad)?
+                spend(mut stalls, "keys and controller", sdl.now())
+                if std.mem.take(mut player.lost_to) is .Some(note) { keep_note(library.home, note, LAST_FOCUS) }
+                if a.opens_mods || a.opens_wads || a.opens_races || a.menu.exports is .Some(_) { expect_window(mut player.attention, sdl.now()) }
+                if std.mem.take(mut a.menu.opens_games) {
+                    library.found = find_games(library.home, library.shipped, now)
+                    a.menu.list_games(game_rows(library.found, now))
+                }
+                if std.mem.take(mut a.menu.opens_mods) {
+                    library.mods = find_mods(library, true)
+                    a.menu.list_mods(mod_rows(library.mods, look_at(now.iwad).closed))
+                }
+                let uses_mods = a.menu.wishes.any { wish => wish is .UseMods }
+                if a.menu.left_mods() || uses_mods {
+                    if a.menu.reloads_mods() && !a.title.on && !uses_mods { a.menu.ask_for_mods() } else {
+                        let reloads = a.menu.reloads_mods()
+                        tick(mut library, [(library.mods[row].path.clone(), on) for (row, on) in a.menu.take_mods()])
+                        if reloads {
+                            wanted = .Some(now.clone())
+                            library.shows_menu = true
+                            a.quits = true
+                        } else {
+                            wide.models = ticked_models(library.home, ticked(find_mods(library, false), true, []).packs, playpal)
+                            a.menu.has_voxels = !wide.models.is_empty()
+                            if a.menu.has_voxels && a.menu.extra(.Voxels) == 0 { a.menu.set_extra(.Voxels, 2) }
+                        }
+                    }
+                }
+                if std.mem.take(mut player.has_dropped) {
+                    let dropped = std.mem.take(mut player.dropped)
+                    try {
+                        let paths = dropped_files(dropped)?
+                        if a.menu.horde && are_runs(paths) {
+                            // Horde mode has no races, so the game itself takes the run.
+                            library.run = paths[0].clone()
+                            wanted = .Some(Choice { iwad: now.iwad.clone(), files: now.files.clone() })
+                            a.quits = true
+                        } else if are_runs(paths) {
+                            if take_runs(mut a, art, g, options, mut library, now, paths, std.mem.take(mut retries))? is .Some(choice) {
+                                wanted = .Some(choice)
+                                a.quits = true
+                            }
+                        }
+                        else if take_voxels(mut a, mut wide, paths, playpal, mut library, art.tables) {}
+                        else if are_mods(paths) {
+                            wanted = .Some(take_mods(mut library, now, paths)?)
+                            a.quits = true
+                        } else {
+                        let choice = drop_on(mut library, now, paths)?
+                        if choice.iwad != "" && choice != now {
+                            wanted = .Some(choice)
+                            a.quits = true
+                        }
+                        }
+                    } catch { Error { message } => a.menu.tell(message) }
+                }
+                if std.mem.take(mut a.opens_mods) { show_folder(mods_folder(library.home)) }
+                if std.mem.take(mut a.opens_wads) { show_folder(wads_folder(library.home)) }
+                if std.mem.take(mut a.opens_races) {
+                    let _ = try std.sys.Fs.make_dir_all("${a.race_folder}my-runs")
+                    show_folder("${a.race_folder}ghosts")
+                }
+                if std.mem.take(mut a.menu.exports) is .Some(name) {
+                    try {
+                        let place = export_run(a, w, g, options, library.home, name)?
+                        a.menu.tell("${file_name(place)} is ready to send. It is in the folder races, exported. Whoever gets it drops it on the game")
+                        // Another window would leave a controller without a way back.
+                        if !a.rewind.by_pad { show_folder(export_folder(library.home)) }
+                    } catch { Error { message } => a.menu.tell(message) }
+                }
+                a.menu.racing = a.race.on
+                if !a.menu.open && !a.title.on && !a.race.on {
+                    // The page for races starts with the level that somebody plays.
+                    let at = map_number(g.level.name)
+                    a.menu.race.episode = at.episode
+                    a.menu.race.map = at.map
+                }
+                if std.mem.take(mut a.menu.race.asks) { list_ghosts(mut a.menu, w, g, a.race_folder) }
+                if a.menu.wishes.any({ wish => wish is .Race }) {
+                    choose_race(mut a)
+                    find_ghost(mut a, art, options)
+                } else if race_restarts(a, g) && !a.menu.wishes.any({ wish => wish.leaves() }) {
+                    find_ghost(mut a, art, options)
+                    a.menu.wishes.push(.Race)
+                }
+                if std.mem.take(mut a.menu.opens_replays) {
+                    let (paths, rows) = list_replays(a.replay_folder, g.tables.mark)
+                    a.replay_paths = move paths
+                    a.menu.list_replays(rows)
+                }
+                if a.menu.horde {
+                    a.menu.wave = if a.title.on || a.run.compares { 0 } else { std.num.max(a.run.wave, 1) }
+                    a.run.use_key = if a.rewind.by_pad { ui.button(.South, a.menu.playstation) } else { std.text.ascii_upper_str(a.menu.bindings[USE_ROW].1) }
+                    if options.wave == "" && !a.title.on || a.menu.wishes.any({ wish => wish.starts() }) && options.wave == "" { a.run.first = a.menu.extra(.StartWave).to_u64() }
+                }
+                if a.menu.open { leave_rewind(mut a, mut s, mut g, mut smooth) }
+                // Before anything ends this run.
+                if a.replay.on && (play.needs_restart(g) || a.menu.wishes.any({ wish => wish.leaves() })) { keep_replay(mut a, g, a.replay_folder) }
+                if is_over(a.title) { a.quits = true } else { begin(mut a, mut s, mut g, art, options, tic)? }
+                // As in v1.9 the game stands still in a wipe. What starts now ends that at once, as does the end of a script.
+                held = melt is .Some(_) && !a.quits && !player.quit && !s.started && commands[0].buttons == 0
+                if !held && melt is .Some(_) { melt = .None }
+                let away = !held && !a.quits && wants_back(mut a, g)
+                if !away && !held { end_rewind(mut a, w, g)? }
+                if held {
+                    // The menu can ask for sounds.
+                    ask_for_sounds(mut a, w, mut g, tic - 1 + a.wiped)?
+                    let asked = std.mem.take(mut a.sounds.changes)
+                    if speaker is .Some(_) {
+                        let sound = mix(mut a, w, asked) catch { e => fail Error { message: "$e" } }
+                        if round % times == 0 { made.push(sound) }
+                    }
+                    if std.mem.take(mut melt) is .Some(wipe) {
+                        let next = wipe.clone()
+                        if !wipe_step(mut a, mut next) { melt = .Some(next) }
+                    }
+                    // The wipe counts for the clock, and this tic is still to come.
+                    tic -= 1
+                    // Nothing is on its way.
+                    smooth.before = Places {}
+                    smooth.turned = 0
+                } else if away {
+                    let asked = rewind_tic(mut a, mut s, mut g, mut smooth)
+                    if speaker is .Some(_) {
+                        let sound = mix(mut a, w, asked) catch { e => fail Error { message: "$e" } }
+                        made.push(sound)
+                    }
+                } else if !a.quits {
+                    if !a.title.on { map = g.level.name.clone() }
+                    record(mut a, mut commands[0])?
+                    if a.run.compares {
+                        stand(mut commands[0])
+                        if a.selector.wanted == .Some(.Fist) { a.selector.wanted = .None }
+                    }
+                    let chosen: Option<play.Weapon> = if watches(a) { .None } else { a.selector.wanted }
+                    if watches(a) { a.selector.wanted = .None }
+                    take_choice(mut a.selector, mut g)
+                    if a.menu.horde {
+                        // A save has no room for what horde mode keeps.
+                        a.saves_start = false
+                        g.save = .None
+                    }
+                    let rest = a.race.rest
+                    if in_race(a.race) {
+                        // A save would change the game, for it brings back the dead.
+                        g.save = .None
+                        let (command, left) = whole_turn(commands[0], a.race.rest)
+                        commands[0] = command
+                        rest = left
+                    }
+                    let began = sdl.now()
+                    a.run.thinks = a.menu.has(.Thinking) || a.run.compares
+                    let acts = shows_level(a) && !a.title.on && !a.menu.open && !g.paused
+                    // An open menu stops a replay, but no level stands still in its first tic.
+                    let plays_on = watches(a) && (!a.menu.open || a.watched.tic == 0)
+                    if watches(a) { commands[0] = play.Command {} }
+                    if plays_on {
+                        let (command, acted) = next_watched(mut a, mut g)
+                        commands[0] = command
+                        acts = acted
+                    }
+                    let (time, paused, wave, over) = (g.level.time, g.paused, a.run.wave, a.run.over)
+                    let jump = if acts { a.run.jump } else { 0 }
+                    if acts && a.menu.horde { horde.act(mut g, mut a.run) }
+                    follow_facing(mut smooth.facing, g, shown_models(a.menu) != .None)
+                    smooth.before = if shows_level(a) { places(g) } else { Places {} }
+                    // Angles go round, so the sum of a turn to the right and one to the left does not fit without wrapping.
+                    smooth.turned = mouse_turn(a, g, player.moved).wrapping_add(turn_of(a.race.rest - rest))
+                    turn_twin(mut smooth.twin, mut a, g, acts, commands, chosen)
+                    // Demos, races and their ghosts follow the rules of v1.9, and horde mode has a way of its own.
+                    play.use_shared_thinking(mut g, a.menu.has(.Shared) && shows_level(a) && !a.title.on && !a.race.on && !a.menu.horde && !watches(a) && options.demo == "" && options.record == "")
+                    play.share_thinking(mut g)
+                    let asked = step(mut a, mut s, w, mut g, tic, commands)?
+                    if in_race(a.race) && g.level.time != time {
+                        keep_command(mut a.race, commands[0], rest)
+                        if g.level.exit is .Some(_) { finish_race(mut a, g, art, options) }
+                    }
+                    if a.replay.on && (acts || g.level.time != time || g.paused != paused || chosen is .Some(_) || !a.replay.cheats.is_empty()) {
+                        record_tic(mut a, g, acts, jump, commands[0], chosen)
+                        if a.run.wave != wave || a.run.over && !over { keep_replay(mut a, g, a.replay_folder) }
+                        if a.replay.after >= AFTERMATH {
+                            keep_replay(mut a, g, a.replay_folder)
+                            a.replay.on = false
+                        }
+                    }
+                    if plays_on && check_watched(mut a, g) && options.replay != "" {
+                        std.sys.Stdio.eprintln("boom: the replay has ended after ${a.watched.tic} tics ${if a.watched.strays { "in another way than the run" } else { "exactly as the run did" }}")
+                        player.quit = true
+                    }
+                    keep_moment(mut a, s, mut g)
+                    let played = sdl.now() - began
+                    a.run.step = (a.run.step * 15 + played) / 16
+                    playing += played
+                    if tic > 5 { longest = std.num.max(longest, played) }
+                    tune_sound(mut a, g)
+                    if speaker is .Some(_) {
+                        let sound = mix(mut a, w, asked) catch { e => fail Error { message: "$e" } }
+                        // Of a fast replay only every so many parts are heard.
+                        if round % times == 0 { made.push(sound) }
+                    }
+                }
+            } catch {
+                Error { message } => failure = .Some("$map: tic $tic: $message")
+            }
+            if a.quits || a.recording.over {
+                // The tic has not run, so its input does not count.
+                tic -= 1
+                player.script = player.script[..before].clone()
+            }
+            if failure is .Some(_) { break }
+            if a.quits {
+                player.quit = true
+                if a.plays is .None && wanted is .None && !ui.is_shared(g) && !is_over(a.title) { play_last_sound(mut a, speaker, mut clock) }
+                break
+            }
+            if g.refused != "" {
+                failure = .Some("$map: tic $tic: ${g.refused}")
+                break
+            }
+            // The first picture of a level comes before anything else happens.
+            if player.quit || s.started { break }
+        }
+        // Nothing may have started that could be drawn.
+        if a.quits || failure is .Some(_) { break }
+        if speaker is .Some(out) {
+            made = drag_sound(mut drag, mut a, mut clock, move made)
+            spend(mut stalls, "game", sdl.now())
+            if !made.is_empty() { out.play(made) }
+            spend(mut stalls, "sound", sdl.now())
+        }
+        try {
+            if !held { shoot(mut a, w, mut g, tic + a.wiped)? }
+        } catch {
+            Error { message } => {
+                failure = .Some("$map: tic $tic: $message")
+                break
+            }
+        }
+        let alone: Vec<u8> = []
+        let started = draw_step(mut a, mut s, g, art, options, true) { stage, pixels =>
+            if stage == "weapon" { alone = pixels.to_vec() }
+        } catch {
+            Error { message } => {
+                failure = .Some("$map: tic $tic: $message")
+                break
+            }
+        }
+        smooth.view = move alone
+        drawn = true
+        try {
+            if melt is .None { wide.end_melt() }
+            // Without a wipe the next round shows the picture, at the right time.
+            if started is .Some(wipe) && (a.menu.open || a.title.on && !a.title.single) {
+                // The menu stays in front of it and goes on. A page of help hides it.
+                if !a.menu.shows_help() {
+                    wide.start_melt(if a.menu.open && !bare.is_empty() { move bare } else { wide.picture(art) })
+                    melt = .Some(wipe.clone())
+                    smooth.before = Places {}
+                    smooth.turned = 0
+                }
+            } else if started is .Some(wipe) {
+                let old = wide.picture(art)
+                let place = fit_window(mut wide, mut a, mut s, mut window)?
+                draw_wide(mut wide, mut smooth, a, s, mut g, art, WHOLE, 0)
+                if old.len() != wide.pixels.len() { old = Vec.filled(wide.pixels.len(), 0u32) }
+                show_wipe(mut a, mut wide, move old, place, mut window, speaker, wipe.clone(), mut clock, art)?
+            }
+        } catch {
+            sdl.Error { message } => failure = .Some(message)
+            Error { message } => failure = .Some(message)
+        }
+    }
+
+    if options.frames != 0 {
+        let took = sdl.now() - start
+        std.sys.Stdio.eprintln("boom: ${shown * SECOND / took} pictures (${different * SECOND / took} different) and ${tic * SECOND / took} tics per second, ${drawing / std.num.max(shown, 1)} microseconds to draw each (at most $slowest), ${playing / std.num.max(tic, 1)} for each tic (at most $longest), ${window.copying / std.num.max(shown, 1)} to copy, ${window.drawing / std.num.max(shown, 1)} until sent, ${gap_text(move gaps)}${wide.width}x${wide.height}, monitor ${window.refresh()} Hz, at most ${window.switching} to change its pace")
+    }
+    if options.compare && options.frames != 0 {
+        for (name, r) in [("as in 1993", smooth.twin.run.clone()), ("shared thinking", a.run.clone())] {
+            std.sys.Stdio.eprintln("boom: $name: after ${r.lasted} tics of wave ${r.wave} ${r.kills} of ${r.size} killed by the player, ${r.felled} dead, ${r.hurt} damage taken")
+        }
+    }
+    if options.picture != "" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("P6 ${wide.width} ${wide.height} 255\n")
+        let pixels = wide.picture(art)
+        for at in 0..pixels.len() {
+            if at % wide.stride >= wide.width { continue }
+            let colour = pixels[at]
+            out.push_byte((colour >> 16 & 255).to_u8())
+            out.push_byte((colour >> 8 & 255).to_u8())
+            out.push_byte((colour & 255).to_u8())
+        }
+        std.sys.Fs.write(options.picture, out.into_vec())?
+    }
+    save_recording(a.recording)?
+    leave_rewind(mut a, mut s, mut g, mut smooth)
+    keep_replay(mut a, g, a.replay_folder)
+    if options.record_script != "" {
+        std.sys.write_text(options.record_script, "${player.script}$tic end\n")?
+        let out = std.bytes.Bytes.new()
+        trace.push_hash(mut out, "state $tic", state_text(a, g, w, tic))
+        std.sys.Stdio.write_out(out)?
+    }
+    if failure is .Some(message) { fail Error { message: message.clone() } }
+    write_both(path, library.own_settings, current_settings(a, s)) catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("boom: $path: $kind, so the settings are not kept")
+    }
+    if wanted is .Some(_) { return wanted }
+    if a.plays is .Some(index) { return choice_of(library.found, index, options.iwad) }
+    show_end(w)?
+    .None
+}
+
+/// Somebody closes a page without quitting first, so there the settings are written while the game goes on.
+priv const IN_PAGE: bool = std.os.target_os() == 3u8
+
+priv fn keep_settings(path: str, now: Settings, mut kept: Vec<u8>) needs { std.sys.Fs } {
+    let file = settings_file(now).into_vec()
+    if file == kept { return }
+    kept = file
+    let _ = try write_settings(path, now)
+}
+
+/// Waits until the clock has moved on, and gives by how many tics.
+priv fn wait(mut clock: Flow) -> u64 needs { sdl.Sdl } {
+    loop {
+        let tics = move_clock(mut clock, sdl.now())
+        if tics > 0 { return tics }
+        sdl.Sdl.delay(1)
+    }
+}
+
+/// Lets the sound of the menu's answer play before the program ends.
+priv fn play_last_sound(mut a: App, speaker: Option<sdl.Speaker>, mut clock: Flow) needs { sdl.Sdl } {
+    let left = QUIT_TICS
+    while left > 0 {
+        let made: Vec<std.bytes.Bytes> = []
+        for _ in 0..std.num.min(wait(mut clock), left) {
+            made.push(mix_on(mut a))
+            left -= 1
+        }
+        if speaker is .Some(out) { out.play(made) }
+    }
+}
+
+/// Whether the next tic can start a screen wipe while the menu stays open.
+priv fn can_wipe(a: App, g: play.Game) -> bool {
+    if a.title.on { a.title.due || g.level.exit is .Some(_) || !shows_level(a) && a.title.picture == "" } else { !shows_level(a) }
+}
+
+/// The picture of the last tic without the menu.
+priv fn picture_below(
+    mut wide: draw.Wide, mut smooth: Smooth, a: App, mut s: Screen, mut g: play.Game, art: draw.Art,
+) -> Vec<u32> needs { sdl.Sdl, sdl.Calls, draw.Pieces, std.tasks.Tasks } {
+    wide.end_melt()
+    let menus = std.mem.take(mut s.menus)
+    draw_wide(mut wide, mut smooth, a, s, mut g, art, WHOLE, 0)
+    s.menus = move menus
+    wide.picture(art)
+}
+
+/// Shows a screen wipe to its end, while the game waits. Its columns move on 35 times per second as in v1.9, and each
+/// picture for the monitor shows them on their way. A slow machine leaves out pictures, so the wipe always takes the
+/// same time. The sounds of the tic before go on.
+priv fn show_wipe(
+    mut a: App, mut wide: draw.Wide, move old: Vec<u32>, place: [i32; 4], mut window: sdl.Window,
+    speaker: Option<sdl.Speaker>, move wipe: ui.Wipe, mut clock: Flow, art: draw.Art,
+) needs { std.sys.Stdio, sdl.Sdl, sdl.Copier, sdl.Calls, draw.Pieces, std.tasks.Tasks } fails { sdl.Error, Error } {
+    let new = wide.picture(art)
+    let over = false
+    while !over {
+        let made: Vec<std.bytes.Bytes> = []
+        // One time for both, or a tic that ends in between would throw the columns back.
+        let due = move_clock(mut clock, sdl.now())
+        let part = tic_part(clock).to_f64() / WHOLE.to_f64()
+        for _ in 0..due {
+            over = wipe_step(mut a, mut wipe)
+            if speaker is .Some(_) { made.push(mix_on(mut a)) }
+            if over { break }
+        }
+        if !made.is_empty() && speaker is .Some(out) { out.play(made) }
+        wide.slide(old, new, wipe.rows(part))
+        wide.show(art, mut window, place)?
+    }
+}
+
+/// Lets the graphics card or the processor paint, as the option says. The processor does it if the card cannot.
+priv fn choose_painter(mut wide: draw.Wide, mut m: ui.Menu, mut window: sdl.Window) needs { std.sys.Stdio, sdl.Sdl, sdl.Calls } fails { sdl.Error } {
+    let wanted = m.has(.Card) && !IN_PAGE
+    if wide.on_card() == wanted { return }
+    wide.set_card(.None)
+    if window.gl.is_some() != wanted { window.change(wanted)? }
+    if !wanted { return }
+    if window.gl is .Some(gl) {
+        try {
+            wide.set_card(.Some(draw.Card.new(gl)?))
+            return
+        } catch { sdl.Error { message } => std.sys.Stdio.eprintln("boom: $message") }
+        window.change(false)?
+    }
+    m.set_extra(.Card, 0)
+    m.tell("This graphics card cannot paint the game, so the processor goes on")
+}
+
+/// Gives the picture the size of the window as it is now, and tells its place there.
+priv fn fit_window(mut wide: draw.Wide, mut a: App, mut s: Screen, mut window: sdl.Window) -> [i32; 4] needs { std.sys.Stdio, sdl.Sdl, sdl.Calls } fails { sdl.Error } {
+    choose_painter(mut wide, mut a.menu, mut window)?
+    let size = window.size()
+    if s.window != size {
+        s.window = size
+        fit_choices(mut s)
+    }
+    let chosen = chosen_rows(s)
+    fit(mut wide, s.choices[chosen])
+    a.menu.wide = wide.visible() > NEAR_CORNERS + 1.0
+    wide.reach = if a.menu.extra(.HudPlace) == 0 { 1.0e9 } else { NEAR_CORNERS }
+    window.follow(RATES[a.menu.extra(.FrameRate).to_u64()])
+    if a.menu.open {
+        a.menu.shape = SHAPES[s.shape].0.clone()
+        a.menu.sizes = [size_label(s.choices[i], i == s.native) for i in 0..s.choices.len()]
+        a.menu.size = chosen
+        a.menu.size_hint = size_hint(s.choices[chosen], s.choices[s.native])
+    }
+    picture_place(size.0, size.1, s.shape)
+}
+
+/// The pictures per second for each value of the option: 0 for those of the monitor, and -1 for as many as possible.
+priv const RATES: [i32; 11] = [0, 60, 90, 120, 144, 165, 180, 240, 360, 500, -1]
+
+/// How long most pictures took from one to the next, for the line of `--frames`.
+priv fn gap_text(move gaps: Vec<u64>) -> str {
+    if gaps.is_empty() { return "" }
+    gaps.sort()
+    "${gaps[gaps.len() / 2]} from one to the next (99 of 100 within ${gaps[gaps.len() * 99 / 100]}, all within ${gaps[gaps.len() - 1]}), "
+}
+
+/// The size of the option `--size`, or 0 for that of the window.
+priv fn forced_size(text: str) -> (i32, i32) fails { Error } {
+    if text == "" { return (0, 0) }
+    let words = text.split("x")
+    if words.len() != 2 { fail Error { message: "--size needs a size like 2560x1440" } }
+    let (w, h) = (leading_number(words[0]), leading_number(words[1]))
+    if w < 160 || h < 100 || w > 16384 || h > 16384 { fail Error { message: "--size needs a size like 2560x1440" } }
+    (w, h)
+}
+
+/// Takes what came in since the last tic, and turns it into the command of this one.
+priv fn take_events(
+    mut p: Player, mut a: App, s: Screen, wide: draw.Wide, window: sdl.Window, w: wad.Wad, g: play.Game, tic: u64, mut pad: sdl.Pad,
+) -> play.Command needs { std.sys.Fs, sdl.Sdl } fails { Error } {
+    let x = 0
+    let y = 0
+    let moved = false
+    let keys: u64 = 0
+    let now = sdl.now()
+    while p.next < p.events.events.len() && p.events.events[p.next].tic.to_u64() <= tic {
+        match p.events.events[p.next].event {
+            .Down(key) => if !scrub_key(mut a, key, true) && !own_key(mut a, g, key) && !rewind_key(mut a, key, true) && !answer_key(mut a, key, false) && !wheel_key(mut a, g, key, true, now) { p.change(mut a, w, g, tic, key, true)? }
+            .Up(key) => if !scrub_key(mut a, key, false) && !rewind_key(mut a, key, false) && !wheel_key(mut a, g, key, false, now) { p.change(mut a, w, g, tic, key, false)? }
+            .Mouse { x: right, y: front } if wheel_grabs(a.selector, now) => point_by(mut a.selector, g, right, -front)
+            .Mouse { x: right, y: front } => {
+                moved = true
+                x += right
+                y += front
+            }
+            .Command { .. } => {}
+        }
+        p.next += 1
+    }
+    if p.events.tics != 0 && tic >= p.events.tics.to_u64() { p.quit = true }
+    let uses_mouse = number_of(a.settings, .UseMouse) != 0
+    while keys < MOST_KEYS && p.next_event() is .Some(event) {
+        if event is .Focus { gained } { p.follow_focus(gained, a.rewind.by_pad, now) }
+        if counts(p, event) {
+            follow_device(mut a.rewind, event)
+            see_hands(mut p.attention, event, now)
+        }
+        if wheel_event(mut a, g, event, counts(p, event), now) { continue }
+        match event {
+            .Quit => p.quit = true
+            .Key { code, down, repeated } => {
+                // Alt and Enter.
+                if code == 40 && down && is_held(a.controls, .Alt) {
+                    if !repeated { a.menu.toggle_window() }
+                    continue
+                }
+                // Caps lock.
+                if code == 57 && down && !repeated && !a.menu.open {
+                    toggle_sprint(mut a)
+                    continue
+                }
+                // First, as horde mode has something else on that key.
+                if !repeated && key_at(code) is .Some(key) && scrub_key(mut a, key, down) { continue }
+                if down && !repeated && key_at(code) is .Some(key) && own_key(mut a, g, key) { continue }
+                if !repeated && key_at(code) is .Some(key) && rewind_key(mut a, key, down) {
+                    if down { type_taken(mut a, g, key) }
+                    continue
+                }
+                if repeated && a.rewind.key && key_at(code) is .Some(key) && a.controls.keys.any({ pair => pair.0 == .KeyRewind && pair.1 == key }) { continue }
+                if down && key_at(code) is .Some(key) && answer_key(mut a, key, repeated) { continue }
+                // A long bar has a pace of its own, the same as with a controller.
+                if key_at(code) is .Some(key) && (key == .Left || key == .Right) {
+                    if repeated && p.slides == .Some(key) && a.menu.open && a.menu.has_long_bar(g.doom2) { continue }
+                    if down && !repeated {
+                        p.slides = .Some(key)
+                        p.repeat = Repeat {}
+                    } else if !down && p.slides == .Some(key) { p.slides = .None }
+                }
+                // The pause key is the only one that a PC keyboard does not repeat.
+                if key_at(code) is .Some(key) && !(repeated && (key == .Pause || key == .Enter)) {
+                    // A save takes the name of its level if nobody types another.
+                    if down && key == .Enter { a.menu.name_save(g.level.name) }
+                    p.change(mut a, w, g, tic, key, down)?
+                    keys += 1
+                }
+            }
+            .Button { number, down, at } => {
+                if number == 1 && !down { a.menu.let_go() }
+                if !p.focused || !uses_mouse { continue }
+                // One that went down outside the menus, such as the click that opens them, still has to come up. The game
+                // would shoot from its start otherwise.
+                let held = number >= 1 && number <= 3 && a.mouse.pressed[if number == 1 { 0 } else { 4 - number.to_u64() }]
+                if a.menu.open && (down || !held) {
+                    if down { give_back(mut p.pointer) }
+                    if !down || a.menu.binding is .Some(_) && number == 1 { continue }
+                    let (column, row) = window.pixel(at)
+                    let pixel = menu_pixel(wide, a, s, g, p.place, column, row)
+                    let pressed: Option<ui.MenuKey> = if number == 1 { a.menu.click(g.doom2, pixel, shown(a, s)) } else if number == 3 { a.menu.click_back() } else { .None }
+                    if number == 1 && a.menu.holds_bar() && menu_point(wide, a, s, g, p.place, column, row) is .Some((far, _)) { a.menu.drag(far, shown(a, s)) }
+                    if pressed is .Some(key) {
+                        if key == .Enter { a.menu.name_save(g.level.name) }
+                        let real = key_of_menu(key)
+                        p.change(mut a, w, g, tic, real, true)?
+                        p.change(mut a, w, g, tic, real, false)?
+                        keys += 2
+                    }
+                    continue
+                }
+                let key: Key = match number {
+                    1 => .Mouse(1)
+                    2 => .Mouse(3)
+                    3 => .Mouse(2)
+                    _ => continue
+                }
+                p.change(mut a, w, g, tic, key, down)?
+                keys += 1
+            }
+            .Motion { x: right, y: back, at } if a.menu.open => {
+                // The change to a free mouse can look like a movement.
+                if !p.focused || !uses_mouse || p.captured || now - p.free_since < SETTLED || right == 0 && back == 0 { continue }
+                if !takes_back(mut p.pointer, right, back, now) { continue }
+                sdl.Sdl.show_cursor(1)
+                let (column, row) = window.pixel(at)
+                if a.menu.holds_bar() {
+                    if menu_point(wide, a, s, g, p.place, column, row) is .Some((far, _)) { a.menu.drag(far, shown(a, s)) }
+                } else if menu_pixel(wide, a, s, g, p.place, column, row) is .Some(pixel) { a.menu.point(g.doom2, pixel) }
+            }
+            .Motion { x: right, y: back, .. } => {
+                if p.focused && uses_mouse {
+                    moved = true
+                    x += right
+                    if a.menu.has(.MouseWalks) { y -= back }
+                }
+            }
+            .Focus { gained } => {
+                // It belongs to the other windows now.
+                if !gained { give_back(mut p.pointer) }
+                // Somebody can have put more files there.
+                if gained && a.menu.shows_games() { a.menu.opens_games = true }
+                if gained && a.menu.shows_mods() { a.menu.opens_mods = true }
+                if !gained {
+                    a.menu.let_go()
+                    p.slides = .None
+                    a.rewind.key = false
+                    if !p.pad_counts {
+                        a.rewind.button = false
+                        stop_ahead(mut a.rewind)
+                        p.pad.held = [false; 32]
+                    }
+                    let held = a.controls.held.filter { key => !(key is .Mouse(_)) }
+                    for number in 1u8..=3 {
+                        if a.mouse.pressed[number.to_u64() - 1] { held.push(.Mouse(number)) }
+                    }
+                    for key in held {
+                        p.change(mut a, w, g, tic, key, false)?
+                        keys += 1
+                    }
+                }
+            }
+            .Wheel { up } => {
+                if !p.focused || up == 0 { continue }
+                if a.menu.open {
+                    let key: Key = if up > 0 { .Up } else { .Down }
+                    p.change(mut a, w, g, tic, key, true)?
+                    p.change(mut a, w, g, tic, key, false)?
+                    keys += 2
+                } else { step_weapon(mut a, g, up > 0, now) }
+            }
+            .PadAdded { index } => {
+                pad.add(index)
+                a.menu.playstation = pad.is_playstation()
+                a.menu.adaptive = pad.is_adaptive()
+            }
+            .PadRemoved => if pad.drop_lost() {
+                a.menu.adaptive = false
+                p.pad = PadPlayer {}
+                a.rewind.button = false
+                a.rewind.ahead_button = false
+                a.controls.pad = PadState {}
+                if !a.title.on { a.menu.show_main() }
+            }
+            .PadButton { number, down } => {
+                if number == PAD_SYSTEM && down { expect_window(mut p.attention, now) }
+                if !p.pad_counts || number >= 32 { continue }
+                p.pad.held[number.to_u64()] = down
+                if down { hide(mut p.pointer) }
+                if number == PAD_B { a.rewind.button = down && !a.menu.open && !a.title.on && shows_level(a) && a.menu.has(.Rewind) }
+                if number == PAD_X && !down { a.rewind.ahead_button = false }
+                if !down { continue }
+                if answer_button(mut a, number) {
+                    // It has done its work, and must not use a door when the game goes on.
+                    p.pad.held[number.to_u64()] = false
+                    continue
+                }
+                // The shortcuts of the game mean nothing in a menu, and a button that chooses there must not use a door
+                // when the game goes on.
+                let in_menu = a.menu.open
+                if in_menu && (number == PAD_A || number == PAD_X) { p.pad.held[number.to_u64()] = false }
+                // One press leads out of the menus from any page.
+                if number == PAD_START && a.menu.open && !a.menu.is_busy() {
+                    a.menu.close()
+                    continue
+                }
+                if pad_key(number, a) is .Some(key) {
+                    if key == .Enter { a.menu.name_save(g.level.name) }
+                    p.change(mut a, w, g, tic, key, true)?
+                    p.change(mut a, w, g, tic, key, false)?
+                    keys += 2
+                } else if in_menu {
+                    // The cross moves the pointer below, with the stick.
+                } else if pad_step(number) is .Some(next) {
+                    step_weapon(mut a, g, next, now)
+                } else if number == PAD_RIGHT_STICK && can_choose(a, g) && !wheel_grabs(a.selector, now) {
+                    toggle_sprint(mut a)
+                } else if number == PAD_UP && shows_level(a) && !wheel_grabs(a.selector, now) {
+                    toggle_lighting(mut a)
+                }
+            }
+            .Dropped { address } => {
+                let path = sdl.take_text(address)
+                if path != "" { p.dropped.push(path) }
+            }
+            .DropDone => p.has_dropped = !p.dropped.is_empty()
+            .Other => {}
+        }
+    }
+    // The first step came with the key.
+    let slides: Option<Key> = if a.menu.open && a.menu.has_long_bar(g.doom2) { p.slides } else { .None }
+    if menu_arrow(mut p.repeat, slides, false, true) is .Some(key) && p.repeat.tics != 0 {
+        p.change(mut a, w, g, tic, key, true)?
+        p.change(mut a, w, g, tic, key, false)?
+    }
+    a.menu.by_pad = a.rewind.by_pad
+    let counted = p.pad_counts
+    p.pad_counts = mind_front(mut p.attention, window, p.focused, a.rewind.by_pad, now)
+    if counted && !p.pad_counts {
+        // Somebody uses the other window now, or it hides the picture. Nothing stays pressed.
+        p.pad.held = [false; 32]
+        a.rewind.button = false
+        a.rewind.ahead_button = false
+        if a.selector.button is .Some(_) { a.selector.open = false }
+    }
+    if pad.is_there() && p.pad_counts {
+        let (left_x, left_y) = (pad.axis(LEFT_X), pad.axis(LEFT_Y))
+        if left_x.abs() > FULL / 2 || left_y.abs() > FULL / 2 || pad.axis(RIGHT_X).abs() > FULL / 2 { a.rewind.by_pad = true }
+        if a.menu.open {
+            a.controls.pad = PadState {}
+            if left_x.abs() < MENU_REST && left_y.abs() < MENU_REST { p.pad.walks = false }
+            let arrow = if p.pad.walks { pad_arrow(p.pad.held, 0, 0, p.pad.last) } else { pad_arrow(p.pad.held, left_x, left_y, p.pad.last) }
+            if arrow is .Some(_) {
+                p.pad.last = arrow
+                hide(mut p.pointer)
+            } else if is_let_go(p.pad.held, left_x, left_y) { p.pad.last = .None }
+            if menu_arrow(mut p.pad.repeat, arrow, a.menu.has_names(g.doom2), a.menu.has_long_bar(g.doom2)) is .Some(key) {
+                p.change(mut a, w, g, tic, key, true)?
+                p.change(mut a, w, g, tic, key, false)?
+            }
+        } else {
+            p.pad.last = .None
+            p.pad.walks = left_x.abs() >= MENU_REST || left_y.abs() >= MENU_REST
+            a.controls.pad = pad_state(p.pad.held, left_x, left_y, pad.axis(RIGHT_X), pad.axis(LEFT_TRIGGER), pad.axis(RIGHT_TRIGGER), a.menu.extra(.StickSpeed))
+            if !p.pad.told && can_choose(a, g) {
+                p.pad.told = true
+                a.menu.wishes.push(.Tell { message: .WheelButton { playstation: a.menu.playstation } })
+            }
+            if now < a.selector.stick_rests {
+                a.controls.pad.forward = 0
+                a.controls.pad.side = 0
+            }
+        }
+    } else { a.controls.pad = PadState {} }
+    if pad.is_there() { feel_tic(mut p.pad.feel, a, g, pad, p.pad_counts) }
+    x = std.num.clamp(x, -32768, 32767)
+    y = std.num.clamp(y, -32768, 32767)
+    if a.menu.open && p.events.events.is_empty() {
+        // The mouse has turned the player before the menu opened in this tic, and would count as arrow keys there.
+        moved = false
+        x = 0
+        y = 0
+    }
+    // Also without a movement, because each event tells which buttons are down.
+    p.moved = x
+    if moved {
+        p.script.push("$tic mouse $x $y\n")
+        a.mouse = Mouse { used: true, x, y, pressed: a.mouse.pressed }
+    }
+    // A demo has no other way to say it.
+    if (a.recording.path != "" || in_race(a.race)) && std.mem.take(mut a.selector.wanted) is .Some(weapon) { a.controls.weapon = .Some(play.weapon_number(weapon)) }
+    next_command(mut a, w, g, tic)?
+}
+
+/// Whether an event counts: those of the keyboard and mouse with the focus, and those of the controller also without it
+/// if nobody asked for the other window.
+priv fn counts(p: Player, event: sdl.Event) -> bool {
+    if event is .PadButton { .. } { p.pad_counts } else { p.focused }
+}
+
+/// The focus has come or gone.
+priv fn Player.follow_focus(mut p: Player, gained: bool, by_pad: bool, now: u64) needs { sdl.Sdl } {
+    p.focused = gained
+    if gained {
+        regain_focus(mut p.attention)
+        p.pad_counts = true
+        return
+    }
+    let hands = sdl.look_at_hands()
+    lose_focus(mut p.attention, by_pad, hands, now)
+    let_others(mut p.attention)
+    p.pad_counts = plays_without_focus(p.attention)
+    if by_pad && p.attention.works && hands is .Some(_) && sdl.front_program() is .Some((program, clock)) {
+        p.lost_to = .Some("$clock $program came to the front, ${rest(p.attention, now) / 1000000} s after the last key or mouse movement in the game. ${if p.pad_counts { "The controller went on" } else { "That looked wanted" }}")
+    }
+}
+
+/// Lets go of the mouse while a menu is open, and takes it back for the game.
+priv fn Player.free_mouse(mut p: Player, a: App) needs { sdl.Sdl } {
+    let wanted = p.focused && !a.menu.open && number_of(a.settings, .UseMouse) != 0
+    if p.captured == wanted { return }
+    p.captured = wanted
+    p.free_since = sdl.now()
+    let _ = sdl.Sdl.capture_mouse(if wanted { 1 } else { 0 })
+    // It shows as soon as somebody moves it.
+    let _ = sdl.Sdl.show_cursor(if p.focused { 0 } else { 1 })
+}
+
+/// The key that stands for one of the menus.
+priv fn key_of_menu(key: ui.MenuKey) -> Key {
+    match key {
+        .Left => .Left
+        .Right => .Right
+        .Escape => .Escape
+        .Backspace => .Backspace
+        .Character('Y') => .Letter('y')
+        .Character('N') => .Letter('n')
+        _ => .Enter
+    }
+}
+
+/// Switches sprinting on or off for good, and tells so.
+priv fn toggle_sprint(mut a: App) {
+    a.menu.set_extra(.Sprint, if a.menu.has(.Sprint) { 0 } else { 1 })
+    a.menu.wishes.push(.Tell { message: .Sprint { on: a.menu.has(.Sprint) } })
+}
+
+/// Changes between classic and modern lighting for good, and tells so.
+priv fn toggle_lighting(mut a: App) {
+    a.menu.turn_extra(.Lighting)
+    a.menu.wishes.push(.Tell { message: .Lighting { modern: a.menu.has(.Lighting) } })
+}
+
+/// Changes the lighting if this is its key, and tells whether it is. Not while somebody types a code with that letter,
+/// or if the key does something else too.
+priv fn lighting_key(mut a: App, key: Key) -> bool {
+    if a.menu.open || a.title.on || !shows_level(a) { return false }
+    if !a.controls.keys.any({ pair => pair.0 == .KeyLighting && pair.1 == key }) { return false }
+    if a.controls.keys.any({ pair => pair.0 != .KeyLighting && pair.1 == key }) || code_expects(a.cheats, character(key)) { return false }
+    toggle_lighting(mut a)
+    true
+}
+
+/// Both of these, for a key that goes down.
+priv fn own_key(mut a: App, g: play.Game, key: Key) -> bool {
+    if !lighting_key(mut a, key) && !thinking_key(mut a, key) { return false }
+    type_taken(mut a, g, key)
+    true
+}
+
+/// The same for how the monsters of horde mode think. T does it unless somebody has given that key other work.
+priv fn thinking_key(mut a: App, key: Key) -> bool {
+    if !a.menu.horde || a.run.compares || key != .Letter('t') || a.menu.open || a.title.on || !shows_level(a) { return false }
+    if a.controls.keys.any({ pair => pair.1 == key }) || code_expects(a.cheats, character(key)) { return false }
+    a.menu.turn_extra(.Thinking)
+    a.menu.wishes.push(.Tell { message: .Thinking { at_once: a.menu.has(.Thinking) } })
+    true
+}
+
+/// The next event for a tic.
+priv fn Player.next_event(mut p: Player) -> Option<sdl.Event> needs { sdl.Sdl } {
+    if p.waiting.is_empty() { sdl.poll() } else { try { .Some(p.waiting.remove(0)?) } catch { std.NotFound { .. } => .None } }
+}
+
+/// How far the mouse has moved to the right for the next tic.
+priv fn Player.mouse_ahead(p: Player) -> i32 needs { sdl.Sdl } {
+    let x = sdl.mouse_ahead()
+    for event in p.waiting { if event is .Motion { x: right, .. } { x += right } }
+    x
+}
+
+/// Lets the weapon wheel follow the mouse and the controller with each picture, because tics are far apart in slow
+/// motion. Other events wait for the next tic. Whether the wheel shows.
+priv fn turn_wheel(mut p: Player, mut a: App, g: play.Game, pad: sdl.Pad, now: u64) -> bool needs { sdl.Sdl } {
+    if !a.selector.open { return false }
+    while p.waiting.len() < MOST_WAITING && sdl.poll() is .Some(event) {
+        if !wheel_event(mut a, g, event, counts(p, event), now) { p.waiting.push(event) }
+    }
+    if !can_choose(a, g) { a.selector.open = false }
+    if a.selector.open && pad.is_there() && p.pad_counts {
+        point_stick(mut a.selector, g, pad.axis(LEFT_X).to_f64() / FULL.to_f64(), pad.axis(LEFT_Y).to_f64() / FULL.to_f64(), now)
+    }
+    wheel_grabs(a.selector, now)
+}
+
+/// Keys that scripts do not have are left out.
+priv fn Player.change(
+    mut p: Player, mut a: App, w: wad.Wad, g: play.Game, tic: u64, key: Key, down: bool,
+) needs { std.sys.Fs } fails { Error } {
+    change(mut a, w, g, key, down)?
+    if key is .Numbered(_) { return }
+    p.script.push("$tic ${if down { "down" } else { "up" }} ${key_name(key)}\n")
+}
+
+/// The key at a place on the keyboard, if v1.9 knows it.
+priv fn key_at(code: u32) -> Option<Key> {
+    match code {
+        39 => .Some(.Digit(0))
+        40 => .Some(.Enter)
+        41 => .Some(.Escape)
+        42 => .Some(.Backspace)
+        43 => .Some(.Tab)
+        44 => .Some(.Space)
+        45 => .Some(.Minus)
+        46 => .Some(.Equals)
+        47 => .Some(.LeftBracket)
+        48 => .Some(.RightBracket)
+        49 => .Some(.Backslash)
+        51 => .Some(.Semicolon)
+        52 => .Some(.Quote)
+        53 => .Some(.Backquote)
+        54 => .Some(.Comma)
+        55 => .Some(.Period)
+        56 => .Some(.Slash)
+        57 => .Some(.Numbered(58)) // Caps lock.
+        70 => .Some(.Numbered(126)) // Print screen.
+        71 => .Some(.Numbered(70)) // Scroll lock.
+        72 => .Some(.Pause)
+        73 => .Some(.Numbered(82)) // Insert.
+        74 => .Some(.Numbered(71)) // Home.
+        75 => .Some(.Numbered(73)) // Page up.
+        76 => .Some(.Numbered(83)) // Delete.
+        77 => .Some(.Numbered(79)) // End.
+        78 => .Some(.Numbered(81)) // Page down.
+        79 => .Some(.Right)
+        80 => .Some(.Left)
+        81 => .Some(.Down)
+        82 => .Some(.Up)
+        // The star, the plus and the middle of the number pad.
+        85 => .Some(.Numbered(55))
+        87 => .Some(.Numbered(78))
+        93 => .Some(.Numbered(76))
+        224 | 228 => .Some(.Ctrl)
+        225 | 229 => .Some(.Shift)
+        226 | 230 => .Some(.Alt)
+        _ if code >= 4 && code <= 29 => .Some(.Letter('a' + (code - 4).to_u8()))
+        _ if code >= 30 && code <= 38 => .Some(.Digit((code - 29).to_u8()))
+        _ if code >= 58 && code <= 69 => .Some(.Function((code - 57).to_u8()))
+        _ => .None
+    }
+}
+
+/// The name of a key in a script.
+priv fn key_name(key: Key) -> str {
+    match key {
+        .Letter(c) => std.text.from_scalar(c.to_u32())
+        .Digit(number) => "$number"
+        .Function(number) => "f$number"
+        .Mouse(number) => "mouse$number"
+        _ => std.text.ascii_lower_str("$key"["Key.".len()..].clone())
+    }
+}

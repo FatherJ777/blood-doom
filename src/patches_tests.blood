@@ -1,0 +1,47 @@
+namespace boom
+
+priv const PATCH: str = "Patch File for DeHackEd v3.0\nDoom version = 19\nThing 2 (x)\nHit points = 99\nText 4 5\nE1M1NOPET\n"
+
+test "a patch comes from a file or from a lump, but a strict run takes no lumps" {
+    provide { std.sys.MemFs } {
+        let place = "patches-test.deh"
+        std.sys.Fs.write(place, std.bytes.of_str(PATCH))?
+        let w = wad.Wad.new()
+        let made = patched(mut w, Options { deh: [place] })?
+        std.sys.Fs.remove("patches-test.deh")?
+        assert made.kind(.Possessed).health == 99 && made.mark != 0 && w.patched
+        // The track that it wants is not there.
+        assert w.renamed.is_empty() && made.notes.len() == 1
+
+        let strict = wad.Wad.new()
+        strict.add(patch_wad())?
+        assert patched(mut strict, Options {})?.mark == 0
+        let relaxed = wad.Wad { relaxed: true, ..wad.Wad.new() }
+        relaxed.add(patch_wad())?
+        let from_lump = patched(mut relaxed, Options { iwad: "some/game.wad" })?
+        assert from_lump.mark == made.mark && from_lump.notes[0].contains("NOPET")
+    }
+}
+
+priv fn patch_wad() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("PWAD")
+    out.push_u32_le(1)
+    out.push_u32_le(12 + PATCH.len().to_u32())
+    out.push_str(PATCH)
+    out.push_u32_le(12)
+    out.push_u32_le(PATCH.len().to_u32())
+    out.push_bytes(PATCH_LUMP)
+    out.into_vec()
+}
+
+test "a mod can change the word of a code, also with letters that do something else here" {
+    let c = Cheats { changed: [("idkfa", "blast")] }
+    assert changed_code(c, "idkfa") == "blast" && changed_code(c, "iddqd") == "iddqd"
+    let row = CODES.find_index({ code => code.0 == "idkfa" }) ?? 0
+    assert !code_expects(c, 'b')
+    c.typed[row] = Typed { count: 1, last: 'b' }
+    assert code_expects(c, 'l') && !code_expects(c, 'r')
+    // The original ones need two letters.
+    assert !code_expects(Cheats { typed: c.typed }, 'l')
+}

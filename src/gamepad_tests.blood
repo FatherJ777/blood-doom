@@ -1,0 +1,102 @@
+namespace boom
+
+test "a stick counts from its dead zone on, up to the full speed" {
+    assert stick(0, 50) == 0 && stick(7999, 50) == 0 && stick(-8000, 50) == 0
+    assert stick(32767, 50) == 50 && stick(-32768, 50) == -50
+    let half = stick(20000, 50)
+    assert half > 20 && half < 30
+    // To the right is a turn below 0.
+    assert stick_turn(32767, 5) == -1280 && stick_turn(-32768, 5) == 1280
+}
+
+test "the controller walks, turns, shoots and opens in one command" {
+    let c = Controls {}
+    let held: [bool; 32] = [false; 32]
+    held[PAD_A.to_u64()] = true
+    c.pad = pad_state(held, 32767, -32768, -32768, 0, 30000, 5)
+    let made = command(mut c, 0, 0)
+    assert made.forward == 25 && made.side == 24 && made.turn == 1280 && made.buttons == 3
+    c.sprints = true
+    assert command(mut c, 0, 0).forward == 50 && command(mut c, 0, 0).side == 40
+    c.pad = PadState {}
+    c.weapon = .Some(2)
+    assert command(mut c, 0, 0).buttons == 4 | 2 << 3
+    assert command(mut c, 0, 0).buttons == 0
+}
+
+test "the left trigger sprints, or walks while always-sprint is on, and uses nothing" {
+    let c = Controls {}
+    c.pad = pad_state([false; 32], 32767, -32768, 0, 30000, 0, 5)
+    let fast = command(mut c, 0, 0)
+    assert fast.forward == 50 && fast.side == 40 && fast.buttons == 0
+    c.sprints = true
+    let slow = command(mut c, 0, 0)
+    assert slow.forward == 25 && slow.side == 24
+    c.pad = pad_state([false; 32], 32767, -32768, 0, 0, 0, 5)
+    assert command(mut c, 0, 0).forward == 50
+}
+
+test "a held direction moves the pointer at once, and after a while again and again" {
+    let p = Repeat {}
+    let moves: Vec<u64> = []
+    for tic in 0u64..21 { if menu_arrow(mut p, .Some(.Down)) == .Some(.Down) { moves.push(tic) } }
+    assert moves == [0, 12, 16, 20]
+    assert menu_arrow(mut p, .None) is .None && menu_arrow(mut p, .Some(.Up)) == .Some(.Up)
+}
+
+test "a push down that lets go to the side changes no value" {
+    let none: [bool; 32] = [false; 32]
+    assert pad_arrow(none, 20000, 30000, .None) == .Some(.Down)
+    // The height falls below the point before the side does.
+    assert pad_arrow(none, 20000, 15000, .Some(.Down)) is .None && !is_let_go(none, 20000, 15000)
+    assert pad_arrow(none, 32767, 0, .Some(.Down)) is .None
+    // It can turn round, and a push to the side that wanders keeps to its side.
+    assert pad_arrow(none, 0, -20000, .Some(.Down)) == .Some(.Up)
+    assert pad_arrow(none, 20000, 30000, .Some(.Right)) == .Some(.Right)
+    assert is_let_go(none, 5000, -5000)
+}
+
+test "only a clear push to the side is one" {
+    let none: [bool; 32] = [false; 32]
+    assert pad_arrow(none, 30000, 5000, .None) == .Some(.Right) && pad_arrow(none, -30000, 5000, .None) == .Some(.Left)
+    assert pad_arrow(none, 20000, 15000, .None) is .None && pad_arrow(none, 22000, 22000, .None) is .None
+}
+
+test "a thumb that rolls over the cross moves the pointer, and changes nothing" {
+    let held: [bool; 32] = [false; 32]
+    held[PAD_LEFT.to_u64()] = true
+    assert pad_arrow(held, 0, 0, .None) == .Some(.Left)
+    assert pad_arrow(held, 0, 0, .Some(.Down)) is .None && !is_let_go(held, 0, 0)
+    held[PAD_DOWN.to_u64()] = true
+    assert pad_arrow(held, 0, 0, .None) == .Some(.Down)
+}
+
+test "a held direction goes through names only once" {
+    let p = Repeat {}
+    let moves: u64 = 0
+    for _ in 0u64..21 { if menu_arrow(mut p, .Some(.Right), true) is .Some(_) { moves += 1 } }
+    assert moves == 1
+}
+
+/// The tics in which a direction held to the right moves a bar.
+priv fn steps_right(long: bool) -> Vec<u64> {
+    let r = Repeat {}
+    let out: Vec<u64> = []
+    for tic in 0u64..150 { if menu_arrow(mut r, .Some(.Right), false, long) is .Some(_) { out.push(tic) } }
+    out
+}
+
+priv fn steps_within(steps: Vec<u64>, first: u64, end: u64) -> u64 { steps.filter({ tic => tic >= first && tic < end }).len() }
+
+test "on a long bar a held direction starts as ever, and gets faster after a second" {
+    let (usual, fast) = (steps_right(false), steps_right(true))
+    assert steps_within(usual, 0, 36) == 7 && steps_within(fast, 0, 36) == 7 && fast[..7] == usual[..7]
+    assert steps_within(fast, 36, 54) == 6 && steps_within(fast, 54, 72) == 9 && steps_within(fast, 100, 118) == 18
+    // From the first wave to the last one in less than five seconds.
+    assert fast.len() >= 95
+    // Up and down stay as they are.
+    let r = Repeat {}
+    let moves: u64 = 0
+    for _ in 0u64..150 { if menu_arrow(mut r, .Some(.Down), false, true) is .Some(_) { moves += 1 } }
+    assert moves == usual.len()
+}

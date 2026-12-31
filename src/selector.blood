@@ -1,0 +1,248 @@
+namespace boom
+
+// The weapon wheel and the row of weapons. Holding a key opens the wheel, the mouse or the left stick points at a
+// weapon, and letting go takes it. A short press goes back to the last weapon instead, or on to the next one with the
+// right shoulder button of a controller. Each step of the mouse wheel takes
+// the next weapon at once, and shows the row for a moment. src/draw/selector.blood draws both.
+
+/// A key held for so many microseconds is no short press, and the wheel shows.
+priv const HOLD: u64 = 110000
+/// The same for the right shoulder button, which is pressed for the next weapon all the time, also while walking.
+priv const SHOULDER_HOLD: u64 = 180000
+/// How long the wheel takes to come up, and the row to go away. And how long the row stays.
+priv const FADE: u64 = 90000
+priv const ROW_FADE: u64 = 250000
+priv const ROW_TIME: u64 = 1300000
+/// How far the mouse has to move from the middle of the wheel to its edge.
+priv const REACH: f64 = 120.0
+/// How far the stick has to go from where it was when the wheel opened, because until then it only walks.
+priv const TAKES_STICK: f64 = 0.4
+/// The stick does not walk for so long after the wheel, so that letting go of both makes no step.
+priv const STICK_RESTS: u64 = 200000
+/// Nearer to the middle nothing is pointed at.
+priv const MIDDLE: f64 = 0.35
+
+/// Times are in microseconds, and do not follow slow motion.
+priv struct Selector {
+    /// Whether the key is held, since when, and after how long the wheel shows. And the button, if it is one of a
+    /// controller.
+    priv open: bool = false
+    priv since: u64 = 0
+    priv hold: u64 = HOLD
+    priv button: Option<u8> = .None
+    /// Where the wheel is pointed at, to the right and down, 0 to 1 from the middle.
+    priv right: f64 = 0.0
+    priv down: f64 = 0.0
+    /// Where the stick was when the wheel opened, whether it has left that place, and until when it does not walk.
+    priv stick_from: Option<(f64, f64)> = .None
+    priv has_stick: bool = false
+    priv stick_rests: u64 = 0
+    priv marked: play.Weapon = .Pistol
+    /// The one that the next tic changes to.
+    priv wanted: Option<play.Weapon> = .None
+    /// The one in hand, and the one before it.
+    priv held: play.Weapon = .Pistol
+    priv last: play.Weapon = .Pistol
+    /// How far the wheel has come up, 0 to 1, at which time. And when the row goes away.
+    priv shown: f64 = 0.0
+    priv at: u64 = 0
+    priv row_end: u64 = 0
+}
+
+/// Whether a person can change weapons now.
+priv fn can_choose(a: App, g: play.Game) -> bool {
+    playing(a) == .InLevel && !a.menu.open && !g.paused && !a.rewind.on && g.players[g.viewpoint].state is .Alive
+}
+
+/// Whether the wheel shows, and takes the mouse.
+priv fn wheel_grabs(s: Selector, now: u64) -> bool { s.open && now >= s.since + s.hold }
+
+priv fn open_wheel(mut a: App, g: play.Game, now: u64, button: Option<u8> = .None) {
+    a.selector.open = true
+    a.selector.since = now
+    a.selector.hold = if button == .Some(PAD_RIGHT_SHOULDER) { SHOULDER_HOLD } else { HOLD }
+    a.selector.button = button
+    a.selector.right = 0.0
+    a.selector.down = 0.0
+    a.selector.stick_from = .None
+    a.selector.has_stick = false
+    a.selector.marked = a.selector.wanted ?? play.chosen_weapon(g.players[g.viewpoint])
+}
+
+/// Lets go of the wheel. A short press takes the last weapon, or the next one with the right shoulder button.
+priv fn close_wheel(mut a: App, g: play.Game, now: u64) {
+    if !a.selector.open { return }
+    let is_short = !wheel_grabs(a.selector, now)
+    a.selector.open = false
+    if !can_choose(a, g) { return }
+    if is_short && a.selector.button == .Some(PAD_RIGHT_SHOULDER) {
+        step_weapon(mut a, g, true, now)
+    } else if is_short {
+        last_weapon(mut a, g, now)
+    } else {
+        a.selector.wanted = .Some(a.selector.marked)
+    }
+}
+
+/// Chooses a weapon, and shows the row.
+priv fn Selector.take(mut s: Selector, weapon: play.Weapon, now: u64) {
+    s.wanted = .Some(weapon)
+    s.marked = weapon
+    s.row_end = now + ROW_TIME
+}
+
+/// Goes back to the weapon from before.
+priv fn last_weapon(mut a: App, g: play.Game, now: u64) {
+    if can_choose(a, g) && play.carries(g, g.viewpoint, a.selector.last) { a.selector.take(a.selector.last, now) }
+}
+
+/// Goes one weapon on or back.
+priv fn step_weapon(mut a: App, g: play.Game, next: bool, now: u64) {
+    if !can_choose(a, g) { return }
+    let from = if a.selector.open { a.selector.marked } else { a.selector.wanted ?? play.chosen_weapon(g.players[g.viewpoint]) }
+    let to = play.next_choice(g, g.viewpoint, from, next) ?? from
+    if a.selector.open { a.selector.marked = to } else { a.selector.take(to, now) }
+}
+
+/// Moves the place that the wheel is pointed at.
+priv fn point_by(mut s: Selector, g: play.Game, x: i32, y: i32) {
+    s.right += x.to_f64() / REACH
+    s.down += y.to_f64() / REACH
+    let away = std.f64.hypot(s.right, s.down)
+    if away > 1.0 {
+        s.right /= away
+        s.down /= away
+    }
+    s.mark(g)
+}
+
+/// Lets the stick that walks point at the wheel, once it moves from where it was.
+priv fn point_stick(mut s: Selector, g: play.Game, right: f64, down: f64, now: u64) {
+    let (from_right, from_down) = s.stick_from ?? (right, down)
+    s.stick_from = .Some((from_right, from_down))
+    if !wheel_grabs(s, now) { return }
+    if std.f64.hypot(right - from_right, down - from_down) >= TAKES_STICK { s.has_stick = true }
+    if !s.has_stick { return }
+    s.stick_rests = now + STICK_RESTS
+    point_to(mut s, g, right, down)
+}
+
+/// Points the wheel at a place, like a stick. One in the middle leaves it as it is.
+priv fn point_to(mut s: Selector, g: play.Game, right: f64, down: f64) {
+    if std.f64.hypot(right, down) < 0.5 { return }
+    s.right = right
+    s.down = down
+    s.mark(g)
+}
+
+/// Marks the weapon that is pointed at, if the player has it.
+priv fn Selector.mark(mut s: Selector, g: play.Game) {
+    if std.f64.hypot(s.right, s.down) < MIDDLE { return }
+    let weapons = play.choices(g)
+    let weapon = weapons[draw.slice_at(s.right, s.down, weapons.len())]
+    if play.carries(g, g.viewpoint, weapon) { s.marked = weapon }
+}
+
+/// Gives a key to the wheel, and tells whether it takes it. The wheel's own key still belongs to a code that is being
+/// typed, and to another action that has the same key.
+priv fn wheel_key(mut a: App, g: play.Game, key: Key, down: bool, now: u64) -> bool {
+    if a.selector.open && down && (key == .Escape || key == .Mouse(1)) {
+        if key == .Escape { a.selector.open = false } else { close_wheel(mut a, g, now) }
+        return true
+    }
+    let is_own = a.controls.keys.any { pair => pair.0 == .KeyWheel && pair.1 == key }
+    if !is_own || a.controls.keys.any({ pair => pair.0 != .KeyWheel && pair.1 == key }) { return false }
+    if !down {
+        if !a.selector.open || a.selector.button is .Some(_) { return false }
+        close_wheel(mut a, g, now)
+        return true
+    }
+    if a.selector.open { return true }
+    if !can_choose(a, g) || code_expects(a.cheats, character(key)) { return false }
+    type_taken(mut a, g, key)
+    open_wheel(mut a, g, now)
+    true
+}
+
+/// Whether a character goes on with a code of which two letters have been typed. Those of a mod do not all start with
+/// the same two, so one is enough there.
+priv fn code_expects(c: Cheats, character: i32) -> bool {
+    for at in 0..CODES.len() {
+        let letters = changed_code(c, CODES[at].0)
+        let count = c.typed[at].count
+        if count >= (if letters == CODES[at].0 { 2 } else { 1 }) && count < letters.len() && letters.byte(count).to_i32() == character { return true }
+    }
+    false
+}
+
+/// Whether holding a button of a controller opens the wheel.
+priv fn opens_wheel(number: u8) -> bool { number == PAD_Y || number == PAD_RIGHT_SHOULDER }
+
+/// Gives an event to the wheel, and tells whether it takes it.
+priv fn wheel_event(mut a: App, g: play.Game, event: sdl.Event, focused: bool, now: u64) -> bool {
+    match event {
+        .Key { code, down, repeated } => {
+            let .Some(key) = key_at(code) else { return false }
+            // A key that is held on after a click does not open the wheel again.
+            if repeated { return a.selector.open && a.controls.keys.any({ pair => pair.0 == .KeyWheel && pair.1 == key }) }
+            wheel_key(mut a, g, key, down, now)
+        }
+        .Button { number: 1, down: true, .. } => wheel_grabs(a.selector, now) && wheel_key(mut a, g, .Mouse(1), true, now)
+        .Motion { x, y, .. } => {
+            if !focused || !wheel_grabs(a.selector, now) { return false }
+            point_by(mut a.selector, g, x, y)
+            true
+        }
+        .PadButton { number, down: false } if opens_wheel(number) => {
+            // Only the button that has opened the wheel closes it. No later tic may see this again, because by then the
+            // next press can have opened another one.
+            if !a.selector.open || a.selector.button != .Some(number) { return false }
+            close_wheel(mut a, g, now)
+            true
+        }
+        .PadButton { number, down: true } if opens_wheel(number) => {
+            if !focused || a.selector.open || !can_choose(a, g) { return false }
+            open_wheel(mut a, g, now, .Some(number))
+            true
+        }
+        .PadButton { number: PAD_B, down: true } if a.selector.open => {
+            a.selector.open = false
+            true
+        }
+        .Focus { gained: false } | .PadRemoved => {
+            a.selector.open = false
+            false
+        }
+        _ => false
+    }
+}
+
+/// Changes to the chosen weapon before a tic, and remembers the one from before.
+priv fn take_choice(mut s: Selector, mut g: play.Game) {
+    let player = g.viewpoint
+    if std.mem.take(mut s.wanted) is .Some(weapon) { play.choose_weapon(mut g, player, weapon) }
+    let weapon = g.players[player].weapon
+    if weapon != s.held { s.last = std.mem.replace(mut s.held, weapon) }
+}
+
+/// What shows of the wheel and the row now.
+priv fn selector_view(mut s: Selector, g: play.Game, now: u64, dims: bool, full: bool) -> draw.SelectorView {
+    let step = std.num.min(now - std.num.min(s.at, now), FADE).to_f64() / FADE.to_f64()
+    s.at = now
+    s.shown = std.num.clamp(if wheel_grabs(s, now) { s.shown + step } else { s.shown - step }, 0.0, 1.0)
+    let row = if now < s.row_end { std.num.min((s.row_end - now).to_f64() / ROW_FADE.to_f64(), 1.0) } else { 0.0 }
+    if s.shown <= 0.0 && row <= 0.0 || !(g.players[g.viewpoint].state is .Alive) { return draw.SelectorView {} }
+    let v = draw.SelectorView { wheel: s.shown, row, right: s.right, down: s.down, dims, middle: if full { 0.5 } else { 0.42 } }
+    let p: view play.Player = g.players[g.viewpoint]
+    for weapon in play.choices(g) {
+        if weapon == s.marked { v.marked = v.slots.len() }
+        let ammo = play.ammo_for(g.tables, p, weapon)
+        v.slots.push(draw.Slot {
+            weapon
+            carried: play.carries(g, g.viewpoint, weapon)
+            ammo: if ammo is .Some((left, _)) { .Some(left) } else { .None }
+            loaded: if ammo is .Some((left, shot)) { left >= shot } else { true }
+        })
+    }
+    v
+}

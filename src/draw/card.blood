@@ -1,0 +1,642 @@
+namespace draw
+
+// The graphics card paints what `Wide.look` has found, in place of `Wide.paint`: the same strips, rows and posts in the
+// same order, each as a rectangle of its own. The processor still paints the menus and the status bar, in `Wide.pixels`,
+// whose highest byte then says how much of the picture below shows through.
+//
+// Only what changes goes to the card for each picture. Textures and sprites go there when they first show.
+
+/// A pixel of `Wide.pixels` through which all of the picture below shows.
+priv const OPEN: u32 = 0xff000000
+/// Pieces have the layout of `WideStrip` or `WideRun`, and `Lit`.
+priv const PIECE_BYTES: u64 = 36
+priv const LIT_BYTES: u64 = 12
+/// More rounds of shadows over each other than anybody can tell apart.
+priv const MOST_ROUNDS: u64 = 400
+
+/// Posts that are painted at once, and for shadows the part of the picture that they are in.
+priv struct Round {
+    priv first: u64 = 0
+    priv count: u64 = 0
+    priv left: i32 = i32.MAX
+    priv top: i32 = i32.MAX
+    priv right: i32 = 0
+    priv bottom: i32 = 0
+}
+
+/// How far a column of the picture has come, and the rows of its shadows in this round.
+priv struct Reached {
+    priv round: u32 = 0
+    priv top: i32 = 0
+    priv bottom: i32 = 0
+}
+
+/// Posts in the order of their rounds. A shadow shows the pixels above and below it, so those must be there already. The
+/// columns do not touch each other, so each has its own rounds: the even ones for what is no shadow, the odd ones for shadows.
+priv struct Rounds {
+    priv columns: Vec<Reached>
+    priv numbers: Vec<u32> = []
+    /// How many have been put in their rounds.
+    priv sorted: u64 = 0
+    priv rounds: Vec<Round> = []
+    priv strips: Vec<WideStrip> = []
+    priv lit: Vec<Lit> = []
+}
+
+pub extern service Pieces {
+    @indirect fn strips(at: u64, target: u32, from: u64, size: u64, @ptr data: [WideStrip]) -> ()
+    @indirect fn runs(at: u64, target: u32, from: u64, size: u64, @ptr data: [WideRun]) -> ()
+    @indirect fn lit(at: u64, target: u32, from: u64, size: u64, @ptr data: [Lit]) -> ()
+}
+
+/// A list on the card that shaders can read.
+@derive(Copy)
+priv struct List {
+    priv buffer: u32 = 0
+    priv format: u32 = 0
+    priv unit: u32 = 0
+}
+
+priv const TEXELS: u64 = 0
+priv const TINTS: u64 = 1
+priv const LUMPS: u64 = 2
+priv const TEXTURES: u64 = 3
+priv const COLUMNS: u64 = 4
+priv const MASKS: u64 = 5
+priv const CASTS: u64 = 6
+priv const SLABS: u64 = 7
+priv const SURFACES: u64 = 8
+priv const LAMPS: u64 = 9
+priv const STOPS: u64 = 10
+priv const SPOTS: u64 = 11
+priv const SPILLED: u64 = 12
+priv const LISTS: [(std.ffi.CStr, u32); 13] = [
+    (c"texels", sdl.BYTES), (c"colours", sdl.WORDS), (c"lumps", sdl.WORDS), (c"textures", sdl.TWO_WORDS), (c"columns", sdl.WORDS)
+    (c"masks", sdl.FOUR_WORDS), (c"casts", sdl.BYTES), (c"slabs", sdl.WORDS), (c"surfaces", sdl.FOUR_FLOATS), (c"lamps", sdl.FOUR_FLOATS)
+    (c"stops", sdl.FLOATS), (c"spots", sdl.FOUR_FLOATS), (c"spilled", sdl.FOUR_FLOATS)
+]
+/// The units of the textures that are pictures.
+priv const CORNERS_UNIT: u32 = 13
+priv const UNDER_UNIT: u32 = 14
+priv const PICTURE_UNIT: u32 = 15
+
+/// A program, and where its settings are.
+@derive(Copy)
+priv struct Shader {
+    priv program: u32
+    priv view: i32
+    priv corner: i32
+    priv spill: i32
+    priv modern: i32
+    priv walls: i32
+}
+
+/// Pieces of one kind on the card, and how each is lit.
+@derive(Copy)
+priv struct Batch {
+    priv layout: u32
+    priv pieces: u32
+    priv lit: u32
+}
+
+/// Everything of the game that is on the card.
+pub struct Card {
+    priv gl: sdl.Gl
+    priv strip: Shader
+    priv run: Shader
+    priv over: u32
+    priv fit: u32
+    priv fit_place: i32
+    priv lists: Vec<List> = []
+    priv batches: Vec<Batch> = []
+    priv empty: u32 = 0
+    /// The picture, what was there before the shadows, the page over it, and the corners of the level.
+    priv width: i32 = 0
+    priv height: i32 = 0
+    priv target: u32 = 0
+    priv picture: u32 = 0
+    priv under: u32 = 0
+    priv page: u32 = 0
+    priv corners: u32 = 0
+    /// The texels so far, how many of them are on the card, and for how many it has room.
+    priv texels: Vec<u8> = []
+    priv sent: u64 = 0
+    priv room: u64 = 0
+    /// For each lump where its texels start, or `BARE`. For each texture where its columns start, and their rows. For each
+    /// of those the first texel.
+    priv lumps: Vec<u32> = []
+    priv textures: Vec<u32> = []
+    priv columns: Vec<u32> = []
+    priv added_lumps: bool = false
+    priv added_walls: bool = false
+    priv colours: Vec<u32> = []
+    priv level: str = ""
+}
+
+/// Makes the programs and the lists. The window must have OpenGL.
+pub fn Card.new(gl: sdl.Gl) -> Card needs { sdl.Sdl, sdl.Calls } fails { sdl.Error } {
+    // GL_MAX_TEXTURE_BUFFER_SIZE, and GL_MAX_TEXTURE_SIZE. Every card of the last ten years has more.
+    if gl.limit(0x8c2b) < 1 << 24 || gl.limit(0x0d33) < 8192 { fail sdl.Error { message: "the graphics card has too little room" } }
+    let low: u32 = 0
+    let high: u32 = 0
+    for i in 0u32..50 { if SHADOW_ROWS[i.to_u64()] != '+' { if i < 32 { low |= 1 << i } else { high |= 1 << (i - 32) } } }
+    let pixel = STRIP_PIXEL.replace("@LOW@", "${low}u").replace("@HIGH@", "${high}u")
+    let strip = made_shader(gl, "$COMMON$STRIP_START", "$COMMON$PIXEL$pixel")?
+    let run = made_shader(gl, "$COMMON$RUN_START", "$COMMON$PIXEL$RUN_PIXEL")?
+    let over = gl.program(ALL_START, OVER_PIXEL)?
+    gl.set(gl.find(over, c"over"), PICTURE_UNIT.to_i32())
+    let fit = gl.program(ALL_START, FIT_PIXEL)?
+    gl.set(gl.find(fit, c"picture"), PICTURE_UNIT.to_i32())
+    let c = Card { gl: gl.clone(), strip, run, over, fit, fit_place: gl.find(fit, c"fit") }
+    for i in 0..LISTS.len() {
+        let list = List { buffer: gl.new_buffer(), format: LISTS[i].1, unit: i.to_u32() }
+        gl.make_room(sdl.BUFFER_TEXTURE, list.buffer, 16)
+        gl.bind(list.unit, sdl.BUFFER_TEXTURE, gl.new_texture())
+        gl.list(list.format, list.buffer)
+        c.lists.push(list)
+    }
+    c.corners = gl.new_texture()
+    gl.bind(CORNERS_UNIT, sdl.PICTURE, c.corners)
+    gl.fill_pairs(1, 1, Vec.filled(4, 0u8))
+    for _ in 0..3 {
+        let b = Batch { layout: gl.new_layout(), pieces: gl.new_buffer(), lit: gl.new_buffer() }
+        gl.use_layout(b.layout)
+        c.batches.push(b)
+        gl.make_room(sdl.VERTICES, b.pieces, 16)
+        c.start_at(b, 0, false)
+    }
+    c.empty = gl.new_layout()
+    if gl.error() != 0 { fail sdl.Error { message: "the graphics card refused something" } }
+    c
+}
+
+priv fn made_shader(gl: sdl.Gl, vertex: str, fragment: str) -> Shader needs { sdl.Sdl, sdl.Calls } fails { sdl.Error } {
+    let program = gl.program(vertex, fragment)?
+    for i in 0..LISTS.len() { gl.set(gl.find(program, LISTS[i].0), i.to_i32()) }
+    gl.set(gl.find(program, c"corners"), CORNERS_UNIT.to_i32())
+    gl.set(gl.find(program, c"under"), UNDER_UNIT.to_i32())
+    Shader {
+        program, view: gl.find(program, c"view"), corner: gl.find(program, c"corner"), spill: gl.find(program, c"spill")
+        modern: gl.find(program, c"modern"), walls: gl.find(program, c"walls")
+    }
+}
+
+/// Lets the next pieces come from number `first` on.
+priv fn Card.start_at(c: Card, b: Batch, first: u64, lit: bool) needs { sdl.Calls } {
+    c.gl.use_buffer(sdl.VERTICES, b.pieces)
+    let from = first * PIECE_BYTES
+    c.gl.input(0, 4, 36, from)
+    c.gl.input(1, 4, 36, from + 16)
+    c.gl.input(2, 1, 36, from + 32)
+    if lit {
+        c.gl.use_buffer(sdl.VERTICES, b.lit)
+        c.gl.input(3, 3, 12, first * LIT_BYTES)
+    } else { c.gl.no_input(3) }
+}
+
+/// Whether the graphics card paints.
+pub fn Wide.on_card(r: Wide) -> bool { r.card.is_some() }
+
+/// Lets the graphics card paint from now on, or nothing to let the processor do it.
+pub fn Wide.set_card(mut r: Wide, move card: Option<Card>) {
+    r.card = move card
+    // The next picture starts from nothing.
+    r.width = 0
+}
+
+/// Shows the picture in its place in the window: x, y, width and height.
+pub fn Wide.show(mut r: Wide, art: Art, mut window: sdl.Window, place: [i32; 4]) needs { sdl.Sdl, sdl.Copier, sdl.Calls, std.tasks.Tasks, Pieces } fails { sdl.Error } {
+    if r.card is .None {
+        window.show(r.pixels, r.width, r.height, r.stride, place)?
+        return
+    }
+    let began = sdl.now()
+    r.finish(art)
+    let .Some(c) = std.mem.take(mut r.card) else { return }
+    let (across, down) = window.size()
+    c.gl.use_target(0)
+    c.gl.switch(0x0be2, false)
+    c.gl.viewport(0, 0, across, down)
+    c.gl.clear()
+    c.gl.switch(0x0c11, true)
+    c.gl.scissor(place[0], down - place[1] - place[3], place[2], place[3])
+    c.gl.use_program(c.fit)
+    c.gl.set_parts(c.fit_place, [place[0].to_f32(), place[1].to_f32(), place[2].to_f32(), place[3].to_f32(), c.width.to_f32(), c.height.to_f32(), down.to_f32()])
+    c.gl.bind(PICTURE_UNIT, sdl.PICTURE, c.picture)
+    c.gl.use_layout(c.empty)
+    c.gl.draw_all()
+    c.gl.switch(0x0c11, false)
+    r.card = .Some(move c)
+    window.show_painted(began)
+}
+
+/// The whole picture as the processor has it otherwise, in rows of `stride`.
+pub fn Wide.picture(mut r: Wide, art: Art) -> Vec<u32> needs { sdl.Sdl, sdl.Calls, std.tasks.Tasks, Pieces } {
+    if r.card is .None || r.width == 0 { return r.pixels.clone() }
+    r.finish(art)
+    let out: Vec<u32> = Vec.filled(r.pixels.len(), 0u32)
+    if r.card is .Some(c) {
+        c.gl.use_target(c.target)
+        c.gl.read(c.width, c.height, r.stride.to_i32(), mut out)
+    }
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), r.stride * BAND) { _, mut rows => for pixel in mut rows { pixel &= 0xffffff } }
+    out
+}
+
+/// Lets the card paint the picture, unless it has.
+priv fn Wide.finish(mut r: Wide, art: Art) needs { sdl.Sdl, sdl.Calls, std.tasks.Tasks, Pieces } {
+    let .Some(c) = std.mem.take(mut r.card) else { return }
+    if !r.painted && r.width > 0 {
+        c.fit_picture(r)
+        c.gl.use_target(c.target)
+        c.gl.viewport(0, 0, c.width, c.height)
+        c.gl.switch(0x0be2, true)
+        // What is new, and with GL_SRC1_COLOR as much of the old as the shader leaves.
+        c.gl.blend(1, 0x88f9)
+        if !r.whole { c.paint_view(r, art) }
+        c.paint_over(r)
+        r.painted = true
+    }
+    r.card = .Some(move c)
+}
+
+/// Makes room for a picture of this size.
+priv fn Card.fit_picture(mut c: Card, r: Wide) needs { sdl.Calls } {
+    let (w, h) = (r.width.to_i32(), r.height.to_i32())
+    if c.width == w && c.height == h { return }
+    for old in [c.picture, c.under, c.page] { if old != 0 { c.gl.drop_texture(old) } }
+    let made: [u32; 3] = [0; 3]
+    for i in 0u64..3 {
+        made[i] = c.gl.new_texture()
+        c.gl.bind(if i == 1 { UNDER_UNIT } else { PICTURE_UNIT }, sdl.PICTURE, made[i])
+        c.gl.make_picture(w, h, false)
+    }
+    c.picture = made[0]
+    c.under = made[1]
+    c.page = made[2]
+    if c.target != 0 { c.gl.drop_target(c.target) }
+    c.target = c.gl.new_target(c.picture)
+    c.width = w
+    c.height = h
+}
+
+/// Paints the page over the picture, as far as there is anything on it.
+priv fn Card.paint_over(c: Card, r: Wide) needs { sdl.Calls } {
+    c.gl.bind(PICTURE_UNIT, sdl.PICTURE, c.page)
+    c.gl.use_program(c.over)
+    c.gl.use_layout(c.empty)
+    c.gl.switch(0x0c11, true)
+    let band: u64 = 0
+    while band < r.inked.len() {
+        if !r.inked[band] {
+            band += 1
+            continue
+        }
+        let first = band
+        while band < r.inked.len() && r.inked[band] { band += 1 }
+        let (top, end) = (first * BAND, std.num.min(band * BAND, r.height))
+        c.gl.fill_rows(top.to_i32(), c.width, (end - top).to_i32(), r.stride.to_i32(), r.pixels[top * r.stride..])
+        c.gl.scissor(0, top.to_i32(), c.width, (end - top).to_i32())
+        c.gl.draw_all()
+    }
+    c.gl.switch(0x0c11, false)
+}
+
+/// Fills a list anew.
+priv fn Card.words(c: Card, list: u64, data: Vec<u32>) needs { sdl.Calls } {
+    c.gl.make_room(sdl.BUFFER_TEXTURE, c.lists[list].buffer, data.len() * 4)
+    c.gl.put_words(sdl.BUFFER_TEXTURE, 0, data)
+}
+
+priv fn Card.floats(c: Card, list: u64, data: Vec<f32>) needs { sdl.Calls } {
+    c.gl.make_room(sdl.BUFFER_TEXTURE, c.lists[list].buffer, data.len() * 4)
+    c.gl.put_floats(sdl.BUFFER_TEXTURE, 0, data)
+}
+
+/// Sees to it that the card has a lump's texels.
+priv fn Card.need_lump(mut c: Card, art: Art, lump: u64, least: u64) {
+    if lump >= c.lumps.len() || c.lumps[lump] != BARE { return }
+    c.lumps[lump] = c.texels.len().to_u32()
+    let data = lump_bytes(art, lump)
+    for texel in data { c.texels.push(texel) }
+    // Missing bytes count as 0.
+    for _ in data.len()..std.num.max(data.len(), least) { c.texels.push(0) }
+    c.added_lumps = true
+}
+
+priv fn Card.need_texture(mut c: Card, art: Art, number: u64) {
+    if c.textures[number * 2] != BARE { return }
+    let texture: view Texture = art.textures[number]
+    let rows = texture.rows()
+    c.textures[number * 2] = c.columns.len().to_u32()
+    c.textures[number * 2 + 1] = rows.to_u32()
+    for x in 0..std.num.max(texture.source.width.to_u64(), texture.columns.len()) {
+        c.columns.push(c.texels.len().to_u32())
+        if texture.whole.is_empty() && x >= texture.columns.len() { continue }
+        let data = art.column(play.TextureId { index: number.to_u32() }, x)
+        for row in 0..rows { c.texels.push(byte_or_0(data, row)) }
+    }
+    c.added_walls = true
+}
+
+/// Sends the textures and sprites that show for the first time.
+priv fn Card.send_pictures(mut c: Card, r: Wide, art: Art) needs { sdl.Calls } {
+    if c.lumps.is_empty() {
+        c.lumps = Vec.filled(art.wad.lumps.len(), BARE)
+        c.textures = Vec.filled(art.textures.len() * 2, BARE)
+    }
+    for s in r.strips { if c.textures[s.source.to_u64() * 2] == BARE { c.need_texture(art, s.source.to_u64()) } }
+    for s in r.runs { if c.lumps[s.lump.to_u64()] == BARE { c.need_lump(art, s.lump.to_u64(), 4096) } }
+    for s in r.sprites { if s.haze <= 0.0 { c.need_lump(art, s.turn.lump, 0) } }
+    for s in r.posts.strips { c.need_lump(art, s.source.to_u64(), 0) }
+    for p in r.pieces {
+        let .Some(part) = p.through else { continue }
+        for column in art.textures[part.texture.index.to_u64()].columns { if column.picture is .Some(lump) { c.need_lump(art, lump, 0) } }
+    }
+    if c.sent != c.texels.len() {
+        if c.texels.len() > c.room {
+            c.room = std.num.max(c.texels.len() * 2, 1 << 22)
+            c.gl.make_room(sdl.BUFFER_TEXTURE, c.lists[TEXELS].buffer, c.room)
+            c.sent = 0
+        }
+        c.gl.use_buffer(sdl.BUFFER_TEXTURE, c.lists[TEXELS].buffer)
+        c.gl.put_bytes(sdl.BUFFER_TEXTURE, c.sent, c.texels[c.sent..])
+        c.sent = c.texels.len()
+    }
+    if c.added_lumps { c.words(LUMPS, c.lumps) }
+    if c.added_walls {
+        c.words(TEXTURES, c.textures)
+        c.words(COLUMNS, c.columns)
+    }
+    c.added_lumps = false
+    c.added_walls = false
+    // Behind the colours, for each kind of glass, how much counts of it and of what is behind it.
+    let tints = r.colours.clone()
+    for b in r.blends {
+        tints.push(b.front)
+        tints.push(b.back)
+    }
+    if c.colours != tints {
+        c.colours = move tints
+        c.words(TINTS, c.colours)
+    }
+}
+
+/// Sends the lamps and all that they shine on.
+priv fn Card.send_light(mut c: Card, l: Lighting) needs { sdl.Calls } {
+    if c.level != l.level {
+        c.level = l.level.clone()
+        let pairs: Vec<u8> = Vec.with_capacity(l.corners.floors.len() * 2)
+        for i in 0..l.corners.floors.len() {
+            pairs.push(l.corners.floors[i])
+            pairs.push(l.corners.ceilings[i])
+        }
+        c.gl.bind(CORNERS_UNIT, sdl.PICTURE, c.corners)
+        if pairs.is_empty() { c.gl.fill_pairs(1, 1, Vec.filled(4, 0u8)) } else { c.gl.fill_pairs(l.corners.across.to_i32(), l.corners.up.to_i32(), pairs) }
+        let light: Vec<f32> = Vec.with_capacity(l.spill.light.len() * 4)
+        for square in l.spill.light { for i in 0u64..4 { light.push(square[i]) } }
+        c.floats(SPILLED, light)
+    }
+    let numbers: Vec<f32> = Vec.with_capacity(l.surfaces.len() * 16)
+    let masks: Vec<u32> = Vec.with_capacity(l.surfaces.len() * 4)
+    for s in l.surfaces {
+        for value in [
+            s.nx, s.ny, s.light, s.floor, s.ceiling, s.least, s.faces, 0.0, s.floor_shine[0], s.floor_shine[1], s.floor_shine[2], 0.0
+            s.ceiling_shine[0], s.ceiling_shine[1], s.ceiling_shine[2], 0.0
+        ] { numbers.push(value) }
+        for value in [s.lamps, s.lamps >> 32, s.spots, s.spots >> 32] { masks.push((value & 0xffffffff).to_u32()) }
+    }
+    c.floats(SURFACES, numbers)
+    c.words(MASKS, masks)
+    let lamps: Vec<f32> = []
+    for i in 0..l.lamps.len() {
+        let lamp = l.lamps[i]
+        for value in [lamp.x, lamp.y, lamp.z, lamp.reach, lamp.colour[0], lamp.colour[1], lamp.colour[2], l.free[i]] { lamps.push(value) }
+    }
+    c.floats(LAMPS, lamps)
+    c.floats(STOPS, l.stops)
+    let spots: Vec<f32> = []
+    for spot in l.spots { for value in [spot.x, spot.y, spot.radius, spot.depth] { spots.push(value) } }
+    c.floats(SPOTS, spots)
+}
+
+/// Paints all that `Wide.look` has found.
+priv fn Card.paint_view(mut c: Card, r: Wide, art: Art) needs { sdl.Calls, Pieces } {
+    c.gl.clear()
+    if r.strips.is_empty() && r.runs.is_empty() { return }
+    c.send_pictures(r, art)
+    let modern = r.lighting.on
+    if modern { c.send_light(r.lighting) }
+    let (corners, spill): (view Corners, view Spill) = (r.lighting.corners, r.lighting.spill)
+    for s in [c.strip, c.run] {
+        c.gl.use_program(s.program)
+        c.gl.set_parts(s.view, [
+            r.width.to_f32(), r.height.to_f32(), r.rows.to_f32(), r.centre_x.to_f32(), r.centre_y.to_f32(), r.focal_x.to_f32(), r.focal_y.to_f32()
+            r.x.to_f32(), r.y.to_f32(), r.z.to_f32(), r.cosine.to_f32(), r.sine.to_f32(), std.num.max(r.down.to_i32(), 1).to_f32(), r.flicker.to_f32()
+        ])
+        c.gl.set_parts(s.corner, [corners.left, corners.bottom, corners.across.to_f32(), corners.up.to_f32()])
+        c.gl.set_parts(s.spill, [spill.left, spill.bottom, spill.across.to_f32(), spill.up.to_f32()])
+        c.gl.set(s.modern, if modern { 1 } else { 0 })
+    }
+    let put = c.gl.putter()
+    let (walls, floors, posts) = (c.batches[0], c.batches[1], c.batches[2])
+
+    c.gl.use_program(c.strip.program)
+    c.gl.set(c.strip.walls, 1)
+    c.gl.use_layout(walls.layout)
+    c.gl.make_room(sdl.VERTICES, walls.pieces, r.strips.len() * PIECE_BYTES)
+    if !r.strips.is_empty() { Pieces.strips(put, sdl.VERTICES, 0, r.strips.len() * PIECE_BYTES, r.strips) }
+    if modern {
+        c.gl.make_room(sdl.VERTICES, walls.lit, r.strips.len() * LIT_BYTES)
+        if !r.strips.is_empty() { Pieces.lit(put, sdl.VERTICES, 0, r.strips.len() * LIT_BYTES, r.lighting.strips) }
+    }
+    c.start_at(walls, 0, modern)
+    c.gl.draw(r.strips.len())
+
+    c.gl.use_program(c.run.program)
+    c.gl.use_layout(floors.layout)
+    c.gl.make_room(sdl.VERTICES, floors.pieces, r.runs.len() * PIECE_BYTES)
+    if !r.runs.is_empty() { Pieces.runs(put, sdl.VERTICES, 0, r.runs.len() * PIECE_BYTES, r.runs) }
+    if modern {
+        c.gl.make_room(sdl.VERTICES, floors.lit, r.runs.len() * LIT_BYTES)
+        if !r.runs.is_empty() { Pieces.lit(put, sdl.VERTICES, 0, r.runs.len() * LIT_BYTES, r.lighting.runs) }
+    }
+    c.start_at(floors, 0, modern)
+    c.gl.draw(r.runs.len())
+
+    c.gl.use_program(c.strip.program)
+    c.gl.set(c.strip.walls, 0)
+    c.paint_things(r, posts, modern)
+}
+
+/// Paints the objects, the see-through walls and the weapon. They come from the farthest one on in each slab.
+priv fn Card.paint_things(c: Card, r: Wide, batch: Batch, modern: bool) needs { sdl.Calls, Pieces } {
+    // Where the pixels of each slab's models start.
+    let bases: Vec<u32> = []
+    let (count, casts) = (0u64, 0u64)
+    for slab in r.slabs {
+        bases.push(casts.to_u32())
+        count += slab.posts.strips.len()
+        casts += slab.texels.len()
+    }
+    let all = count + r.posts.strips.len()
+    if all == 0 { return }
+    let put = c.gl.putter()
+    if casts > 0 {
+        c.words(SLABS, bases)
+        c.gl.make_room(sdl.BUFFER_TEXTURE, c.lists[CASTS].buffer, casts)
+        for i in 0..r.slabs.len() { c.gl.put_bytes(sdl.BUFFER_TEXTURE, bases[i].to_u64(), r.slabs[i].texels) }
+    }
+    c.gl.use_layout(batch.layout)
+    c.gl.make_room(sdl.VERTICES, batch.pieces, all * PIECE_BYTES)
+    if modern { c.gl.make_room(sdl.VERTICES, batch.lit, all * LIT_BYTES) }
+    // What has no shadow goes in as it is, and the rest behind it by its rounds.
+    let shadows = has_shadows(r)
+    let plain: u64 = 0
+    let mixed: Vec<u64> = []
+    for i in 0..r.slabs.len() {
+        let slab: view Slab = r.slabs[i]
+        if slab.posts.strips.is_empty() { continue }
+        if shadows && any_shadow(slab.posts) {
+            mixed.push(i)
+            continue
+        }
+        c.put_posts(batch, put, plain, slab.posts.strips, slab.posts.lit)
+        plain += slab.posts.strips.len()
+    }
+    let grain = std.num.max(r.down.to_i32(), 1)
+    let start = plain
+    if !mixed.is_empty() {
+        let rounds = Rounds { columns: Vec.filled(r.width, Reached {}) }
+        for i in mixed { find_rounds(mut rounds, r.slabs[i].posts, grain) }
+        lay_out(mut rounds)
+        for i in mixed { sort_posts(mut rounds, r.slabs[i].posts) }
+        c.put_posts(batch, put, plain, rounds.strips, rounds.lit)
+        c.start_at(batch, 0, modern)
+        c.gl.draw(plain)
+        c.paint_rounds(batch, rounds, start, modern, grain)
+        start += rounds.strips.len()
+        plain = 0
+    }
+    if r.posts.strips.is_empty() || !shadows || !any_shadow(r.posts) {
+        // The weapon is in front of everything.
+        if !r.posts.strips.is_empty() { c.put_posts(batch, put, start, r.posts.strips, r.posts.lit) }
+        let first = if mixed.is_empty() { 0u64 } else { start }
+        if all > first {
+            c.start_at(batch, first, modern)
+            c.gl.draw(all - first)
+        }
+        return
+    }
+    if plain > 0 {
+        c.start_at(batch, 0, modern)
+        c.gl.draw(plain)
+    }
+    let rounds = Rounds { columns: Vec.filled(r.width, Reached {}) }
+    find_rounds(mut rounds, r.posts, grain)
+    lay_out(mut rounds)
+    sort_posts(mut rounds, r.posts)
+    c.put_posts(batch, put, start, rounds.strips, rounds.lit)
+    c.paint_rounds(batch, rounds, start, modern, grain)
+}
+
+/// Sends posts to their place in the list, counted in posts.
+priv fn Card.put_posts(c: Card, batch: Batch, put: u64, first: u64, strips: Vec<WideStrip>, lit: Vec<Lit>) needs { sdl.Calls, Pieces } {
+    c.gl.use_buffer(sdl.VERTICES, batch.pieces)
+    Pieces.strips(put, sdl.VERTICES, first * PIECE_BYTES, strips.len() * PIECE_BYTES, strips)
+    if lit.is_empty() { return }
+    c.gl.use_buffer(sdl.VERTICES, batch.lit)
+    Pieces.lit(put, sdl.VERTICES, first * LIT_BYTES, lit.len() * LIT_BYTES, lit)
+}
+
+/// `start` is the number of the first post.
+priv fn Card.paint_rounds(c: Card, batch: Batch, all: Rounds, start: u64, modern: bool, grain: i32) needs { sdl.Calls } {
+    for i in 0..all.rounds.len() {
+        let round: view Round = all.rounds[i]
+        if round.count == 0 { continue }
+        if i & 1 == 1 {
+            // Without a new copy they would bring back what has been painted over.
+            if i > MOST_ROUNDS * 2 { continue }
+            let (left, top) = (std.num.max(round.left, 0), std.num.max(round.top - grain, 0))
+            let (right, bottom) = (std.num.min(round.right, c.width), std.num.min(round.bottom + grain, c.height))
+            if right <= left || bottom <= top { continue }
+            c.gl.bind(UNDER_UNIT, sdl.PICTURE, c.under)
+            c.gl.keep(left, top, right - left, bottom - top)
+        }
+        c.start_at(batch, start + round.first, modern)
+        c.gl.draw(round.count)
+    }
+}
+
+@inline
+priv fn is_shadow(posts: Posts, i: u64) -> bool { posts.strips[i].colours == SHADE && (posts.lit.is_empty() || posts.lit[i].surface != HAZE) }
+
+priv fn any_shadow(posts: Posts) -> bool {
+    for i in 0..posts.strips.len() { if is_shadow(posts, i) { return true } }
+    false
+}
+
+/// Whether any object or the weapon is a shadow.
+priv fn has_shadows(r: Wide) -> bool {
+    for s in r.sprites { if s.table is .None && s.spirit == 0 && s.haze <= 0.0 { return true } }
+    any_shadow(r.posts)
+}
+
+/// Finds the round of each of these posts, which come after those before them.
+priv fn find_rounds(mut all: Rounds, posts: Posts, grain: i32) {
+    for i in 0..posts.strips.len() {
+        let p = posts.strips[i]
+        let column = all.columns[p.x.to_u64()]
+        if is_shadow(posts, i) {
+            if column.round & 1 == 0 {
+                column = Reached { round: column.round + 1, top: p.top, bottom: p.end }
+            } else if p.top - grain < column.bottom && p.end + grain > column.top {
+                column = Reached { round: column.round + 2, top: p.top, bottom: p.end }
+            } else {
+                column.top = std.num.min(column.top, p.top)
+                column.bottom = std.num.max(column.bottom, p.end)
+            }
+        } else if column.round & 1 == 1 { column.round += 1 }
+        let round = column.round.to_u64()
+        all.numbers.push(column.round)
+        all.columns[p.x.to_u64()] = column
+        while all.rounds.len() <= round { all.rounds.push(Round {}) }
+        let now = all.rounds[round]
+        now.count += 1
+        if round & 1 == 1 {
+            let x = p.x.to_i32()
+            now.left = std.num.min(now.left, x)
+            now.right = std.num.max(now.right, x + 1)
+            now.top = std.num.min(now.top, p.top)
+            now.bottom = std.num.max(now.bottom, p.end)
+        }
+        all.rounds[round] = now
+    }
+}
+
+/// Gives each round its place, when the rounds of all posts are known.
+priv fn lay_out(mut all: Rounds) {
+    let first: u64 = 0
+    for round in mut all.rounds {
+        round.first = first
+        first += round.count
+        round.count = 0
+    }
+}
+
+/// Puts posts in their rounds. They must come as they did in `find_rounds`.
+priv fn sort_posts(mut all: Rounds, posts: Posts) {
+    let lit = !posts.lit.is_empty()
+    if all.strips.is_empty() && !posts.strips.is_empty() {
+        all.strips = Vec.filled(all.numbers.len(), posts.strips[0])
+        if lit { all.lit = Vec.filled(all.numbers.len(), posts.lit[0]) }
+    }
+    for i in 0..posts.strips.len() {
+        let round = all.numbers[all.sorted].to_u64()
+        all.sorted += 1
+        let to = all.rounds[round].first + all.rounds[round].count
+        all.rounds[round].count += 1
+        all.strips[to] = posts.strips[i]
+        if lit { all.lit[to] = posts.lit[i] }
+    }
+}

@@ -1,0 +1,32 @@
+BLOOD DOOM
+==========
+
+Double-click "Blood Doom.AppImage" to play. If nothing happens, open its properties
+and allow it to run as a program, or start it in a terminal:
+  "./Blood Doom.AppImage"
+If that says that FUSE is missing, add --appimage-extract-and-run at the end.
+
+It needs a 64-bit system from 2018 or newer, and an Intel or AMD processor with AVX2,
+which most have since 2015. It finds DOOM and DOOM II from Steam.
+Without them it plays the first episode of DOOM, the free shareware game.
+
+To play something else, press Esc and choose "Change Game".
+Choose "Open WADs folder" there to add your own .wad files, or drag one onto the window.
+For mods, choose "Mods" and then "Open mods folder".
+
+  W A S D       move                 Esc          menu
+  Mouse         look                 Tab          map
+  Left click    fire                 F2, F3       save, load
+  Space         open doors           Caps Lock    always run
+  Hold Q        weapon wheel         Alt+Enter    full screen or window
+  L             modern lighting on or off
+
+A controller works as soon as it is plugged in.
+
+Your saves and settings are in ~/.local/share/blood-doom.
+To update, replace the AppImage. They stay as they are.
+
+Blood Doom is built on Boom by Patrik Votocek: https://github.com/Vrtak-CZ/boom
+The credits and licences are inside: "./Blood Doom.AppImage" --appimage-extract unpacks them.
+DOOM is a trademark of id Software LLC. This fan project is not connected with id Software,
+Bethesda or ZeniMax.

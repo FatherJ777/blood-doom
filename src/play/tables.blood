@@ -1,0 +1,178 @@
+namespace play
+
+// What a mod can change, see `docs/dehacked.md`. Without one every list here is empty, and the game reads its own
+// tables, which are those of 1993.
+
+/// A weapon with what a shot uses.
+@derive(Copy, play.Kept)
+pub struct WeaponInfo {
+    pub states: WeaponStates
+    /// By its place in `Player.ammo`.
+    pub ammo: Option<Ammo>
+}
+
+/// How much of everything there is.
+@derive(Copy, play.Kept)
+pub struct Amounts {
+    /// Of a new player.
+    pub health: i32 = 100
+    pub bullets: i32 = 50
+    /// The most that bonuses give.
+    pub most_health: i32 = 200
+    pub most_armor: i32 = 200
+    /// The kinds of the two suits, which also say how many hundred points they have.
+    pub green_armor: i32 = 1
+    pub blue_armor: i32 = 2
+    pub soul_sphere: i32 = 100
+    pub most_soul_sphere: i32 = 200
+    pub mega_sphere: i32 = 200
+    /// What the codes give.
+    pub god_health: i32 = 100
+    pub code_armor: i32 = 200
+    pub code_armor_class: i32 = 2
+    pub full_code_armor: i32 = 200
+    pub full_code_armor_class: i32 = 2
+    /// Cells for a shot of the BFG.
+    pub bfg_cells: i32 = 40
+    /// Bullets, shells, rockets and cells: how many a player can carry, and what one load has.
+    pub most_ammo: [i32; 4] = [200, 50, 50, 300]
+    pub loads: [i32; 4] = [10, 4, 1, 20]
+    /// Whether monsters of one kind hurt each other with missiles.
+    pub infighting: bool = false
+}
+
+/// The seconds that a level should take.
+@derive(Copy)
+pub struct Par {
+    /// 0 for a map of DOOM II.
+    pub episode: u64
+    pub map: u64
+    pub seconds: i32
+}
+
+pub struct Tables {
+    /// In the order of `STATES`, `KINDS` and `WEAPONS`.
+    pub states: Vec<State> = []
+    pub kinds: Vec<KindInfo> = []
+    pub weapons: Vec<WeaponInfo> = []
+    /// What newer engines know beside each of them, or nothing. See `newer.blood`.
+    pub state_more: Vec<StateMore> = []
+    pub more: Vec<KindMore> = []
+    pub weapon_more: Vec<WeaponMore> = []
+    /// What the sounds in `StateMore.args` are.
+    pub sounds: Vec<Sound> = []
+    /// The numbers that a mod knows the rows by which come after those of `STATES` and `KINDS`.
+    pub added_states: Vec<u32> = []
+    pub added_kinds: Vec<u32> = []
+    /// What a player gets from an object in each state, as the editor number of the original item, or 0. In v1.9 the
+    /// sprite decides that, not the kind.
+    pub items: Vec<i32> = []
+    pub amounts: Amounts = Amounts {}
+    /// Texts by their names, such as `GOTARMOR`.
+    pub texts: Vec<(str, str)> = []
+    /// The kinds whose pickup shows a text of its own, by their rows, and the names of these texts.
+    pub pickups: Vec<(u64, str)> = []
+    /// Typed codes: the original one and what takes its place.
+    pub codes: Vec<(str, str)> = []
+    pub pars: Vec<Par> = []
+    /// What a mod asks for that does not work, in words for the player.
+    pub notes: Vec<str> = []
+    /// What the mod says about its levels, and its entries of the menu for episodes, which can take the place of the usual ones.
+    pub levels: Vec<LevelInfo> = []
+    pub episodes: Vec<Episode> = []
+    pub own_episodes: bool = false
+    /// Tells these rules from others, for saves and demos. 0 without a mod that changes play.
+    pub mark: u64 = 0
+}
+
+/// What the weapons use, by the rows of `WEAPONS`.
+priv const AMMO: [Option<Ammo>; 9] = [
+    .None, .Some(.Bullets), .Some(.Shells), .Some(.Bullets), .Some(.Rockets), .Some(.Cells), .Some(.Cells), .None
+    .Some(.Shells)
+]
+
+@inline
+pub fn Tables.state(t: Tables, id: StateId) -> State { if t.states.is_empty() { STATES[id.index()] } else { t.states[id.index()] } }
+
+/// How many states there are.
+pub fn Tables.state_count(t: Tables) -> u64 { if t.states.is_empty() { STATES.len() } else { t.states.len() } }
+
+@inline
+pub fn Tables.kind(t: Tables, kind: Kind) -> KindInfo { if t.kinds.is_empty() { KINDS[kind.index()] } else { t.kinds[kind.index()] } }
+
+@inline
+pub fn Tables.weapon(t: Tables, weapon: Weapon) -> WeaponInfo {
+    let row = weapon.index()
+    if t.weapons.is_empty() { WeaponInfo { states: WEAPONS[row], ammo: AMMO[row] } } else { t.weapons[row] }
+}
+
+/// How much ammunition a weapon needs for a shot, if it needs any.
+pub fn Tables.shot_ammo(t: Tables, weapon: Weapon) -> i32 {
+    if !t.weapon_more.is_empty() && t.weapon_more[weapon.index()].shot >= 0 { return t.weapon_more[weapon.index()].shot }
+    match weapon {
+        .Bfg => t.amounts.bfg_cells
+        .Supershotgun => 2
+        _ => 1
+    }
+}
+
+/// The kind that a map means by a number. If a mod gives a number to two of them, the first one in the original's
+/// order counts.
+pub fn Tables.kind_of(t: Tables, number: i32) -> Option<Kind> {
+    if t.kinds.is_empty() {
+        let row = KINDS.find_index({ info => info.number == .Some(number) }) ?? return .None
+        return .Some(Numbered.of(row))
+    }
+    for kind in THINGS { if t.kinds[kind.index()].number == .Some(number) { return .Some(kind) } }
+    for row in KINDS.len()..t.kinds.len() { if t.kinds[row].number == .Some(number) { return .Some(Numbered.of(row)) } }
+    .None
+}
+
+/// The text of a mod with one of these names, if it has any.
+pub fn Tables.text(t: Tables, names: [str]) -> Option<str> {
+    for name in names { for (known, text) in t.texts { if known == name { return .Some(text.clone()) } } }
+    .None
+}
+
+/// The name of the text that a mod gives the pickup of a kind.
+pub fn Tables.pickup_name(t: Tables, row: u64) -> Option<str> {
+    // The last patch counts.
+    let found: Option<str> = .None
+    for (known, name) in t.pickups { if known == row { found = .Some(name.clone()) } }
+    found
+}
+
+/// The state that lies so many places after another one in the original's list.
+priv fn state_after(t: Tables, id: StateId, places: i64) -> Option<StateId> {
+    if places == 0 { return .Some(id) }
+    let at = place_among(t, id) + places
+    if at < 0 { return .None }
+    if at < FRAMES.len().to_i64() { return .Some(FRAMES[at.to_u64()]) }
+    let .Some(added) = t.added_states.find_index({ number => number.to_i64() == at + 1 }) else { return .None }
+    .Some(Numbered.of(STATES.len() + added))
+}
+
+/// The place of a state in the original's list, which goes on with those of a mod.
+priv fn place_among(t: Tables, id: StateId) -> i64 {
+    if id is .Added { row } { t.added_states[row.to_u64() - STATES.len()].to_i64() - 1 } else { place_of(id) }
+}
+
+/// The place of a state in `FRAMES`.
+pub fn place_of(id: StateId) -> i64 { (FRAMES.find_index({ frame => frame == id }) ?? 0).to_i64() }
+
+/// The number that `Tables.mark` has for these rules.
+pub fn Tables.rules_mark(t: Tables) -> u64 {
+    let out: buf<u8> = std.buf.new()
+    Kept.pack(t.states, mut out)
+    Kept.pack(t.kinds, mut out)
+    Kept.pack(t.weapons, mut out)
+    Kept.pack(t.items, mut out)
+    Kept.pack(t.amounts, mut out)
+    // Only those that a mod uses count, so that the older mods keep their number.
+    if !t.state_more.is_empty() { Kept.pack(t.state_more, mut out) }
+    if !t.more.is_empty() { Kept.pack(t.more, mut out) }
+    if !t.weapon_more.is_empty() { Kept.pack(t.weapon_more, mut out) }
+    if !t.sounds.is_empty() { Kept.pack(t.sounds, mut out) }
+    // 0 means that there is no mod.
+    std.num.max(std.hash.fnv1a(out.view_of()), 1)
+}

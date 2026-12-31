@@ -1,0 +1,86 @@
+namespace boom
+
+// The sound of slow motion, like a tape that somebody holds back: as much longer and lower as the game is slower, music
+// included. Each tic is mixed as always, once, and only what the speaker gets is stretched.
+
+priv const PAIRS: u64 = sound.PAIRS_PER_TIC
+
+priv struct Drag {
+    /// Mixed pairs that are still to be heard, and how far the first of them is over.
+    priv rest: Vec<i16> = []
+    priv part: f64 = 0.0
+    /// The speed at the end of what was heard last.
+    priv pace: f64 = 1.0
+}
+
+/// Makes the sound for the speaker from that of the tics that just ran. At full speed it is the same.
+priv fn drag_sound(mut d: Drag, mut a: App, mut clock: Flow, move made: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> {
+    if !is_slow(clock) {
+        if d.pace != 1.0 && !made.is_empty() { made[0] = d.let_go(made[0]) }
+        return made
+    }
+    for pairs in made { d.add(pairs) }
+    let out: Vec<std.bytes.Bytes> = []
+    for _ in 0..missing_sound(mut clock, 0) {
+        let pace = speed_part(clock)
+        // The next tic can be a little late. Then what sounds goes on.
+        while d.lacks(pace) {
+            let sums = Vec.filled(2 * sound.BLOCK, 0i32)
+            d.add(a.mixer.mix(mut sums))
+        }
+        out.push(d.play(pace))
+    }
+    out
+}
+
+priv fn Drag.add(mut d: Drag, pairs: std.bytes.Bytes) {
+    for i in 0..pairs.len() / 2 { d.rest.push(std.bytes.load_i16_le(pairs, 2 * i)) }
+}
+
+/// Whether there is too little for a tic of the clock, in which the speed changes to this one.
+priv fn Drag.lacks(d: Drag, pace: f64) -> bool {
+    (d.rest.len() / 2).to_f64() < d.part + PAIRS.to_f64() * (d.pace + pace) / 2.0 + 2.0
+}
+
+/// The sound for a tic of the clock.
+priv fn Drag.play(mut d: Drag, pace: f64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4 * PAIRS)
+    let change = (pace - d.pace) / PAIRS.to_f64()
+    for i in 0..PAIRS {
+        let (left, right) = heard_at(d.rest, d.part, 1.0)
+        out.push_u16_le(left.to_i32().to_u16())
+        out.push_u16_le(right.to_i32().to_u16())
+        d.part += d.pace + change * (i.to_f64() + 0.5)
+    }
+    d.pace = pace
+    let over = std.num.min(d.part.to_u64(), d.rest.len() / 2)
+    d.rest = d.rest[2 * over..].to_vec()
+    d.part -= over.to_f64()
+    out
+}
+
+/// The first tic at full speed again, and before it what is left of the slow ones.
+priv fn Drag.let_go(mut d: Drag, pairs: std.bytes.Bytes) -> std.bytes.Bytes {
+    d.add(pairs)
+    let out = d.play(1.0)
+    // Less than half a pair is lost here, which nobody hears.
+    for value in d.rest[2 * std.num.min((d.part + 0.5).to_u64(), d.rest.len() / 2)..] { out.push_u16_le(value.to_u16()) }
+    d.rest.clear()
+    d.part = 0.0
+    out
+}
+
+/// What a tape sounds like at a place between its pairs, when so many on each side pass by.
+priv fn heard_at(source: [i16], middle: f64, reach: f64) -> (f64, f64) {
+    let left = 0.0
+    let right = 0.0
+    let sum = 0.0
+    let last = std.num.min(std.f64.floor(middle + reach).to_u64(), source.len() / 2 - 1)
+    for k in std.num.max(std.f64.ceil(middle - reach), 0.0).to_u64()..=last {
+        let weight = 1.0 - (k.to_f64() - middle).abs() / reach
+        left += source[2 * k].to_f64() * weight
+        right += source[2 * k + 1].to_f64() * weight
+        sum += weight
+    }
+    (left / sum, right / sum)
+}

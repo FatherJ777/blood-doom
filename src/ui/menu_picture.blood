@@ -1,0 +1,353 @@
+namespace ui
+
+/// The settings that the menus show, and that others keep.
+@derive(Copy)
+pub struct Shown {
+    /// Of the 3D view, 3 to 11 or less.
+    pub size: i32
+    pub low_detail: bool
+    /// Whether messages are on.
+    pub messages: bool
+    /// The volumes, 0 to 15.
+    pub effects: i32
+    pub music: i32
+    /// The brightness, 0 to 4.
+    pub gamma: i32
+}
+
+/// Draws the open menu or prompt over a finished picture.
+pub fn draw_menu(
+    mut screen: Vec<u8>, w: wad.Wad, l: Letters, m: Menu, doom2: bool, shown: Shown,
+) fails { Error } {
+    if !m.open { return }
+    if m.prompt is .Some(prompt) {
+        if m.live { draw_question(mut screen, w, l, if prompt is .Notice { m.notice_lines() } else { live_lines(prompt, m.names, m.pad()) })? } else { draw_prompt(mut screen, w, l, lines_of(prompt, m.names))? }
+        return
+    }
+    let (left, top) = m.place(doom2)
+    let height = m.rows_apart()
+    if m.title() is .Some(title) { draw_words(mut screen, w, l, title, .None, m.title_row())? }
+    match m.page {
+        .Levels => draw_levels(mut screen, w, l, m.levels[m.level_page], m.levels.len() > 1, m.item, doom2, left, top)?
+        .Main => draw_named(mut screen, w, "M_DOOM", 94, 2)?
+        .Episode if m.live => draw_heading_picture(mut screen, w, "M_EPISOD", TITLE_ROW)?
+        .Skill if m.live => draw_heading_picture(mut screen, w, "M_SKILL", TITLE_ROW)?
+        .Episode => draw_named(mut screen, w, "M_EPISOD", 54, 38)?
+        .Skill => {
+            draw_named(mut screen, w, "M_NEWG", 96, 14)?
+            draw_named(mut screen, w, "M_SKILL", 54, 38)?
+        }
+        .Options if !m.live => {
+            draw_named(mut screen, w, "M_OPTTTL", 108, top - 22)?
+            draw_named(mut screen, w, if shown.low_detail { "M_GDLOW" } else { "M_GDHIGH" }, 235, top + 2 * ROW)?
+            draw_named(mut screen, w, if shown.messages { "M_MSGON" } else { "M_MSGOFF" }, 180, top + ROW)?
+            draw_slider(mut screen, w, 60, top + 6 * ROW, 10, m.sensitivity)?
+            draw_slider(mut screen, w, 60, top + 4 * ROW, 9, shown.size.wrapping_sub(draw.SMALLEST_VIEW.to_i32()))?
+        }
+        .Sound => {
+            draw_named(mut screen, w, "M_SVOL", 60, 38)?
+            draw_slider(mut screen, w, 80, 80, 16, shown.effects)?
+            draw_slider(mut screen, w, 80, 112, 16, shown.music)?
+        }
+        .Load | .Save => {
+            if !m.live { draw_named(mut screen, w, if m.page == .Load { "M_LOADG" } else { "M_SAVEG" }, 72, 28)? }
+            draw_slots(mut screen, w, l, m, left, top)?
+            if m.live && m.page == .Load {
+                draw_slot(mut screen, w, l, if m.autosave is .Some(name) { "AUTOSAVE: $name" } else { "NO AUTOSAVE" }, left, top + ROW * m.names.len(), slot_tint(m, m.names.len(), m.autosave is .None))?
+            }
+        }
+        .Rules => draw_hint(mut screen, w, l, m, top + height * m.rows(doom2) + HINT_GAP)?
+        page if has_hints(page) => {
+            let act = m.items(doom2)[std.num.min(m.item, m.items(doom2).len() - 1)].act
+            let text = if act is .Play { index } { m.games[index].hint.clone() } else if act is .Mod { index } { m.mods[index].hint.clone() } else if act is .Replay { index } { m.replays[index].hint.clone() } else if act is .Ghost { index } { m.race.ghost_hint(index) } else if act == .Go(.Ghosts) { m.race.ghost_hint(m.race.chosen) } else if act == .ExportRun && m.naming is .Some(_) { m.name_hint() } else if act is .Rows { m.size_hint.clone() } else { hint(act) }
+            if m.pad() is .Some(playstation) { text = with_buttons(text, playstation) }
+            draw_tinted(mut screen, w, l, text, middle(text_width(l, w, text)?), top + height * m.rows(doom2) + HINT_GAP, .Grey)?
+            if page == .Mods { draw_tinted(mut screen, w, l, ADD_MODS, middle(text_width(l, w, ADD_MODS)?), top + height * m.rows(doom2) + HINT_GAP + 11, .Dim)? }
+            if page == .Games { draw_tinted(mut screen, w, l, ADD_YOUR_OWN, middle(text_width(l, w, ADD_YOUR_OWN)?), top + height * m.rows(doom2) + HINT_GAP + 11, .Dim)? }
+        }
+        .Help => draw_named(mut screen, w, "HELP2", 0, 0)?
+        .LastHelp => draw_named(mut screen, w, if doom2 { "HELP" } else { "HELP1" }, 0, 0)?
+        _ => {}
+    }
+    let items = m.items(doom2)
+    let first = m.first_shown(items.len())
+    let last = first + m.rows(doom2)
+    for i in first..last {
+        let item: view Item = items[i]
+        let y = top + height * (i - first)
+        if is_text(m.page) {
+            let here = i == m.item
+            draw_tinted(mut screen, w, l, item.label, left, y, if here { .Gold } else { .Red })?
+            let value = match item.act {
+                .Effects => "${shown.effects}"
+                .Music => "${shown.music}"
+                .Size => size_name(shown.size)
+                .Gamma => "${shown.gamma + 1}"
+                .Messages => if shown.messages { "On" } else { "Off" }
+                _ => item.value.clone()
+            }
+            let act = item.act
+            let changes = is_value(act) || is_slider(act) || act == .Messages
+            let tint: Tint = if here { .Gold } else { .Grey }
+            if act is .Mod { index } && m.mods[index].can {
+                draw_tick(mut screen, VALUES, y, m.mods[index].on, here)
+            } else if bar_of(act, m, shown) is .Some((part, whole)) {
+                draw_bar(mut screen, VALUES, y, part, whole, here)
+                draw_tinted(mut screen, w, l, value, VALUES + METER + 8, y, tint)?
+            } else {
+                draw_tinted(mut screen, w, l, if here && changes && value != "Always" && !(act is .Mod { .. }) { "< $value >" } else { value }, VALUES, y, tint)?
+            }
+        } else if item.label != "" && (item.picture == "" || w.find(std.bytes.of_str(item.picture)) is .None) {
+            draw_words(mut screen, w, l, item.label, .Some(left), y)?
+        }
+        // One that the WAD lacks can be chosen all the same.
+        if item.picture != "" && w.find(std.bytes.of_str(item.picture)) is .Some(lump) {
+            draw_lump(mut screen, w, lump, left, y)?
+        }
+    }
+    if last - first < items.len() { draw_position(mut screen, top, height * (last - first), first, last, items.len()) }
+    // It is new in tic 2, without a change.
+    let second = (std.num.max(m.tics, 2) - 2) / POINTER_TICS % 2 == 1
+    draw_named(mut screen, w, if second { "M_SKULL2" } else { "M_SKULL1" }, left - 32, top - 5 + height * (m.item - first))?
+}
+
+/// The colours of the letters of a page of text: red for names, grey for values and gold for the row of the pointer.
+/// Empty slots are dim.
+@derive(Copy, Eq)
+priv enum Tint { Red, Grey, Dim, Gold }
+
+/// Letters have the reds from 176 to 191, from bright to dark.
+priv fn tinted(tint: Tint, colour: u8) -> u8 {
+    if colour < 176 || colour > 191 { return colour }
+    match tint {
+        .Red => colour
+        .Grey => 80 + (colour - 176) * 2
+        .Dim => 96 + (colour - 176)
+        .Gold => 160 + (colour - 176) / 2
+    }
+}
+
+priv fn draw_tinted(mut screen: Vec<u8>, w: wad.Wad, l: Letters, text: str, x: u64, y: u64, tint: Tint) fails { Error } {
+    if text == "" { return }
+    let line: Vec<u8> = Vec.filled(draw.WIDTH * draw.HEIGHT, draw.CLEAR)
+    draw_text(l, mut line, w, text, x, 0)?
+    let y = if has_button(text) { y - std.num.min(y, BUTTON_LIFT) } else { y }
+    for at in 0..(draw.HEIGHT - std.num.min(y, draw.HEIGHT)) * draw.WIDTH {
+        if line[at] != draw.CLEAR { screen[y * draw.WIDTH + at] = tinted(tint, line[at]) }
+    }
+}
+
+/// How full the bar of a value is, for those that have one.
+priv fn bar_of(act: Act, m: Menu, shown: Shown) -> Option<(i32, i32)> {
+    match act {
+        .Effects => .Some((shown.effects, 15))
+        .Music => .Some((shown.music, 15))
+        .Gamma => .Some((shown.gamma, LARGEST_GAMMA))
+        .MouseSpeed => .Some((m.sensitivity, FASTEST_MOUSE))
+        .Extra(extra) if EXTRAS[extra.index()].names == "" => {
+            let (least, most) = limits(extra)
+            .Some((m.extra(extra) - least, most - least))
+        }
+        _ => .None
+    }
+}
+
+/// The columns of a bar.
+priv const METER: u64 = 60
+
+priv fn draw_bar(mut screen: Vec<u8>, x: u64, y: u64, part: i32, whole: i32, here: bool) {
+    let full = std.num.clamp(part, 0, whole).to_u64() * METER / std.num.max(whole, 1).to_u64()
+    for row in 1u64..6 {
+        for column in 0..METER { screen[(y + row) * draw.WIDTH + x + column] = if column >= full { 107 } else if here { 162 } else { 88 } }
+    }
+}
+
+/// The mark in a box with a tick.
+priv const TICK: [(u64, u64); 6] = [(2, 3), (3, 4), (4, 3), (5, 2), (6, 1), (7, 0)]
+
+/// Draws a box, with a tick in it if something is on.
+priv fn draw_tick(mut screen: Vec<u8>, x: u64, y: u64, on: bool, here: bool) {
+    let edge: u8 = if here { 162 } else { 88 }
+    for i in 0u64..8 {
+        for (column, row) in [(i, 0u64), (i, 7), (0, i), (7, i)] { screen[(y + row) * draw.WIDTH + x + column] = edge }
+    }
+    if !on { return }
+    // Green stands out from the red and grey of the page, and the shape tells it without the colour.
+    for (column, row) in TICK {
+        for thick in 0u64..2 { screen[(y + row + thick) * draw.WIDTH + x + column] = 112 }
+    }
+}
+
+/// Whether a page has a line about the row of the pointer.
+priv fn has_hints(page: Page) -> bool { page is .Display | .Video | .Hud | .Gameplay | .Access | .Controls | .Audio | .Games | .Replays | .Horde | .HordeStart | .Race | .Ghosts | .Mods }
+
+priv fn draw_heading_picture(mut screen: Vec<u8>, w: wad.Wad, name: str, y: u64) fails { Error } {
+    draw_named(mut screen, w, name, middle(size_of(w, find(w, name)?)?.width), y)?
+}
+
+/// The first row of pixels of a prompt in a window.
+priv fn question_top(lines: Vec<str>) -> u64 { 100 - std.num.min(lines.len() * 6, 100) }
+
+/// Draws a prompt with room between its lines, and its keys in grey.
+priv fn draw_question(mut screen: Vec<u8>, w: wad.Wad, l: Letters, lines: Vec<str>) fails { Error } {
+    let y = question_top(lines)
+    for i in 0..lines.len() {
+        draw_tinted(mut screen, w, l, lines[i], middle(text_width(l, w, lines[i])?), y, if i + 1 == lines.len() { .Grey } else { .Red })?
+        y += 12
+    }
+}
+
+/// The size of the view in words: the last one hides the status bar.
+priv fn size_name(size: i32) -> str {
+    let largest = draw.LARGEST_VIEW.to_i32()
+    if size >= largest { "Full screen" } else if size == largest - 1 { "Status bar" } else { "Framed ${size - draw.SMALLEST_VIEW.to_i32() + 1}" }
+}
+
+/// Shows beside a long page which of its rows are there.
+priv fn draw_position(mut screen: Vec<u8>, top: u64, height: u64, first: u64, last: u64, count: u64) {
+    for row in 0..height - 4 {
+        let here = row * count >= first * (height - 4) && row * count < last * (height - 4)
+        for x in POSITION..POSITION + 3 { screen[(top + row) * draw.WIDTH + x] = if here { POSITION_HERE } else { POSITION_REST } }
+    }
+}
+
+/// The title of a page that a window lays out in its own way.
+priv fn Menu.title(m: Menu) -> Option<str> {
+    if !m.live { return .None }
+    match m.page {
+        .Options => .Some("Options")
+        .Load => .Some("Load Game")
+        .Save => .Some("Save Game")
+        page if is_text(page) => .Some(page_title(page))
+        _ => .None
+    }
+}
+
+/// Whether the page of text has so many rows that they begin further up.
+priv fn Menu.is_long(m: Menu) -> bool { is_text(m.page) && m.text_items().len() > 10 }
+
+priv fn Menu.title_row(m: Menu) -> u64 { if m.is_long() { 6 } else { TITLE_ROW } }
+
+priv const TITLE_ROW: u64 = 18
+
+/// How many rows show at the same time. Large text leaves no room for a long page.
+pub fn Menu.rows(m: Menu, doom2: bool) -> u64 {
+    let count = m.items(doom2).len()
+    if is_text(m.page) { std.num.min(count, m.most_rows()) } else { count }
+}
+
+/// The most rows of a page of text.
+priv fn Menu.most_rows(m: Menu) -> u64 { if m.has(.TextSize) { if m.page is .Games | .Replays | .Ghosts | .Mods { LARGE_ROWS - 1 } else { LARGE_ROWS } } else if m.page is .Games | .Replays | .Ghosts | .Mods { GAME_ROWS } else { 100 } }
+
+/// The first of them, so that the pointer is among them.
+pub fn Menu.first_shown(m: Menu, count: u64) -> u64 {
+    let most = m.most_rows()
+    if !is_text(m.page) || count <= most { return 0 }
+    std.num.clamp(m.scroll, m.item - std.num.min(m.item, most - 1), std.num.min(m.item, count - most))
+}
+
+/// The rows of pixels that the open page takes: the first one, and that after the last. None for a prompt.
+pub fn Menu.extent(m: Menu, doom2: bool) -> Option<(u64, u64)> {
+    if m.prompt is .Some(_) { return .None }
+    let (_, first) = m.place(doom2)
+    let bottom = first + m.rows_apart() * m.rows(doom2)
+    match m.page {
+        .Levels => .Some((PANEL_TOP.to_u64(), PANEL_BOTTOM.to_u64() + 1))
+        .Main => .Some((2, bottom))
+        .Rules => .Some((m.title_row(), bottom + HINT_GAP + 18))
+        .Games | .Mods => .Some((m.title_row(), bottom + HINT_GAP + 19))
+        page if has_hints(page) => .Some((m.title_row(), bottom + HINT_GAP + 8))
+        _ => .Some((m.title_row(), bottom))
+    }
+}
+
+/// The rows of pixels between two items.
+pub fn Menu.rows_apart(m: Menu) -> u64 {
+    // A seventh row in the main menu still ends above the lower edge.
+    if m.live && m.page == .Main && m.items(false).len() > 8 { return 14 }
+    if m.live && m.page == .Main && m.items(false).len() > 7 { return 15 }
+    if m.live && m.page == .Main && m.items(false).len() > 6 { return 17 }
+    if m.live && m.page == .Episode && m.items(false).len() > 7 { return 15 }
+    if m.live && (m.page is .Main | .Options | .Episode | .Skill) { 20 } else { row_height(m.page) }
+}
+
+/// The column of the middle of the sample of the crosshair, and the first row of its line. None if the page has none, or the crosshair is off.
+pub fn Menu.sample_place(m: Menu, doom2: bool) -> Option<(u64, u64)> {
+    if !m.open || !m.live || m.prompt is .Some(_) || m.page != .Hud || !m.has(.Crosshair) { return .None }
+    let items = m.items(doom2)
+    let first = m.first_shown(items.len())
+    let (_, top) = m.place(doom2)
+    for i in first..first + m.rows(doom2) {
+        if items[i].act == .Extra(.Crosshair) { return .Some((SAMPLE, top + m.rows_apart() * (i - first))) }
+    }
+    .None
+}
+
+/// The rows of pixels between two items.
+priv const ROW: u64 = 16
+/// Where the values of a page of text begin.
+priv const VALUES: u64 = 200
+/// The column of the sample of the crosshair, to the right of its longest value.
+priv const SAMPLE: u64 = 275
+/// The most rows of a page of large text, which has room for so many.
+priv const LARGE_ROWS: u64 = 8
+priv const HINT_GAP: u64 = 12
+/// The column that tells which rows show, and its colours.
+priv const POSITION: u64 = 304
+priv const POSITION_HERE: u8 = 176
+priv const POSITION_REST: u8 = 188
+
+/// Where the first item of the open menu is.
+pub fn Menu.place(m: Menu, doom2: bool) -> (u64, u64) {
+    if is_text(m.page) { return (50, m.title_row() + 28) }
+    match m.page {
+        .Main => (97, if m.live { if m.items(doom2).len() > 8 { 67 } else { 70 } } else if doom2 { 72 } else { 64 })
+        .Episode | .Skill => (48, if m.live { TITLE_ROW + 34 } else { 63 })
+        .Options => if m.live { (88, m.title_row() + 34) } else { (60, 37) }
+        .Sound => (80, 64)
+        .Levels => (44, 34)
+        .Load | .Save => (80, if m.live { 46 } else { 54 })
+        .Help => (280, 185)
+        .LastHelp => (330, if doom2 { 165 } else { 175 })
+        _ => (0, 0)
+    }
+}
+
+priv fn draw_named(mut screen: Vec<u8>, w: wad.Wad, name: str, x: u64, y: u64) fails { Error } {
+    if is_left_out(w, name) { return }
+    draw_lump(mut screen, w, find(w, name)?, x, y)?
+}
+
+priv fn draw_slider(mut screen: Vec<u8>, w: wad.Wad, x: u64, y: u64, steps: u64, value: i32) fails { Error } {
+    draw_named(mut screen, w, "M_THERML", x, y)?
+    for step in 1..=steps { draw_named(mut screen, w, "M_THERMM", x + step * 8, y)? }
+    draw_named(mut screen, w, "M_THERMR", x + 8 + steps * 8, y)?
+    // The settings can put the knob beyond the ends. v1.9 stops too, if it leaves the screen.
+    let knob = value.wrapping_mul(8).wrapping_add(x.to_i32() + 8)
+    let lump = find(w, "M_THERMO")?
+    if knob < 0 { fail .BadPicture(lump) }
+    draw_lump(mut screen, w, lump, knob.to_u64(), y)?
+}
+
+/// Draws the rows with the names of the saves.
+priv fn draw_slots(mut screen: Vec<u8>, w: wad.Wad, l: Letters, m: Menu, x: u64, top: u64) fails { Error } {
+    for slot in 0..m.names.len() {
+        let y = top + slot * ROW
+        let typed = m.typing.is_some() && slot == m.item
+        let empty = m.live && !typed && !m.saved[slot] && m.names[slot] == FREE
+        let name = if typed { "${m.names[slot]}_" } else if empty { "EMPTY" } else { m.names[slot].clone() }
+        draw_slot(mut screen, w, l, name, x, y, slot_tint(m, slot, empty))?
+    }
+}
+
+/// Without a window the names are red, as in v1.9.
+priv fn slot_tint(m: Menu, slot: u64, empty: bool) -> Tint {
+    if !m.live { .Red } else if slot == m.item { .Gold } else if empty { .Dim } else { .Grey }
+}
+
+priv fn draw_slot(mut screen: Vec<u8>, w: wad.Wad, l: Letters, name: str, x: u64, y: u64, tint: Tint) fails { Error } {
+    draw_named(mut screen, w, "M_LSLEFT", x - 8, y + 7)?
+    for part in 0u64..24 { draw_named(mut screen, w, "M_LSCNTR", x + part * 8, y + 7)? }
+    draw_named(mut screen, w, "M_LSRGHT", x + 192, y + 7)?
+    draw_tinted(mut screen, w, l, name, x, y, tint)?
+}

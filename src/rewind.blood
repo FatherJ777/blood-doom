@@ -1,0 +1,413 @@
+namespace boom
+
+// Holding a key, or a button of the controller, runs the level backwards. Letting go stops at that moment, and then the
+// player goes on from there, goes further back or forward again, or returns to where it began as if nothing had happened. While somebody
+// plays, `play.Moments` keeps the last minutes. A level or a game that was rewound says so everywhere, and counts for no
+// best result. That and what is on record only changes once somebody goes on from an earlier moment. Demos and replays never rewind, and nothing here changes how a tic runs.
+
+/// A moment is kept every so many tics.
+priv const MOMENT_TICS: i32 = 4
+/// Two minutes at most, and less when thousands of monsters need more memory than this. A page in a browser has less.
+priv const MOST_MOMENTS: u64 = 120 * RATE / 4
+priv const MOST_MEMORY: u64 = if IN_PAGE { 64 << 20 } else { 256 << 20 }
+/// The key has to be held this many tics, so that a slip changes nothing.
+priv const HOLD_TICS: u64 = 4
+/// After so many tics it goes back faster: first twice as fast as the game, then four and eight times.
+priv const FASTER: u64 = 35
+priv const FASTEST_AFTER: u64 = 105
+/// So long after a death nothing new is kept, or waiting there would push out what came before it.
+priv const DEATH_TICS: u64 = 3 * RATE
+
+/// Returning takes about so many tics at most, however far it is.
+priv const RETURN_TICS: u64 = 25
+
+/// What a person does with the moment that shows.
+@derive(Copy, Eq)
+priv enum Answer { Resume, Cancel }
+
+priv struct Rewind {
+    /// Whether this run can rewind at all: not while a demo or a script is recorded.
+    priv allowed: bool = false
+    priv moments: play.Moments = play.Moments.new()
+    /// What the program itself remembers of each of them.
+    priv beside: std.VecDeque<Beside> = std.VecDeque.new()
+    /// The same for those that `play.Moments.forward` returns to, the next one last.
+    priv beside_ahead: Vec<Beside> = []
+    /// Whether the key is held, and the button. And whether the controller was used last, for the words.
+    priv key: bool = false
+    priv button: bool = false
+    /// The same for those that go forward again. They only count while the game is away from where it was.
+    priv ahead_key: bool = false
+    priv ahead_button: bool = false
+    priv by_pad: bool = false
+    /// Since how many tics, and whether the game is away from where it was: it runs backwards, stands still or returns.
+    priv held: u64 = 0
+    /// Since how many tics it goes forward.
+    priv ahead: u64 = 0
+    priv on: bool = false
+    priv answer: Option<Answer> = .None
+    /// While it returns, by how many moments in each tic. Otherwise 0.
+    priv returns: u64 = 0
+    /// The time where it began.
+    priv from: i32 = 0
+    /// Whether the music waits for it.
+    priv silent: bool = false
+    /// The way to the moment that shows takes so many tics, of which this many are over.
+    priv span: u64 = 1
+    priv passed: u64 = 0
+    /// Tics since the player died.
+    priv dead: u64 = 0
+    /// How often the player has gone back in this level, and since the game started. A save keeps whether it was at all.
+    priv level: u64 = 0
+    priv game: u64 = 0
+}
+
+priv struct Beside {
+    /// Without the names of the pictures.
+    priv run: Run
+    priv seen: Vec<bool>
+    /// Where the replay of this run was.
+    priv recorded: bool
+    priv tics: u64
+    priv bytes: u64
+    priv last: play.Command
+    priv after: u64
+}
+
+/// Whether nothing was rewound, in this level or since the game started. Only then a time or a result counts.
+priv fn is_clean_level(a: App) -> bool { a.rewind.level == 0 }
+priv fn is_clean_game(a: App) -> bool { a.rewind.game == 0 }
+
+/// Forgets everything of the level, as another one starts.
+priv fn forget_moments(mut r: Rewind) {
+    r.moments = play.Moments.new()
+    r.beside.clear()
+    r.beside_ahead.clear()
+    r.on = false
+    r.returns = 0
+    r.answer = .None
+    r.level = 0
+    r.dead = 0
+    r.held = 0
+    stop_ahead(mut r)
+}
+
+priv fn stop_ahead(mut r: Rewind) {
+    r.ahead_key = false
+    r.ahead_button = false
+    r.ahead = 0
+}
+
+/// Whether somebody plays in a level that can go back.
+priv fn has_past(a: App, g: play.Game) -> bool {
+    a.rewind.allowed && !a.run.compares && a.menu.has(.Rewind) && a.rewind.moments.len() > 0 && !a.title.on && shows_level(a) && !g.paused && g.level.exit is .None
+}
+
+/// Keeps the moment after a tic that has run, if it is time for one.
+priv fn keep_moment(mut a: App, s: Screen, mut g: play.Game) needs { std.tasks.Tasks } {
+    // A comparison has two games, and nobody can die there.
+    if !a.rewind.allowed || a.run.compares || a.title.on || !shows_level(a) || g.paused { return }
+    if !a.menu.has(.Rewind) {
+        if a.rewind.moments.len() > 0 {
+            a.rewind.moments = play.Moments.new()
+            a.rewind.beside.clear()
+        }
+        return
+    }
+    let newest = a.rewind.moments.newest()
+    if newest == .Some(g.level.time) { return }
+    a.rewind.dead = if g.players[g.viewpoint].state is .Alive { 0 } else { a.rewind.dead + 1 }
+    if a.rewind.dead > DEATH_TICS || newest is .Some(_) && g.level.time % MOMENT_TICS != 0 { return }
+    add_moment(mut a, s, mut g)
+}
+
+priv fn add_moment(mut a: App, s: Screen, mut g: play.Game) needs { std.tasks.Tasks } {
+    let gone = a.rewind.moments.keep(mut g, MOST_MOMENTS, MOST_MEMORY)
+    for _ in 0..gone { let _ = a.rewind.beside.pop_front() }
+    let pictures = std.mem.take(mut a.run.pictures)
+    let run = a.run.clone()
+    a.run.pictures = move pictures
+    a.rewind.beside.push_back(Beside {
+        run: move run, seen: s.renderer.seen.clone(), recorded: a.replay.on, tics: a.replay.tics, bytes: a.replay.bytes.len()
+        last: a.replay.last, after: a.replay.after
+    })
+}
+
+/// Whether this tic belongs to the rewind and not to the game. Counts how long the keys are held. With both, it goes back.
+priv fn wants_back(mut a: App, g: play.Game) -> bool {
+    let holds = (a.rewind.key || a.rewind.button) && !a.menu.open && has_past(a, g)
+    a.rewind.held = if holds { a.rewind.held + 1 } else { 0 }
+    a.rewind.ahead = if a.rewind.on && !holds && (a.rewind.ahead_key || a.rewind.ahead_button) { a.rewind.ahead + 1 } else { 0 }
+    a.rewind.on || a.rewind.held > HOLD_TICS
+}
+
+/// Runs a tic of the clock in place of a tic of the game: back, standing still, or on the way to where it began.
+/// Returns what the sounds did, which is only that they stop: it is silent until the game goes on. That is once
+/// `Rewind.on` is off again.
+priv fn rewind_tic(mut a: App, mut s: Screen, mut g: play.Game, mut m: Smooth) -> Vec<sound.Change> needs { std.tasks.Tasks } {
+    a.sounds.changes.clear()
+    a.selector.wanted = .None
+    if !a.rewind.on {
+        a.rewind.on = true
+        a.rewind.answer = .None
+        a.rewind.from = g.level.time
+        // The way back leads exactly here.
+        if a.rewind.moments.newest() != .Some(g.level.time) { add_moment(mut a, s, mut g) }
+        a.rewind.silent = true
+        a.sounds.silence()
+        a.sounds.pause_track(true)
+        a.selector.open = false
+        go_back(mut a, mut s, mut g, mut m, 1)
+    } else {
+        a.rewind.passed += 1
+        let arrived = a.rewind.passed >= a.rewind.span
+        let answer = std.mem.take(mut a.rewind.answer)
+        if a.rewind.returns > 0 {
+            if arrived && !go_forward(mut a, mut s, mut g, mut m, a.rewind.returns) { a.rewind.on = false }
+        } else if answer == .Some(.Cancel) {
+            a.rewind.returns = 1 + a.rewind.moments.left_ahead() / RETURN_TICS
+            if !go_forward(mut a, mut s, mut g, mut m, a.rewind.returns) { a.rewind.on = false }
+        } else if answer == .Some(.Resume) {
+            settle(mut a, g)
+        } else if arrived && a.rewind.held > 0 {
+            let (span, steps) = pace(a.rewind.held)
+            a.rewind.span = span
+            go_back(mut a, mut s, mut g, mut m, steps)
+        } else if arrived && a.rewind.ahead > 0 {
+            // It stops where it began, and waits there too.
+            let (span, steps) = pace(a.rewind.ahead)
+            let _ = go_forward(mut a, mut s, mut g, mut m, steps)
+            a.rewind.span = span
+        }
+    }
+    s.line.update(g.tables)
+    a.map.update(g)
+    std.mem.take(mut a.sounds.changes)
+}
+
+/// How many tics the next step takes, and how many moments it is long, after holding a key for so many tics. It starts
+/// slowly each time, to find the right moment.
+priv fn pace(held: u64) -> (u64, u64) {
+    (if held < HOLD_TICS + FASTER { 2 } else { 1 }, if held < HOLD_TICS + FASTEST_AFTER { 1 } else { 2 })
+}
+
+/// Goes on from the moment that shows. Only this makes it a rewound run and changes what is on record.
+priv fn settle(mut a: App, g: play.Game) {
+    a.rewind.on = false
+    a.rewind.returns = 0
+    // The keys start anew, or one that is still held would go back again.
+    a.rewind.key = false
+    a.rewind.button = false
+    a.rewind.held = 0
+    stop_ahead(mut a.rewind)
+    if a.rewind.moments.left_ahead() == 0 { return }
+    a.rewind.level += 1
+    a.rewind.game += 1
+    // What was a clean run until its end keeps its file. This one gets another.
+    if a.rewind.beside_ahead[0].run.over && a.run.rewinds == 0 { a.replay.path = "" }
+    a.rewind.moments.settle()
+    a.rewind.beside_ahead.clear()
+    a.run.rewinds = a.rewind.level
+    if a.rewind.beside.back() is .Some(b) {
+        a.replay.on = b.recorded
+        a.replay.tics = b.tics
+        a.replay.bytes.truncate(b.bytes)
+        a.replay.last = b.last
+        a.replay.after = b.after
+    }
+    a.replay.cheats.clear()
+    a.replay.rewinds = a.rewind.level
+    cut_race(mut a.race, g)
+}
+
+/// Returns at once to where it began, because something else comes, such as a menu or the end of the program.
+priv fn leave_rewind(mut a: App, mut s: Screen, mut g: play.Game, mut m: Smooth) {
+    if !a.rewind.on { return }
+    let _ = go_forward(mut a, mut s, mut g, mut m, a.rewind.moments.left_ahead())
+    m.before = Places {}
+    a.rewind.on = false
+}
+
+/// Puts an earlier moment in place. The pictures until the next one show the way there.
+priv fn go_back(mut a: App, mut s: Screen, mut g: play.Game, mut m: Smooth, steps: u64) {
+    let moved = false
+    for _ in 0..steps {
+        if !a.rewind.moments.back() { break }
+        moved = true
+        if a.rewind.beside.pop_back() is .Some(b) { a.rewind.beside_ahead.push(move b) }
+    }
+    if moved { show_moment(mut a, mut s, mut g, mut m) }
+}
+
+/// The same towards where it began. Returns whether there was any way left.
+priv fn go_forward(mut a: App, mut s: Screen, mut g: play.Game, mut m: Smooth, steps: u64) -> bool {
+    let moved = false
+    for _ in 0..steps {
+        if !a.rewind.moments.forward() { break }
+        moved = true
+        let next: Option<Beside> = try { .Some(a.rewind.beside_ahead.pop()?) } catch { _ => .None }
+        if next is .Some(b) { a.rewind.beside.push_back(b.clone()) }
+    }
+    a.rewind.span = 1
+    if moved { show_moment(mut a, mut s, mut g, mut m) }
+    moved
+}
+
+priv fn show_moment(mut a: App, mut s: Screen, mut g: play.Game, mut m: Smooth) {
+    m.before = places(g)
+    m.before.back = true
+    m.turned = 0
+    a.rewind.passed = 0
+    a.rewind.dead = 0
+    a.rewind.moments.put(mut g)
+    if a.rewind.beside.back() is .Some(b) {
+        let now = std.mem.replace(mut a.run, b.run.clone())
+        a.run.pictures = std.mem.take(mut now.pictures)
+        a.run.best = now.best
+        a.run.step = now.step
+        a.run.use_key = now.use_key.clone()
+        a.run.jump = 0
+        a.run.rewinds = now.rewinds
+        s.renderer.seen = b.seen.clone()
+    }
+    s.face.start(g.players[g.viewpoint])
+    s.bar.stale = true
+}
+
+/// Lets the game go on. The music does too.
+priv fn end_rewind(mut a: App, w: wad.Wad, g: play.Game) fails { Error } {
+    if !std.mem.take(mut a.rewind.silent) { return }
+    a.rewind.returns = 0
+    a.rewind.answer = .None
+    stop_ahead(mut a.rewind)
+    a.sounds.changes.clear()
+    if !g.paused { a.sounds.pause_track(false) }
+    follow_changes(mut a, w)?
+    a.sounds.changes.clear()
+}
+
+/// Takes the keys while the game is away from where it was. The menus and codes do not get them. Those that move the
+/// player are still followed, so that they count at once when the game goes on.
+priv fn answer_key(mut a: App, key: Key, repeated: bool) -> bool {
+    if !a.rewind.on { return false }
+    if repeated { return true }
+    if key == .Escape {
+        a.rewind.answer = .Some(.Cancel)
+    } else if key == .Enter || key == resume_key(a) {
+        a.rewind.answer = .Some(.Resume)
+    } else if a.controls.keys.any({ pair => pair.1 == key }) { press(mut a.controls, key) }
+    true
+}
+
+/// `E`, unless somebody has given the rewind that key.
+priv fn resume_key(a: App) -> Key {
+    if a.controls.keys.any({ pair => pair.0 == .KeyRewind && pair.1 == .Letter('e') }) { .Enter } else { .Letter('e') }
+}
+
+/// `T`, beside the `R` that goes back, or `R` for somebody who goes back with `T`.
+priv fn forward_key(a: App) -> Key {
+    if a.controls.keys.any({ pair => pair.0 == .KeyRewind && pair.1 == .Letter('t') }) { .Letter('r') } else { .Letter('t') }
+}
+
+/// Follows the key that goes forward again. It only counts while the game is away from where it was, and then it does
+/// nothing else, whatever it does in the game.
+priv fn scrub_key(mut a: App, key: Key, down: bool) -> bool {
+    if key != forward_key(a) { return false }
+    if !down { return std.mem.take(mut a.rewind.ahead_key) }
+    if !a.rewind.on || a.menu.open { return false }
+    a.rewind.ahead_key = true
+    true
+}
+
+/// The same for a button that goes down. Whether it is taken.
+priv fn answer_button(mut a: App, number: u8) -> bool {
+    if !a.rewind.on { return false }
+    match number {
+        PAD_A => a.rewind.answer = .Some(.Resume)
+        PAD_Y | PAD_START => a.rewind.answer = .Some(.Cancel)
+        PAD_X => a.rewind.ahead_button = true
+        _ => {}
+    }
+    true
+}
+
+/// Follows which device somebody uses. A stick or a mouse that only trembles does not count.
+priv fn follow_device(mut r: Rewind, event: sdl.Event) {
+    match event {
+        .Key { down: true, .. } | .Button { down: true, .. } => r.by_pad = false
+        .Motion { x, y, .. } if x.abs() + y.abs() > 3 => r.by_pad = false
+        .PadButton { down: true, .. } => r.by_pad = true
+        .PadRemoved => r.by_pad = false
+        _ => {}
+    }
+}
+
+/// How far the picture is on its way between two tics, which can be more of them while the game runs backwards.
+priv fn way_part(r: Rewind, part: i64) -> i64 {
+    if !r.on { return part }
+    std.num.min((r.passed.to_i64() * WHOLE + part) / r.span.to_i64(), WHOLE)
+}
+
+/// Follows the key, and tells whether it is this one. Not while somebody types a code with that letter, or if the key
+/// does something else too. Letting go always counts.
+priv fn rewind_key(mut a: App, key: Key, down: bool) -> bool {
+    if !a.controls.keys.any({ pair => pair.0 == .KeyRewind && pair.1 == key }) { return false }
+    if !down { return std.mem.take(mut a.rewind.key) }
+    if a.menu.open || a.title.on || !shows_level(a) || !a.menu.has(.Rewind) { return false }
+    if a.controls.keys.any({ pair => pair.0 != .KeyRewind && pair.1 == key }) || code_expects(a.cheats, character(key)) { return false }
+    a.rewind.key = true
+    true
+}
+
+/// What somebody can do after a death: start the level again, or go back if there is a past. Horde mode has its own words
+/// for the first, right above these.
+priv fn death_lines(a: App, g: play.Game) -> Vec<str> {
+    let lines: Vec<str> = []
+    let plays = a.rewind.allowed && !a.run.compares && !a.title.on && shows_level(a) && !g.paused && g.level.exit is .None
+    if !plays || !(g.players[g.viewpoint].state is .Dead) { return lines }
+    let (use, back) = if a.rewind.by_pad {
+        (ui.button(.South, a.menu.playstation), ui.button(.East, a.menu.playstation))
+    } else {
+        (std.text.ascii_upper_str(a.menu.bindings[USE_ROW].1), std.text.ascii_upper_str(a.menu.bindings[REWIND_ROW].1))
+    }
+    // Without a key there is nothing to tell.
+    if !a.menu.horde && use != "-" { lines.push("$use TO RESTART") }
+    if has_past(a, g) && back != "-" { lines.push("HOLD $back TO REWIND") }
+    lines
+}
+
+/// Tells how far back it goes and what to do there, or after a death what to do next.
+priv fn add_rewind(mut page: Vec<u8>, a: App, s: Screen, g: play.Game, w: wad.Wad) {
+    if a.menu.open { return }
+    let lines: Vec<(str, bool)> = []
+    let hold = if a.rewind.by_pad { ui.button(.East, a.menu.playstation) } else { std.text.ascii_upper_str(a.menu.bindings[REWIND_ROW].1) }
+    if a.rewind.on {
+        let ends = a.rewind.moments.len() < 2
+        let returned = a.rewind.moments.left_ahead() == 0
+        lines.push((if a.rewind.returns > 0 { "RETURNING" } else if returned { "NOW" } else { "${clock_text(a.rewind.from - g.level.time)} AGO" }, true))
+        if a.rewind.returns == 0 && a.rewind.held > 0 {
+            lines.push((if ends { "AS FAR BACK AS IT GOES" } else { "${clock_text(g.level.time - (a.rewind.moments.oldest() ?? 0))} LEFT" }, false))
+        } else if a.rewind.returns == 0 && a.rewind.ahead > 0 {
+            if returned { lines.push(("BACK WHERE YOU WERE", false)) }
+        } else if a.rewind.returns == 0 {
+            let (resume, cancel) = if !a.rewind.by_pad { (if resume_key(a) == .Enter { "ENTER" } else { "E" }, "ESC") } else { (ui.button(.South, a.menu.playstation), ui.button(.North, a.menu.playstation)) }
+            lines.push(("$resume: RESUME FROM HERE", false))
+            lines.push(("$cancel: CANCEL", false))
+            lines.push((if ends { "AS FAR BACK AS IT GOES" } else { "HOLD $hold: FURTHER BACK" }, false))
+            let ahead = if a.rewind.by_pad { ui.button(.West, a.menu.playstation) } else if forward_key(a) == .Letter('r') { "R" } else { "T" }
+            lines.push((if returned { "BACK WHERE YOU WERE" } else { "HOLD $ahead: FORWARD" }, false))
+        }
+    } else if a.intermission.on && !is_clean_level(a) {
+        lines.push(("REWOUND ${a.rewind.level} ${if a.rewind.level == 1 { "TIME" } else { "TIMES" }}", false))
+    } else { for line in death_lines(a, g) { lines.push((line.clone(), true)) } }
+    // Above the weapon while it goes back, and below the words of horde mode after a death.
+    let row: u64 = if a.intermission.on { 199 } else if a.rewind.on { 50 } else { 150 }
+    for i in 0..lines.len() {
+        // Letters that the WAD files lack are left out, as nothing else depends on this.
+        let _ = try {
+            // The pictures of buttons are higher than letters.
+            let height = s.letters.height(w)? + if a.rewind.by_pad { 4 } else { 1 }
+            s.letters.draw_stats(mut page, w, [lines[i].clone()], draw.PAGE_WIDTH / 2 - ui.text_width(s.letters, w, lines[i].0)? / 2, row + i * height)?
+        }
+    }
+}

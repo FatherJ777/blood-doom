@@ -1,0 +1,10 @@
+#!/bin/bash
+# Clang for Mac builds on Linux: lld links, and build.sh made the SDK. Only build.sh uses this.
+link=1; mac=; a=()
+for x in "$@"; do case $x in --target=*-apple-macosx*) mac=1;; -c|--version|-E|-S) link=;; esac; a+=("$x"); done
+[ $mac ] && a=(-isysroot "$BLOOD_MACOSX_SDK" -Wno-unused-command-line-argument "${a[@]}")
+[ $mac ] && [ $link ] && a=(-fuse-ld=lld "${a[@]}")
+/usr/bin/clang "${a[@]}" || exit
+# Blood then signs a program for Intel with a tool that only a Mac has, and throws it away without that. Keep it.
+[ $mac ] && [ $link ] && for ((i = 1; i < $#; i++)); do [ "${!i}" = -o ] && { i=$((i + 1)); cp "${!i}" "$LINKED"; }; done
+exit 0

@@ -1,0 +1,27 @@
+namespace boom
+
+test "a command for both games only turns, shoots and changes to weapons that do not turn the player" {
+    let c = play.Command { forward: 50, side: -40, turn: 1234, buttons: 1 | 2 | 4 | 3 << 3 }
+    stand(mut c)
+    assert c == play.Command { turn: 1234, buttons: 1 | 4 | 3 << 3 }
+    // The fist.
+    c.buttons = 1 | 4
+    stand(mut c)
+    assert c.buttons == 1
+    // A pause stays one.
+    c.buttons = 0x81
+    stand(mut c)
+    assert c.buttons == 0x81
+}
+
+test "a comparison follows only the row that asks for it, and leaves no replay" {
+    let a = App {}
+    a.menu.horde = true
+    a.menu.compares = true
+    start_replay(mut a, play.Game {})
+    assert a.run.compares && !a.replay.on
+    start_replay(mut a, play.Game {})
+    assert !a.run.compares && a.replay.on
+}
+
+test "times are minutes and seconds" { assert clock_text(35 * 65 + 34) == "1:05" }

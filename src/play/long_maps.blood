@@ -1,0 +1,188 @@
+namespace play
+
+// What newer map tools write, and v1.9 cannot read. Only a relaxed WAD gets here.
+
+/// Refuses maps that this engine cannot play at all.
+priv fn check_format(w: wad.Wad, start: u64) fails { Error } {
+    if w.lumps[start + 1].name == b"TEXTMAP\0" { fail .OtherFormat }
+    if start + 11 < w.lumps.len() && w.lumps[start + 11].name == b"BEHAVIOR" { fail .OtherFormat }
+}
+
+/// Whether the nodes are those of ZDBSP, whose numbers have 32 bits.
+priv fn has_long_nodes(data: [u8]) -> bool { data.len() >= 4 && (data[0..4] == b"XNOD" || data[0..4] == b"ZNOD") }
+
+/// The most bytes that packed nodes can take.
+priv const MOST_NODES: u64 = 0x8000000
+
+/// The nodes without the packing of zlib, whose head has two bytes.
+priv fn unpacked_nodes(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() < 7 { fail .PackedNodes }
+    zip.inflate_most(data[6..], MOST_NODES) catch { _ => fail .PackedNodes }
+}
+
+/// Whether the nodes, segs and subsectors are those of DeepBSP, whose numbers have 32 bits.
+priv fn has_deep_nodes(data: [u8]) -> bool { data.len() >= 8 && data[0..8] == b"xNd4\0\0\0\0" }
+
+/// Reads them. All else is as in the usual lumps.
+priv fn deep_nodes(mut l: Level, segs: [u8], subsectors: [u8], data: [u8]) fails { Error } {
+    for i in 0..segs.len() / 16 {
+        let at = i * 16
+        let from = std.bytes.load_u32_le(segs, at).to_u64()
+        let to = std.bytes.load_u32_le(segs, at + 4).to_u64()
+        let line = std.bytes.load_u16_le(segs, at + 10).to_u64()
+        if from >= l.vertices.len() || to >= l.vertices.len() || line >= l.lines.len() { fail .BadSeg(i) }
+        let seg = long_seg(l, from, to, line, std.bytes.load_u16_le(segs, at + 12) != 0) ?? fail .BadSeg(i)
+        seg.angle = std.bytes.load_u16_le(segs, at + 8).to_u32() << 16
+        seg.offset = fixed(segs, at + 14)
+        l.segs.push(seg)
+    }
+    let count = subsectors.len() / 6
+    for i in 0..count {
+        let size = std.bytes.load_u16_le(subsectors, i * 6).to_u64()
+        let first = std.bytes.load_u32_le(subsectors, i * 6 + 2).to_u64()
+        if size == 0 || first + size > l.segs.len() { fail .BadSubsector(i) }
+        l.subsectors.push(Subsector { first: first.to_u32(), count: size.to_u32(), sector: l.segs[first].front_sector })
+    }
+    wide_nodes(mut l, data, 8, (data.len() - 8) / 32, count)?
+}
+
+/// Reads nodes whose children have 32 bits.
+priv fn wide_nodes(mut l: Level, data: [u8], first: u64, nodes: u64, subsectors: u64) fails { Error } {
+    for i in 0..nodes {
+        let start = first + i * 32
+        l.nodes.push(Node {
+            x: fixed(data, start)
+            y: fixed(data, start + 2)
+            dx: fixed(data, start + 4)
+            dy: fixed(data, start + 6)
+            bounds: [bounds(data, start + 8), bounds(data, start + 16)]
+            children: [
+                long_child(data, start + 24, nodes, subsectors) ?? fail .BadNode(i)
+                long_child(data, start + 28, nodes, subsectors) ?? fail .BadNode(i)
+            ]
+        })
+    }
+    if l.subsectors.is_empty() { fail .NoNodes }
+}
+
+/// Reads them with all that goes with them: more corners, subsectors, segs and nodes. The numbers come as they are.
+@overflow(wrap)
+priv fn long_nodes(mut l: Level, data: [u8], start: u64) fails { Error } {
+    let at = start
+    let old = long(data, mut at)?
+    let new = long(data, mut at)?
+    if old != l.vertices.len() { fail .NoNodes }
+    for _ in 0..new {
+        let x = long(data, mut at)?.to_u32().to_i32()
+        let y = long(data, mut at)?.to_u32().to_i32()
+        l.vertices.push(Vertex { x, y })
+    }
+    let count = long(data, mut at)?
+    let sizes: Vec<u64> = []
+    for _ in 0..count { sizes.push(long(data, mut at)?) }
+    let segs = long(data, mut at)?
+    for i in 0..segs {
+        let from = long(data, mut at)?
+        let to = long(data, mut at)?
+        if at + 3 > data.len() || from >= l.vertices.len() || to >= l.vertices.len() { fail .BadSeg(i) }
+        let line = std.bytes.load_u16_le(data, at).to_u64()
+        let on_back = data[at + 2] != 0
+        at += 3
+        if line >= l.lines.len() { fail .BadSeg(i) }
+        l.segs.push(long_seg(l, from, to, line, on_back) ?? fail .BadSeg(i))
+    }
+    let first: u64 = 0
+    for i in 0..count {
+        if sizes[i] == 0 || first + sizes[i] > l.segs.len() { fail .BadSubsector(i) }
+        l.subsectors.push(Subsector { first: first.to_u32(), count: sizes[i].to_u32(), sector: l.segs[first].front_sector })
+        first += sizes[i]
+    }
+    let nodes = long(data, mut at)?
+    if at + nodes * 32 > data.len() { fail .NoNodes }
+    wide_nodes(mut l, data, at, nodes, count)?
+}
+
+priv fn long(data: [u8], mut at: u64) -> u64 fails { Error } {
+    if at + 4 > data.len() { fail .NoNodes }
+    at += 4
+    std.bytes.load_u32_le(data, at - 4).to_u64()
+}
+
+priv fn long_child(data: [u8], at: u64, nodes: u64, subsectors: u64) -> Option<Child> {
+    let value = std.bytes.load_u32_le(data, at)
+    let index = value & 0x7fffffff
+    if index.to_u64() >= (if index == value { nodes } else { subsectors }) { return .None }
+    .Some(if index == value { .Node(index) } else { .Subsector(index) })
+}
+
+/// A seg whose direction and place on its line come from its ends.
+@overflow(wrap)
+priv fn long_seg(l: Level, from: u64, to: u64, line_index: u64, on_back: bool) -> Option<Seg> {
+    let line: view Line = l.lines[line_index]
+    let side = if on_back { line.back? } else { line.front }
+    let a = l.vertices[from]
+    let b = l.vertices[to]
+    let start = l.vertices[(if on_back { line.to } else { line.from }).index.to_u64()]
+    let along = std.f64.hypot((a.x.to_i64() - start.x.to_i64()).to_f64(), (a.y.to_i64() - start.y.to_i64()).to_f64())
+    let turn = std.f64.atan2((b.y.to_i64() - a.y.to_i64()).to_f64(), (b.x.to_i64() - a.x.to_i64()).to_f64()) * 2147483648.0 / 3.141592653589793
+    .Some(Seg {
+        from: VertexId { index: from.to_u32() }
+        to: VertexId { index: to.to_u32() }
+        angle: (turn.to_i64() & 0xffffffff).to_u32()
+        offset: along.to_i64().to_i32()
+        side
+        line: LineId { index: line_index.to_u32() }
+        front_sector: l.sides[side.index.to_u64()].sector
+        back_sector: if line.flags & TWO_SIDED == 0 { .None } else if on_back { .Some(line.front_sector) } else { line.back_sector }
+    })
+}
+
+/// The block map of the file, or a new one if that is missing, broken or too large for its own numbers.
+priv fn any_blockmap(data: [u8], l: Level) -> Blockmap {
+    if data.len() >= 8 && data.len() <= 0x20000 {
+        if (try blockmap(data, l.lines.len(), true)) is .Ok(map) && map.blocks.len() > 0 { return map }
+    }
+    made_blockmap(l)
+}
+
+/// Which lines go through each block of 128 units.
+priv fn made_blockmap(l: Level) -> Blockmap {
+    let box = Bounds { top: std.i32.MIN, bottom: std.i32.MAX, left: std.i32.MAX, right: std.i32.MIN }
+    for line in l.lines {
+        box.top = std.num.max(box.top, line.bounds.top)
+        box.bottom = std.num.min(box.bottom, line.bounds.bottom)
+        box.left = std.num.min(box.left, line.bounds.left)
+        box.right = std.num.max(box.right, line.bounds.right)
+    }
+    if l.lines.is_empty() { return Blockmap {} }
+    let left = (box.left >> 16) - 8
+    let bottom = (box.bottom >> 16) - 8
+    let width = ((box.right >> 16) - left) / 128 + 1
+    let height = ((box.top >> 16) - bottom) / 128 + 1
+    let count = width.to_u64() * height.to_u64()
+    let blocks: Vec<Vec<LineId>> = Vec.with_capacity(count)
+    for _ in 0..count { blocks.push([]) }
+    for i in 0..l.lines.len() {
+        let line: view Line = l.lines[i]
+        let from = l.vertices[line.from.index.to_u64()]
+        let (x, y) = ((from.x >> 16).to_i64(), (from.y >> 16).to_i64())
+        let (dx, dy) = ((line.dx >> 16).to_i64(), (line.dy >> 16).to_i64())
+        for row in ((line.bounds.bottom >> 16) - bottom) / 128..=((line.bounds.top >> 16) - bottom) / 128 {
+            for column in ((line.bounds.left >> 16) - left) / 128..=((line.bounds.right >> 16) - left) / 128 {
+                let block_x = (left + column * 128).to_i64()
+                let block_y = (bottom + row * 128).to_i64()
+                // On which sides of the line the corners of the block are.
+                let before = false
+                let behind = false
+                for corner in [(block_x, block_y), (block_x + 128, block_y), (block_x, block_y + 128), (block_x + 128, block_y + 128)] {
+                    let side = dx * (corner.1 - y) - dy * (corner.0 - x)
+                    if side <= 0 { before = true }
+                    if side >= 0 { behind = true }
+                }
+                if before && behind { blocks[(row * width + column).to_u64()].push(LineId { index: i.to_u32() }) }
+            }
+        }
+    }
+    let mobjs: Vec<Option<MobjId>> = [.None for _ in 0..count]
+    Blockmap { x: left << 16, y: bottom << 16, width, height, blocks, mobjs }
+}

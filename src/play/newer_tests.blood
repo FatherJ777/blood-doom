@@ -1,0 +1,67 @@
+namespace play
+
+/// A game of a monster whose first frame has an action of a mod, with its numbers.
+priv fn new_action_game(action: ObjectAction, args: [i32; 8]) -> Game fails { Error } {
+    let g = new_game([thing(1), thing(3004)])?
+    g.tables.states = [state for state in STATES]
+    g.tables.state_more = [StateMore {} for _ in 0..g.tables.states.len()]
+    g.tables.states[ACTING.index()].action = .Object(action)
+    g.tables.states[ACTING.index()].tics = 0
+    g.tables.state_more[ACTING.index()].args = args
+    g
+}
+
+priv const ACTING: StateId = .PossRun1
+
+test "what a mod aims up goes up by the table of slopes, and 90 degrees is the most" {
+    assert fall_by(0) == math.TANGENT[2048]
+    assert fall_by(10 * UNIT) < 0 && fall_by(-10 * UNIT) > 0
+    assert fall_by(200 * UNIT) == math.TANGENT[0] && fall_by(-200 * UNIT) == math.TANGENT[4095]
+}
+
+test "a jump that leads to itself ends the game with a message, not with a crash" {
+    let g = new_action_game(.JumpHealth, [ACTING.index().to_i32() + 1, 1000, 0, 0, 0, 0, 0, 0])?
+    set_mobj_state(mut g, OTHER_BODY, .Some(ACTING))
+    assert g.refused != ""
+}
+
+test "the line for walking monsters stops neither missiles nor what floats" {
+    let g = new_game([thing(1), thing(3004)])?
+    let m = g.mobjs[1].clone()
+    assert stops_more(m, STOPS_WALKERS)
+    m.flags.float = true
+    assert !stops_more(m, STOPS_WALKERS)
+    m.flags.float = false
+    m.flags.missile = true
+    assert !stops_more(m, STOPS_WALKERS) && !stops_more(g.mobjs[0], STOPS_WALKERS)
+}
+
+test "a level of Boom comes back from a save with its fields and drifts" {
+    let g = new_general_game(253)?
+    g.level.lines[0].tag = g.level.sectors[0].tag
+    g.level.lines[0].dx = 32 * 32 * UNIT
+    run_fields(mut g)
+    let .Some(more) = save_more(g) else { fail Error.MissingMap }
+    let content: buf<u8> = std.buf.new()
+    more.pack(mut content)
+    let drift = g.level.sectors[0].drift
+    assert drift != (Drift {})
+    g.level.sectors[0].drift = Drift {}
+    g.level.fields[0].gained_x = 5
+    restore_more(mut g, more)
+    assert g.level.sectors[0].drift == drift && g.level.fields[0].gained_x == 0
+}
+
+test "the rules of a mod for bosses take the place of the original's" {
+    let g = new_game([thing(1), thing(3001), thing(3001)])?
+    g.tables.levels = [LevelInfo { name: g.level.name.clone(), bosses: .Some([BossRule { kind: .Troop, special: 11, tag: 0 }]) }]
+    let first = MobjId { index: 1 }
+    let second = MobjId { index: 2 }
+    g.mobjs[first.index.to_u64()].health = 0
+    end_boss(mut g, first)
+    assert g.level.exit is .None
+    g.mobjs[second.index.to_u64()].health = 0
+    let special = g.level.lines[0].special
+    end_boss(mut g, second)
+    assert g.level.exit == .Some(.Normal) && g.level.lines[0].special == special
+}

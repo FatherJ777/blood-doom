@@ -1,0 +1,65 @@
+namespace ui
+
+// The page between the skills and a new game, with its rules. They last until the program ends. The pointer begins at the
+// first row, so that one key goes past them.
+
+@derive(Copy, Eq, std.arena.Ordinal)
+priv enum Rule { Fast, Respawn, NoMonsters }
+
+/// Which of them are on. The skill Nightmare has the first two on its own.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    pub fast: bool = false
+    pub respawn: bool = false
+    pub nomonsters: bool = false
+}
+
+priv const RULES_LABEL: str = "Game Rules"
+
+/// What the page says about a rule while the pointer is there, in the order of `Rule`, and then about shared thinking,
+/// which is an option because it can change in the middle of a game.
+priv const HINTS: [str; 4] = [
+    "MONSTERS ATTACK FASTER,\nAS THEY DO ON NIGHTMARE."
+    "DEAD MONSTERS COME BACK,\nAS THEY DO ON NIGHTMARE."
+    "EMPTY LEVELS TO EXPLORE. THOSE THAT\nEND WITH A BOSS CANNOT BE FINISHED."
+    "MONSTERS THINK TOGETHER AND FIND THE WAY\nTO YOU. THIS ONE STAYS ON WHEN YOU QUIT."
+]
+
+/// The same at the first row, without a rule and with one.
+priv const NO_RULES: str = "THE ORIGINAL RULES. START RIGHT AWAY,\nOR TURN SOMETHING ON FIRST."
+priv const RULES_STAY: str = "THESE RULES STAY FOR EVERY NEW GAME\nUNTIL YOU CHANGE THEM OR QUIT."
+
+pub fn Rules.turn(mut r: Rules, rule: Rule) {
+    match rule {
+        .Fast => r.fast = !r.fast
+        .Respawn => r.respawn = !r.respawn
+        .NoMonsters => r.nomonsters = !r.nomonsters
+    }
+}
+
+/// Whether a skill has a rule in any case.
+priv fn is_fixed(rule: Rule, skill: i32) -> bool { skill == 5 && rule != .NoMonsters }
+
+pub fn Rules.items(r: Rules, skill: i32) -> Vec<Item> {
+    [
+        text_row("Start game", "", .Start)
+        rule_row("Fast monsters", r.fast, .Fast, skill)
+        rule_row("Monsters respawn", r.respawn, .Respawn, skill)
+        rule_row("No monsters", r.nomonsters, .NoMonsters, skill)
+    ]
+}
+
+priv fn rule_row(label: str, on: bool, rule: Rule, skill: i32) -> Item {
+    text_row(label, if is_fixed(rule, skill) { "Always" } else if on { "On" } else { "Off" }, .Rule(rule))
+}
+
+/// Draws what the row of the pointer does, from a row of pixels on.
+priv fn draw_hint(mut screen: Vec<u8>, w: wad.Wad, l: Letters, m: Menu, top: u64) fails { Error } {
+    let r = m.rules
+    let hint = if m.item > 0 { HINTS[m.item - 1] } else if r.fast || r.respawn || r.nomonsters { RULES_STAY } else { NO_RULES }
+    let y = top
+    for line in hint.split("\n") {
+        draw_tinted(mut screen, w, l, line, middle(text_width(l, w, line)?), y, .Grey)?
+        y += 10
+    }
+}

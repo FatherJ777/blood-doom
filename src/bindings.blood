@@ -1,0 +1,104 @@
+namespace boom
+
+// The page of the menus that changes keys. The settings hold their numbers on a PC keyboard, as in v1.9.
+
+/// The rows of the page, and the keys that they go back to.
+priv const BINDINGS: [(Setting, str, i32); 13] = [
+    (.KeyUp, "Forward", 17)
+    (.KeyDown, "Back", 31)
+    (.KeyStrafeLeft, "Strafe left", 30)
+    (.KeyStrafeRight, "Strafe right", 32)
+    (.KeyLeft, "Turn left", 75)
+    (.KeyRight, "Turn right", 77)
+    (.KeyFire, "Fire", 29)
+    (.KeyUse, "Use, open doors", 57)
+    (.KeySpeed, "Sprint", 42)
+    (.KeyStrafe, "Turn keys strafe", 56)
+    (.KeyWheel, "Weapon wheel", 16)
+    (.KeyLighting, "Lighting", 38)
+    (.KeyRewind, "Rewind", 19)
+]
+/// The rows of the use key and of the one that rewinds.
+priv const USE_ROW: u64 = 7
+priv const REWIND_ROW: u64 = 12
+/// The highest number of a key.
+priv const LAST_KEY: i32 = 126
+
+/// Gives the controls and the menus the keys of the settings.
+priv fn take_keys(mut a: App) {
+    a.controls.keys.clear()
+    for setting in KEYS {
+        if key_numbered(number_of(a.settings, setting)) is .Some(key) { a.controls.keys.push((setting, key)) }
+    }
+    for setting in BUTTONS {
+        let number = number_of(a.settings, setting)
+        if number >= 0 && number <= 2 { a.controls.keys.push((setting, .Mouse(number.to_u8() + 1))) }
+    }
+    a.menu.bindings.clear()
+    for (setting, label, _) in BINDINGS {
+        let key = key_numbered(number_of(a.settings, setting))
+        a.menu.bindings.push((label.clone(), if key is .Some(known) { shown_name(known) } else { "-" }))
+    }
+}
+
+/// Gives the action that waits for it a new key. Whatever had the key before has none then. Escape changes nothing,
+/// and a key that always does something else is refused.
+priv fn bind(mut a: App, index: u64, key: Key) {
+    if key == .Escape {
+        a.menu.binding = .None
+        return
+    }
+    let number: Option<i32> = if is_fixed(key) { .None } else { number_of_key(key) }
+    let .Some(new) = number else {
+        a.menu.wishes.push(.Sound(.Oof))
+        return
+    }
+    for setting in KEYS {
+        if key_numbered(number_of(a.settings, setting)) == .Some(key) { put_number(mut a.settings, setting, 0) }
+    }
+    put_number(mut a.settings, BINDINGS[index].0, new)
+    a.menu.binding = .None
+    a.menu.wishes.push(.Sound(.Pistol))
+    take_keys(mut a)
+}
+
+priv fn reset_keys(mut a: App) {
+    for (setting, _, number) in BINDINGS { put_number(mut a.settings, setting, number) }
+    take_keys(mut a)
+}
+
+/// Whether a key has a use that nothing changes.
+priv fn is_fixed(key: Key) -> bool {
+    // The last one is caps lock.
+    key is .Enter | .Pause | .Tab | .Minus | .Equals | .Digit(_) | .Function(_) | .Mouse(_) | .Numbered(58)
+}
+
+/// The number of a key on a PC keyboard.
+priv fn number_of_key(key: Key) -> Option<i32> {
+    for number in 1..=LAST_KEY { if key_numbered(number) == .Some(key) { return .Some(number) } }
+    .None
+}
+
+/// The name of a key for people, in characters that the game has pictures of.
+priv fn shown_name(key: Key) -> str {
+    match key {
+        .Letter(c) => std.text.from_scalar(c.to_u32() - 32)
+        .Up | .Down | .Left | .Right => "$key arrow"["Key.".len()..].clone()
+        .Numbered(number) => match number {
+            55 => "Pad *"
+            70 => "Scroll lock"
+            71 => "Home"
+            73 => "Page up"
+            76 => "Pad 5"
+            78 => "Pad +"
+            79 => "End"
+            81 => "Page down"
+            82 => "Insert"
+            83 => "Delete"
+            126 => "Print screen"
+            _ => "Key $number"
+        }
+        // These are too small to tell apart.
+        _ => if menu_key(key) is .Character(c) && c != ' ' { if c == ',' { "Comma" } else if c == '.' { "Period" } else { std.text.from_scalar(c.to_u32()) } } else { "$key"["Key.".len()..].clone() }
+    }
+}

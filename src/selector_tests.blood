@@ -1,0 +1,110 @@
+namespace boom
+
+priv fn armed_game() -> play.Game {
+    let g = play.Game { doom2: true }
+    g.players[0].state = .Alive
+    g.players[0].weapons = [true; 9]
+    g.players[0].ammo = [50, 20, 5, 100]
+    g
+}
+
+test "holding the key and pointing takes a weapon when it is let go" {
+    let a = new_app(default_settings())
+    let g = armed_game()
+    assert wheel_key(mut a, g, .Letter('q'), true, 1000)
+    assert !wheel_grabs(a.selector, 1000) && wheel_grabs(a.selector, 1000 + HOLD)
+    // Straight up is the fist, the first of nine.
+    point_by(mut a.selector, g, 0, -500)
+    assert a.selector.marked == .Fist && a.selector.down == -1.0
+    assert wheel_key(mut a, g, .Letter('q'), false, 500000)
+    assert !a.selector.open && a.selector.wanted == .Some(.Fist)
+    take_choice(mut a.selector, mut g)
+    assert g.players[0].next_weapon == .Some(.Fist) && a.selector.wanted is .None
+}
+
+test "a weapon that the player lacks is not marked, and escape changes nothing" {
+    let a = new_app(default_settings())
+    let g = armed_game()
+    g.players[0].weapons[0] = false
+    wheel_key(mut a, g, .Letter('q'), true, 1000)
+    point_by(mut a.selector, g, 0, -500)
+    assert a.selector.marked == .Pistol
+    assert wheel_key(mut a, g, .Escape, true, 500000)
+    assert !a.selector.open && a.selector.wanted is .None
+}
+
+test "a short press goes back to the last weapon" {
+    let a = new_app(default_settings())
+    let g = armed_game()
+    g.players[0].weapon = .Plasma
+    take_choice(mut a.selector, mut g)
+    wheel_key(mut a, g, .Letter('q'), true, 1000)
+    wheel_key(mut a, g, .Letter('q'), false, 2000)
+    assert a.selector.wanted == .Some(.Pistol)
+}
+
+test "steps add up before the next tic" {
+    let a = new_app(default_settings())
+    let g = armed_game()
+    step_weapon(mut a, g, true, 1000)
+    step_weapon(mut a, g, true, 1000)
+    assert a.selector.wanted == .Some(.Supershotgun)
+}
+
+test "the key still types codes, and an action that has it keeps it" {
+    let a = new_app(default_settings())
+    let g = armed_game()
+    for letter in b"idd" { type_key(mut a, g, .Letter(letter)) }
+    assert !wheel_key(mut a, g, .Letter('q'), true, 1000)
+    let b = new_app(default_settings())
+    put_number(mut b.settings, .KeyFire, 16)
+    take_keys(mut b)
+    assert !wheel_key(mut b, g, .Letter('q'), true, 1000)
+}
+
+test "the left stick points at the wheel once it moves, and until then it only walks" {
+    let a = new_app(default_settings())
+    let g = armed_game()
+    open_wheel(mut a, g, 1000, .Some(PAD_Y))
+    let now = 1000 + HOLD
+    // Pushed to the front since before the wheel, where the fist is.
+    point_stick(mut a.selector, g, 0.0, -1.0, 1000)
+    point_stick(mut a.selector, g, 0.0, -1.0, now)
+    assert a.selector.marked == .Pistol && a.selector.stick_rests == 0
+    point_stick(mut a.selector, g, 0.0, 0.0, now)
+    assert a.selector.marked == .Pistol && a.selector.stick_rests == now + STICK_RESTS
+    point_stick(mut a.selector, g, 0.0, -1.0, now)
+    assert a.selector.marked == .Fist
+    close_wheel(mut a, g, now)
+    assert a.selector.wanted == .Some(.Fist)
+}
+
+test "a short press of Y goes back to the last weapon, and one of the right shoulder button on to the next" {
+    let a = new_app(default_settings())
+    let g = armed_game()
+    a.selector.last = .Plasma
+    assert wheel_event(mut a, g, .PadButton { number: PAD_Y, down: true }, true, 1000) && a.selector.open
+    wheel_event(mut a, g, .PadButton { number: PAD_Y, down: false }, true, 2000)
+    assert !a.selector.open && a.selector.wanted == .Some(.Plasma)
+    let b = new_app(default_settings())
+    for _ in 0..2 {
+        assert wheel_event(mut b, g, .PadButton { number: PAD_RIGHT_SHOULDER, down: true }, true, 1000)
+        assert wheel_event(mut b, g, .PadButton { number: PAD_RIGHT_SHOULDER, down: false }, true, SHOULDER_HOLD)
+    }
+    assert b.selector.wanted == .Some(.Supershotgun)
+}
+
+test "holding either button opens the wheel, and only that button closes it" {
+    for (number, other, hold) in [(PAD_Y, PAD_RIGHT_SHOULDER, HOLD), (PAD_RIGHT_SHOULDER, PAD_Y, SHOULDER_HOLD)] {
+        let a = new_app(default_settings())
+        let g = armed_game()
+        let now = 1000 + hold
+        assert wheel_event(mut a, g, .PadButton { number, down: true }, true, 1000)
+        assert !wheel_grabs(a.selector, now - 1) && wheel_grabs(a.selector, now)
+        assert !wheel_event(mut a, g, .PadButton { number: other, down: true }, true, now)
+        assert !wheel_event(mut a, g, .PadButton { number: other, down: false }, true, now) && a.selector.open
+        point_to(mut a.selector, g, 0.0, -1.0)
+        assert wheel_event(mut a, g, .PadButton { number, down: false }, true, now)
+        assert !a.selector.open && a.selector.wanted == .Some(.Fist)
+    }
+}

@@ -1,0 +1,41 @@
+BLOOD DOOM
+==========
+
+Double-click "Play Doom.exe" to play. It finds DOOM and DOOM II from Steam or GOG.
+Without them it plays the free first episode of DOOM, which is included.
+
+YOUR OWN GAMES AND LEVELS
+1. Put the .wad file, such as doom2.wad, in the folder "wads".
+2. Start the game, press Esc and choose "Change Game".
+
+MONSTERS IN 3D
+1. Download "Voxel Doom II" by Cheello, the file VoxelDoom_v2.4.pk3.zip, from
+   https://www.moddb.com/mods/voxel-doom-ii/addons/voxel-doom-ii-with-parallax-textures
+2. Put it in the folder "mods", without unzipping it, and start the game.
+To turn it or another mod off or on, press Esc and choose "Mods".
+
+  W A S D       move                 Esc          menu
+  Mouse         look                 Tab          map
+  Left click    fire                 F2, F3       save, load
+  Space         open doors           Caps Lock    always run
+  Hold Q        weapon wheel         Alt+Enter    full screen or window
+  L             modern lighting on or off
+  Hold R        rewind, then E to resume there or Escape to cancel
+
+"Race a Ghost" in the main menu runs a level against your own best time, or against the run of
+a friend: drop their .lmp file on the game window. "Export my best run" on that page makes
+the file to send them, in "game\races\exported".
+
+A controller works as soon as it is plugged in.
+
+Your saves, settings and races are in the folder "game".
+To update, unzip the new version over this folder. They stay as they are.
+
+"game\instruments.sf2" holds the instruments of the music. Without it you hear the 1993 sound card.
+
+Blood Doom is built on Boom by Patrik Votocek: https://github.com/Vrtak-CZ/boom
+The free episode is the shareware version of DOOM, (c) id Software, included unchanged. You may
+copy it and give it away, but not sell or change it: see "game\licenses\DOOM-shareware.txt".
+The folder "game" has CREDITS.md and "licenses", with all credits and licences.
+DOOM is a trademark of id Software LLC. This fan project is not connected with id Software,
+Bethesda or ZeniMax.

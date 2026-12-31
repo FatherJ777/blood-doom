@@ -1,0 +1,297 @@
+namespace boom
+
+// Horde mode records every run by itself. A replay has no pictures: it has what the player did in each tic, and the same
+// rules play it again. See "Replays" in `docs/horde.md`.
+
+/// The first word of a file. The number changes whenever the rules of the waves do, so that no old replay goes astray.
+priv const REPLAY_MARK: str = "BLOODHORDE5"
+priv const REPLAY_ENDING: str = ".horde"
+/// The most replays that the menu lists, the newest ones.
+priv const MOST_REPLAYS: u64 = 30
+/// After so many recorded tics comes a sum of the state, and so many tics after a death the replay ends.
+priv const CHECK_TICS: u64 = 175
+/// Runs that are shorter leave no file.
+priv const SHORTEST: u64 = 8 * RATE
+priv const AFTERMATH: u64 = 5 * RATE
+
+/// The bits of the first byte of a tic: the mode acted before it, monsters thought at once, and what follows.
+priv const ACTED: u8 = 1
+priv const THOUGHT: u8 = 2
+priv const SAME: u8 = 4
+priv const CHOSE: u8 = 8
+priv const CHEATED: u8 = 16
+priv const CHECKED: u8 = 32
+priv const JUMPED: u8 = 64
+
+/// A run on record, or one that is being recorded.
+priv struct Replay {
+    /// Whether it is recorded now, or plays now.
+    priv on: bool = false
+    /// Its file, once it has one.
+    priv path: str = ""
+    priv skill: i32 = 3
+    priv rules: Extras = Extras {}
+    priv seed: u64 = 1
+    priv first: u64 = 1
+    priv tics: u64 = 0
+    priv wave: u64 = 0
+    priv points: u64 = 0
+    priv kills: u64 = 0
+    /// How often the player has gone back in it. What was undone is not on record.
+    priv rewinds: u64 = 0
+    /// Which mods changed the rules, see `play.Tables.mark`.
+    priv mark: u64 = 0
+    /// The sum of the state at its end.
+    priv sum: u64 = 0
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv last: play.Command = play.Command {}
+    /// What the player did in this tic apart from the command.
+    priv cheats: Vec<play.Cheat> = []
+    /// Tics since the death of the player.
+    priv after: u64 = 0
+}
+
+/// A replay that plays.
+priv struct Watched {
+    priv replay: Replay = Replay {}
+    priv data: Vec<u8> = []
+    priv at: u64 = 0
+    priv tic: u64 = 0
+    priv last: play.Command = play.Command {}
+    /// The sum that the state must have after this tic.
+    priv sum: Option<u64> = .None
+    /// Whether it has ended differently, which only another version of the rules can cause.
+    priv strays: bool = false
+    priv fast: bool = false
+    /// What the next run of the person starts with.
+    priv seed: u64 = 1
+    priv first: u64 = 1
+}
+
+/// Whether a replay plays, and not a demo or the title.
+priv fn watches(a: App) -> bool { a.watched.replay.on && a.title.on && !a.title.due }
+
+/// Starts to record the game that has just started, if a person plays it.
+priv fn start_replay(mut a: App, g: play.Game) {
+    end_watching(mut a)
+    a.replay = Replay {}
+    // A comparison leaves no replay, as the player only stands in it.
+    a.run.compares = std.mem.take(mut a.menu.compares) && a.menu.horde && !a.title.on
+    if a.run.compares { return }
+    if !a.menu.horde || a.title.on { return }
+    a.replay = Replay { on: true, skill: g.skill, rules: a.extras, seed: a.run.seed, first: a.run.first, mark: g.tables.mark }
+}
+
+priv fn end_watching(mut a: App) {
+    if !a.watched.replay.on { return }
+    a.run.seed = a.watched.seed
+    a.run.first = a.watched.first
+    a.watched = Watched {}
+}
+
+/// Records a tic that has run. A tic in which everything stood still leaves no trace.
+priv fn record_tic(mut a: App, g: play.Game, acted: bool, jump: u64, command: play.Command, chosen: Option<play.Weapon>) {
+    if !a.replay.on { return }
+    let flags = (if acted { ACTED } else { 0 }) | (if a.run.thinks { THOUGHT } else { 0 }) | (if command == a.replay.last { SAME } else { 0 })
+        | (if chosen is .Some(_) { CHOSE } else { 0 }) | (if a.replay.cheats.is_empty() { 0 } else { CHEATED }) | (if jump != 0 { JUMPED } else { 0 })
+        | (if a.replay.tics % CHECK_TICS == CHECK_TICS - 1 { CHECKED } else { 0 })
+    a.replay.bytes.push_byte(flags)
+    if command != a.replay.last {
+        a.replay.bytes.push_byte(command.forward.to_u8())
+        a.replay.bytes.push_byte(command.side.to_u8())
+        a.replay.bytes.push_byte((command.turn.to_i32() & 255).to_u8())
+        a.replay.bytes.push_byte((command.turn.to_i32() >> 8 & 255).to_u8())
+        a.replay.bytes.push_byte(command.buttons)
+        a.replay.last = command
+    }
+    if chosen is .Some(weapon) { a.replay.bytes.push_byte(weapon.index().to_u8()) }
+    if !a.replay.cheats.is_empty() {
+        a.replay.bytes.push_byte(a.replay.cheats.len().to_u8())
+        for cheat in a.replay.cheats { a.replay.bytes.push_byte(cheat.index().to_u8()) }
+        a.replay.cheats.clear()
+    }
+    if jump != 0 { a.replay.bytes.push_byte(jump.to_u8()) }
+    if flags & CHECKED != 0 { a.replay.bytes.push_u64_le(sum_of(g)) }
+    a.replay.tics += 1
+    if a.run.over { a.replay.after += 1 }
+}
+
+/// The factor of the hash FNV-1a.
+priv const PRIME: u64 = 0x100000001b3
+
+/// A number for all that counts in the level.
+@overflow(wrap)
+priv fn sum_of(g: play.Game) -> u64 {
+    let sum: u64 = 0xcbf29ce484222325
+    sum = (sum ^ g.random.to_u64()) * PRIME
+    sum = (sum ^ g.level.time.to_u64()) * PRIME
+    for m in g.mobjs {
+        if m.removed { continue }
+        for value in [m.x, m.y, m.z, m.health, m.tics] { sum = (sum ^ value.to_u64()) * PRIME }
+    }
+    sum
+}
+
+/// Writes the replay as it is so far. The first seconds, before anything comes, are not worth a file.
+priv fn keep_replay(mut a: App, g: play.Game, folder: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !a.replay.on || a.replay.tics < SHORTEST { return }
+    a.replay.wave = a.run.wave
+    a.replay.points = a.run.points
+    a.replay.kills = a.run.kills
+    a.replay.sum = sum_of(g)
+    try {
+        std.sys.Fs.make_dir_all(folder[..folder.len() - 1].clone())?
+        if a.replay.path == "" { a.replay.path = "${folder}run-${four_digits(last_number(folder) + 1)}$REPLAY_ENDING" }
+        std.sys.Fs.write(a.replay.path, replay_file(a.replay))?
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("boom: $path: $kind, so the replay is not kept")
+    }
+}
+
+priv fn four_digits(number: u64) -> str {
+    let out = "$number"
+    while out.len() < 4 { out = "0$out" }
+    out
+}
+
+/// The number in the name of a replay, or 0.
+priv fn number_of_run(name: str) -> u64 { if name.starts_with("run-") { leading_number(name[4..].clone()).to_u64() } else { 0 } }
+
+priv fn last_number(folder: str) -> u64 needs { std.sys.Fs } {
+    let most: u64 = 0
+    for name in replay_names(folder) { most = std.num.max(most, number_of_run(name)) }
+    most
+}
+
+priv fn replay_names(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { return [] }
+    let out: Vec<str> = []
+    for entry in entries { if entry.kind != .Dir && entry.name.ends_with(REPLAY_ENDING) { out.push(entry.name.clone()) } }
+    out
+}
+
+priv fn zero_or_one(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+/// A line of text, and then the tics.
+priv fn replay_file(r: Replay) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$REPLAY_MARK ${r.skill} ${zero_or_one(r.rules.nomonsters)} ${zero_or_one(r.rules.fast)} ${zero_or_one(r.rules.respawn)} ${r.seed} ${r.first} ${r.tics} ${r.wave} ${r.points} ${r.kills} ${r.sum} ${r.rewinds}${if r.mark == 0 { "" } else { " ${r.mark}" }}\n")
+    out.push_bytes(r.bytes.view_of())
+    out.into_vec()
+}
+
+/// Reads a replay and where its tics start, or none if it is damaged or from another version.
+priv fn read_replay(data: Vec<u8>) -> Option<(Replay, u64)> {
+    let line = ""
+    for c in data {
+        if c == '\n' || line.len() > 200 { break }
+        line.push(std.text.from_scalar(c.to_u32()))
+    }
+    let words = [word.clone() for word in line.split(" ")]
+    // The last two numbers are newer than the others.
+    if words.len() < 12 || words.len() > 14 || words[0] != REPLAY_MARK { return .None }
+    let n: Vec<u64> = []
+    for word in words[1..] {
+        let number: Option<u64> = try std.num.parse_u64(word)
+        let .Some(number) = number else { return .None }
+        n.push(number)
+    }
+    if n[0] < 1 || n[0] > 5 || n[5] < 1 || n[5] > 1000000 { return .None }
+    let rules = Extras { nomonsters: n[1] == 1, fast: n[2] == 1, respawn: n[3] == 1 }
+    .Some((Replay { skill: n[0].to_i32(), rules, seed: n[4], first: n[5], tics: n[6], wave: n[7], points: n[8], kills: n[9], sum: n[10], rewinds: if n.len() > 11 { n[11] } else { 0 }, mark: if n.len() > 12 { n[12] } else { 0 } }, line.len() + 1))
+}
+
+/// The newest replays with their paths, for the menu.
+priv fn list_replays(folder: str, mark: u64) -> (Vec<str>, Vec<ui.GameRow>) needs { std.sys.Fs } {
+    let names = replay_names(folder)
+    names.sort_by { x, y => if number_of_run(x) != number_of_run(y) { number_of_run(y).cmp(number_of_run(x)) } else { x.cmp(y) } }
+    let paths: Vec<str> = []
+    let rows: Vec<ui.GameRow> = []
+    for name in names {
+        if rows.len() >= MOST_REPLAYS { break }
+        let path = "$folder$name"
+        let .Ok(data) = try std.sys.Fs.read(path) else { continue }
+        let label = name[..name.len() - REPLAY_ENDING.len()].clone()
+        if number_of_run(name) != 0 { label = "Run ${number_of_run(name)}" }
+        if read_replay(data) is .Some((r, _)) {
+            if r.mark != mark {
+                rows.push(ui.GameRow { label, value: "Other mods", hint: if r.mark == 0 { "PLAYED WITHOUT YOUR MODS. TURN THEM OFF TO WATCH IT." } else { "PLAYED WITH OTHER MODS THAN THOSE THAT ARE ON." }, can: false })
+                paths.push(path)
+                continue
+            }
+            let seconds = r.tics / RATE
+            let time = "${seconds / 60}:${if seconds % 60 < 10 { "0" } else { "" }}${seconds % 60}"
+            rows.push(ui.GameRow { label, value: "Wave ${r.wave}  $time", hint: "${r.points} POINTS, ${r.kills} KILLS${if r.rewinds != 0 { ", REWOUND ${r.rewinds}X" } else { "" }}." })
+        } else { rows.push(ui.GameRow { label, value: "Too old", hint: "FROM ANOTHER VERSION OF HORDE MODE.", can: false }) }
+        paths.push(path)
+    }
+    (paths, rows)
+}
+
+/// Starts the game of a replay, which then plays by itself.
+priv fn watch_replay(
+    mut a: App, mut s: Screen, mut g: play.Game, art: draw.Art, options: Options, path: str, clock: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Error { message: "$path: $kind" } }
+    let .Some((r, at)) = read_replay(data) else { fail Error { message: "$path is no replay of this version of horde mode" } }
+    if r.mark != art.tables.mark { fail Error { message: "$path was played with other mods" } }
+    ask_for_sounds(mut a, art.wad, mut g, clock)?
+    if g.paused { a.sounds.pause_track(false) }
+    end_watching(mut a)
+    let (seed, first) = (a.run.seed, a.run.first)
+    g = new_game(art, options)?
+    use_rules(mut g, r.rules)
+    g.rules = .Cooperative
+    g.skill = r.skill
+    a.title = Title { on: true, due: false }
+    a.run.seed = r.seed
+    a.run.first = r.first
+    start_game(mut a, mut s, mut g, art, map_name(art.wad, limited(art.wad, g, MapNumber {})), clock)?
+    r.on = true
+    a.watched = Watched { replay: move r, data, at, seed, first }
+}
+
+/// Does what the player did in the next tic, apart from the command, which it returns, and whether the mode acts.
+priv fn next_watched(mut a: App, mut g: play.Game) -> (play.Command, bool) {
+    a.watched.sum = .None
+    let flags = take_byte(mut a.watched)
+    if flags & SAME == 0 {
+        a.watched.last.forward = take_byte(mut a.watched).to_i8()
+        a.watched.last.side = take_byte(mut a.watched).to_i8()
+        let low = take_byte(mut a.watched).to_u16()
+        a.watched.last.turn = (take_byte(mut a.watched).to_u16() << 8 | low).to_i16()
+        a.watched.last.buttons = take_byte(mut a.watched)
+    }
+    let chosen: Option<u8> = if flags & CHOSE != 0 { .Some(take_byte(mut a.watched)) } else { .None }
+    if flags & CHEATED != 0 {
+        for _ in 0..take_byte(mut a.watched) {
+            let cheat = take_byte(mut a.watched).to_u64()
+            if cheat < play.CHEATS { play.cheat(mut g, std.arena.Ordinal.of(cheat)) }
+        }
+    }
+    if chosen is .Some(weapon) && weapon < 9 { play.choose_weapon(mut g, g.viewpoint, std.arena.Ordinal.of(weapon.to_u64())) }
+    if flags & JUMPED != 0 { a.run.jump = take_byte(mut a.watched).to_u64() }
+    if flags & CHECKED != 0 {
+        let sum: u64 = 0
+        for i in 0u64..8 { sum |= take_byte(mut a.watched).to_u64() << (8 * i).to_u32() }
+        a.watched.sum = .Some(sum)
+    }
+    a.watched.tic += 1
+    if a.watched.tic == a.watched.replay.tics { a.watched.sum = .Some(a.watched.replay.sum) }
+    a.run.thinks = flags & THOUGHT != 0
+    (a.watched.last, flags & ACTED != 0)
+}
+
+/// The next byte, or 0 after the end of a damaged file.
+priv fn take_byte(mut w: Watched) -> u8 {
+    w.at += 1
+    if w.at <= w.data.len() { w.data[w.at - 1] } else { 0 }
+}
+
+/// Compares the state after a tic with the record. At the end the title follows. Returns whether that is now.
+priv fn check_watched(mut a: App, g: play.Game) -> bool {
+    if a.watched.sum is .Some(sum) && sum != sum_of(g) { a.watched.strays = true }
+    if a.watched.tic < a.watched.replay.tics { return false }
+    a.title.due = true
+    true
+}

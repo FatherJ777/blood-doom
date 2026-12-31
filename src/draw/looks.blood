@@ -1,0 +1,187 @@
+namespace draw
+
+// What the lines of Boom make of the picture: water that something can be under, light and skies from elsewhere, floors
+// that move, and walls and objects that let see through. By the description in Boom's own reference. Only `Wide` shows it.
+
+/// Where the eye is in a sector with a second floor and ceiling: between both, under that floor, or over that ceiling.
+@derive(Copy, Eq)
+priv enum Zone { Between, Under, Over }
+
+/// Which of the two colours of a pixel shows how much, in 1/256.
+@derive(Copy, Eq)
+priv struct Blend {
+    /// The lump that says so, or 0 for the usual one.
+    priv lump: u32
+    priv front: u32
+    priv back: u32
+}
+
+/// Marks what lets see through in `WideStrip.colours`, with the place of its `Blend` in the bits from 16 on.
+priv const GLASS: u32 = 0x40000000
+
+priv fn water_of(l: play.Level, sector: u64) -> Option<play.Water> {
+    if sector >= l.looks.len() { return .None }
+    let .Some(water) = l.looks[sector].water else { return .None }
+    .Some(l.waters[water.to_u64()])
+}
+
+/// Finds where the eye is, and takes the colours that belong there.
+priv fn enter_zone(mut r: Wide, l: play.Level, art: Art, eye: Eye) {
+    r.zone = .Between
+    let map: u32 = 0
+    if water_of(l, play.sector_at(l, eye.x, eye.y).index.to_u64()) is .Some(water) {
+        let shown: view play.Sector = l.sectors[water.sector.index.to_u64()]
+        map = water.middle
+        if eye.z <= shown.floor {
+            r.zone = .Under
+            map = water.below
+        } else if eye.z >= shown.ceiling {
+            r.zone = .Over
+            map = water.above
+        }
+    }
+    if map != r.map {
+        r.map = map
+        mix_colours(mut r, art)
+    }
+}
+
+/// How a sector looks from where the eye is. Without anything of Boom it looks as it is.
+@overflow(wrap)
+priv fn seen_space(r: Wide, l: play.Level, art: Art, id: play.SectorId) -> Space {
+    let at = id.index.to_u64()
+    let sector: view play.Sector = l.sectors[at]
+    let out = space(sector)
+    out.floor_light = out.light
+    out.ceiling_light = out.light
+    out.drift = sector.drift
+    if at >= l.looks.len() { return out }
+    let look: view play.SectorLook = l.looks[at]
+    if look.sky is .Some(line) { out.sky = line.index + 1 }
+    lit_from(l, look, mut out)
+    let .Some(water) = water_of(l, at) else { return out }
+    let other: view play.Sector = l.sectors[water.sector.index.to_u64()]
+    let zone = if r.zone == .Over && sector.ceiling <= other.ceiling { Zone.Between } else { r.zone }
+    if zone == .Between {
+        out.floor = other.floor
+        out.ceiling = other.ceiling
+        return out
+    }
+    out.light = other.light
+    out.floor_light = other.light
+    out.ceiling_light = other.light
+    lit_from(l, l.looks[water.sector.index.to_u64()], mut out)
+    out.floor_flat = other.floor_flat
+    out.ceiling_flat = other.ceiling_flat
+    out.drift = other.drift
+    if zone == .Under {
+        out.ceiling = other.floor - 1
+        // The surface cannot be a sky, so the ground shows there too.
+        if other.ceiling_flat == art.sky_floor { out.ceiling_flat = other.floor_flat }
+    } else {
+        out.floor = other.ceiling + 1
+        if other.floor_flat == art.sky_floor { out.floor_flat = other.ceiling_flat }
+    }
+    out
+}
+
+/// Takes the light of other sectors for a floor and a ceiling.
+priv fn lit_from(l: play.Level, look: play.SectorLook, mut out: Space) {
+    if look.floor_light is .Some(from) { out.floor_light = l.sectors[from.index.to_u64()].light }
+    if look.ceiling_light is .Some(from) { out.ceiling_light = l.sectors[from.index.to_u64()].light }
+}
+
+/// The light on what stands between a floor and a ceiling.
+priv fn between_light(s: Space) -> i32 { (s.floor_light + s.ceiling_light) / 2 }
+
+/// The rows of the picture in which an object can show: only on the eye's side of the water and of the false ceiling.
+@overflow(wrap)
+priv fn cut_rows(r: Wide, l: play.Level, sector: play.SectorId, eye: Eye, near: f64) -> (i32, i32) {
+    let .Some(water) = water_of(l, sector.index.to_u64()) else { return (0, r.rows) }
+    let other: view play.Sector = l.sectors[water.sector.index.to_u64()]
+    let floor = pixel(r.centre_y - units(other.floor - eye.z) * r.focal_y * near, r.rows)
+    let ceiling = pixel(r.centre_y - units(other.ceiling - eye.z) * r.focal_y * near, r.rows)
+    let top: i32 = 0
+    let end = r.rows
+    if r.zone == .Under { top = floor } else if other.floor <= eye.z || r.zone == .Over { end = floor }
+    if r.zone == .Over { end = std.num.min(end, ceiling) } else { top = std.num.max(top, ceiling) }
+    (top, end)
+}
+
+/// The sky that a line gives to a sector.
+@derive(Copy)
+priv struct WideSky {
+    priv texture: play.TextureId
+    /// Added to the direction of each column, and whether the picture is not mirrored as skies always were.
+    priv turn: u32 = 0
+    priv straight: bool = false
+    /// The row in the middle of the view.
+    priv middle: f64 = 100.0
+}
+
+priv fn sky_of(l: play.Level, art: Art, usual: play.TextureId, sky: u32) -> WideSky {
+    if sky == 0 { return WideSky { texture: usual } }
+    let line: view play.Line = l.lines[sky.to_u64() - 1]
+    let side: view play.Side = l.sides[line.front.index.to_u64()]
+    if side.upper.index == 0 { return WideSky { texture: usual } }
+    WideSky { texture: shown_wall(l, art, side.upper), turn: side.x.to_u32(), straight: line.special == 271, middle: units(side.y) - 28.0 }
+}
+
+/// The place in `Wide.blends` of what a lump says, 0 for the usual way.
+priv fn find_blend(mut r: Wide, art: Art, lump: u32) -> u32 {
+    if r.blends.is_empty() { r.blends.push(blend_of(art, 0)) }
+    if r.blends.find_index({ one => one.lump == lump }) is .Some(i) { return i.to_u32() }
+    if r.blends.len() == 256 { return 0 }
+    r.blends.push(blend_of(art, lump))
+    r.blends.len().to_u32() - 1
+}
+
+/// How much of both colours is in those of a table. It holds a colour of the palette for each pair of them, and here all
+/// colours count, so the two parts that fit best take its place.
+priv fn blend_of(art: Art, lump: u32) -> Blend {
+    let table = if lump != 0 { lump_bytes(art, lump.to_u64()) } else if art.wad.find(b"TRANMAP") is .Some(usual) { lump_bytes(art, usual) }
+        else { art.wad.files[0][0..0] }
+    let usual = Blend { lump, front: 169, back: 87 }
+    let .Some(palette) = art.wad.find(b"PLAYPAL") else { return usual }
+    let colours = lump_bytes(art, palette)
+    if table.len() != 65536 || colours.len() < 768 { return usual }
+    let (ff, bb, fb, ft, bt) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0u64..4096 {
+        // All of them would take long.
+        let place = i * 16 + i % 13
+        let (back, front, mixed) = (place >> 8, place & 255, table[place].to_u64())
+        for c in 0u64..3 {
+            let (f, b, t) = (colours[front * 3 + c].to_f64(), colours[back * 3 + c].to_f64(), colours[mixed * 3 + c].to_f64())
+            // What is as bright as it gets says little.
+            if t >= 250.0 { continue }
+            ff += f * f
+            bb += b * b
+            fb += f * b
+            ft += f * t
+            bt += b * t
+        }
+    }
+    let size = ff * bb - fb * fb
+    if size < 1.0 { return usual }
+    let front = std.num.clamp((ft * bb - bt * fb) / size, 0.0, 1.0)
+    let back = std.num.clamp((bt * ff - ft * fb) / size, 0.0, 1.0)
+    Blend { lump, front: (front * 256.0).to_i32().to_u32(), back: (back * 256.0).to_i32().to_u32() }
+}
+
+/// The colour of something that lets see through over what is behind it.
+@inline
+@overflow(wrap)
+priv fn blended(old: u32, colour: u32, b: Blend) -> u32 {
+    let red = (old >> 16 & 255) * b.back + (colour >> 16 & 255) * b.front >> 8
+    let green = (old >> 8 & 255) * b.back + (colour >> 8 & 255) * b.front >> 8
+    let blue = (old & 255) * b.back + (colour & 255) * b.front >> 8
+    std.num.min(red, 255) << 16 | std.num.min(green, 255) << 8 | std.num.min(blue, 255)
+}
+
+/// How a colour looks under water, if a map wants the colours of `WATERMAP` and no file has them.
+@overflow(wrap)
+priv fn in_water(colour: u32) -> u32 {
+    let (red, green, blue) = (colour >> 16 & 255, colour >> 8 & 255, colour & 255)
+    let grey = (red * 5 + green * 9 + blue * 2) >> 4
+    (red * 2 + grey * 2 >> 3) << 16 | std.num.min((green * 5 + grey * 3 >> 3) + 6, 255) << 8 | std.num.min((blue * 4 + grey * 3 >> 3) + 4, 255)
+}

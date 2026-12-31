@@ -1,0 +1,88 @@
+namespace boom
+
+/// What starts to shake in the next tic, after a change by the simulation.
+priv fn next_shake(mut f: Feel, mut g: play.Game, touch: Touch) -> Option<Shake> {
+    g.level.time += 1
+    shake(mut f, g, touch)
+}
+
+test "every shot of a held chaingun shakes, though its flash never ends" {
+    let g = armed_game()
+    g.players[0].weapon = .Chaingun
+    let f = Feel {}
+    assert next_shake(mut f, mut g, Touch {}) is .None
+    let shakes: u64 = 0
+    for tic in 0u64..16 {
+        if tic % 4 == 0 { g.players[0].ammo[play.Ammo.Bullets.index()] -= 1 }
+        if next_shake(mut f, mut g, Touch {}) == .Some(kick(.Chaingun)) { shakes += 1 }
+    }
+    assert shakes == 4
+    // A rewind or a saved game has other ammunition, and nobody shot.
+    g.players[0].ammo[play.Ammo.Bullets.index()] = 10
+    g.level.time = 500
+    assert shake(mut f, g, Touch {}) is .None
+}
+
+test "a wound shakes by its size, and nothing weaker cuts it short" {
+    assert wound(1) == SCRATCH && wound(100) == WORST && wound(50).heavy > SCRATCH.heavy && wound(50).heavy < WORST.heavy
+    let g = armed_game()
+    g.players[0].weapon = .Fist
+    let f = Feel {}
+    assert next_shake(mut f, mut g, Touch {}) is .None
+    assert next_shake(mut f, mut g, Touch { blow: .Some(.Punch) }) == .Some(PUNCH)
+    g.players[0].damage_count = 60
+    assert next_shake(mut f, mut g, Touch { blow: .Some(.Sawhit) }) == .Some(wound(60))
+    let quiet: i32 = 0
+    g.players[0].damage_count = 0
+    while next_shake(mut f, mut g, Touch { blow: .Some(.Sawhit) }) is .None { quiet += 1 }
+    assert quiet == wound(60).milliseconds * 35 / 1000 - 1
+}
+
+test "a close blast shakes more than a far one, and a death fades" {
+    let g = armed_game()
+    let f = Feel {}
+    assert next_shake(mut f, mut g, Touch {}) is .None
+    let far = next_shake(mut f, mut g, Touch { blast: 20 }) ?? SAW
+    let near = next_shake(mut f, mut g, Touch { blast: 90 }) ?? SAW
+    assert near.heavy > far.heavy * 4
+    g.players[0].state = .Dead
+    let last: i32 = 70000
+    let steps: i32 = 0
+    for _ in 0..60 {
+        if next_shake(mut f, mut g, Touch {}) is .Some(s) {
+            assert s.heavy < last
+            last = s.heavy
+            steps += 1
+        }
+    }
+    assert steps == 7
+}
+
+test "the triggers follow the gun, and are loose without ammunition, in the menus and after a death" {
+    let g = armed_game()
+    g.players[0].weapon = .Shotgun
+    assert wanted_pulls(g, 2, true) == (SPRINT, pull(.Shotgun))
+    assert wanted_pulls(g, 1, true) == (SPRINT, .Click { from: 2, to: 4, strength: 3 })
+    assert wanted_pulls(g, 0, true) == (.Loose, .Loose) && wanted_pulls(g, 2, false) == (.Loose, .Loose)
+    g.players[0].ammo[play.Ammo.Shells.index()] = 0
+    assert wanted_pulls(g, 2, true) == (SPRINT, .Loose)
+    g.players[0].state = .Dead
+    assert wanted_pulls(g, 2, true) == (.Loose, .Loose)
+}
+
+test "the triggers get only what is within their limits" {
+    assert trigger_bytes(.Loose) == [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert trigger_bytes(.Click { from: 2, to: 4, strength: 6 }) == [37, 20, 0, 5, 0, 0, 0, 0, 0, 0, 0]
+    assert trigger_bytes(.Push { from: 8, strength: 8 }) == [33, 0, 3, 0, 0, 0, 63, 0, 0, 0, 0]
+    assert trigger_bytes(.Shudder { from: 9, strength: 2, rate: 40 }) == [38, 0, 2, 0, 0, 0, 8, 0, 0, 40, 0]
+    for weapon in [play.Weapon.Fist, .Pistol, .Shotgun, .Chaingun, .Missile, .Plasma, .Bfg, .Chainsaw, .Supershotgun] {
+        for level in 1i32..=2 {
+            match softer(pull(weapon), level) {
+                .Loose => {}
+                .Push { from, strength } => assert from >= 0 && from <= 9 && strength >= 1 && strength <= 8
+                .Click { from, to, strength } => assert from >= 2 && from <= 7 && to > from && to <= 8 && strength >= 1 && strength <= 8
+                .Shudder { from, strength, rate } => assert from >= 0 && from <= 9 && strength >= 1 && strength <= 8 && rate > 0 && rate < 256
+            }
+        }
+    }
+}

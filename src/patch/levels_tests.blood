@@ -1,0 +1,49 @@
+namespace patch
+
+test "UMAPINFO says what a level is called, where it leads and what its bosses do" {
+    let t = play.Tables {}
+    read_levels(mut t, std.bytes.of_str("""
+    // A comment { with } signs
+    MAP map07 {
+        LevelName = "Two \\\"words\\\""
+        label = clear
+        next = map33
+        intertext = "One",
+                    "Two"
+        intertextsecret = clear
+        partime = 75
+        endgame = false
+        unknown = "x", 5
+        bossaction = Fatso, 23, 666
+        bossaction = Cyberdemon, 11, 0
+        bossaction = Demon, 23, 0
+        bossaction = Nobody, 23, 5
+        episode = "M_EP", "Mine", "m"
+    }
+    /* and another */ map MAP08 { endpic = "CREDIT" nointermission = true levelname = "Last" }
+    MAP MAP08 { endcast = true } MAP MAP09 { next = "MAP01"
+    """))
+    assert t.levels.len() == 3
+    let first = t.level_info("MAP07") ?? fail Error.Missing
+    assert first.title == "Two \"words\"" && first.next == "MAP33" && first.goes_on && first.ending is .None
+    assert first.text == .Some("One\nTwo") && first.secret_text == .Some("") && first.par == .Some(75)
+    let rules = first.bosses ?? fail Error.Missing
+    assert rules == [play.BossRule { kind: .Mancubus, special: 23, tag: 666 }, play.BossRule { kind: .Cyberdemon, special: 11, tag: 0 }]
+    assert t.notes.len() == 1 && t.episodes.len() == 1 && t.episodes[0].key == 'M'
+    assert t.level_title("MAP07") == .Some("Two \"words\"") && t.level_title("MAP08") is .None
+    // The later block counts, and only that.
+    let second = t.level_info("MAP08") ?? fail Error.Missing
+    assert second.ending == .Some(.Cast) && !second.skips_results
+    let last = t.level_info("MAP09") ?? fail Error.Missing
+    assert last.next == "MAP01" && last.label == "MAP09: "
+}
+
+priv enum Error { Missing }
+
+test "odd texts in UMAPINFO are no danger" {
+    for text in ["", "map", "map x", "map x {", "map x { =", "map x { a = ", "map x { a = , }", "map x { bossaction = Demon }", "\"", "/*", "map \"\" { episode = \"\" , \"\" , \"\" }", "map x { bossaction = Deh_Actor_0, 9, 9 bossaction = Deh_Actor_9999, 9, 9 }"] {
+        let t = play.Tables {}
+        read_levels(mut t, std.bytes.of_str(text))
+        assert t.levels.len() <= 1
+    }
+}

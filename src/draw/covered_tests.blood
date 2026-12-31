@@ -1,0 +1,38 @@
+namespace draw
+
+priv fn covering_post(x: u32, top: i32, end: i32, colours: u32) -> WideStrip {
+    WideStrip { x, top, end, place: 0, step: 0, source: 0, at: 0, count: 1, colours }
+}
+
+test "what lies behind a nearer post does not show" {
+    let c = Covered { columns: Vec.filled(70, 0u64), words: 2, shows: Vec.filled(3, 0u64) }
+    // From the farthest one on: behind the last one, half behind it, and the nearest.
+    cover_all(mut c, [covering_post(65, 102, 104, 0), covering_post(65, 104, 108, 0), covering_post(65, 100, 106, 0)], [], 0, 96, 128, 2)
+    assert c.shows == [0, 0b1100_0000_0000, 0b11_1111_0000]
+    c.rows = [0 for _ in 0..64]
+    turn_square(mut c, 0, 32)
+    turn_square(mut c, 1, 32)
+    // Column 65 is the second bit of the second word, in the rows 4 to 11 of the band.
+    for row in 0u64..32 {
+        assert c.rows[row * 2] == 0
+        assert c.rows[row * 2 + 1] == (if row >= 4 && row < 12 { 2 } else { 0 })
+    }
+    assert first_shown(c, 4, 65, 70) == 66
+    assert first_shown(c, 4, 65, 66) == 66
+    // A wall there starts at a whole number of steps.
+    assert shown_rows(c, 65, 98, 128, 96, 8) == (98, 128)
+    assert shown_rows(c, 65, 101, 107, 96, 8) == (101, 101)
+    assert shown_rows(c, 65, 101, 120, 96, 8) == (104, 120)
+}
+
+test "a shadow needs the rows beside its own" {
+    let c = Covered { columns: Vec.filled(1, 0u64), words: 1, shows: Vec.filled(3, 0u64) }
+    cover_all(mut c, [covering_post(0, 0, 32, 0), covering_post(0, 10, 12, SHADE), covering_post(0, 0, 20, 0)], [], 0, 0, 32, 2)
+    // It is hidden, so it asks for nothing.
+    assert c.shows[1] == 0
+    c = Covered { columns: Vec.filled(1, 0u64), words: 1, shows: Vec.filled(3, 0u64) }
+    cover_all(mut c, [covering_post(0, 0, 32, 0), covering_post(0, 10, 14, SHADE), covering_post(0, 0, 12, 0)], [], 0, 0, 32, 2)
+    assert c.shows[1] == 0b11_0000_0000_0000
+    assert c.shows[0] & bits(8, 16) == bits(8, 16)
+    assert c.shows[0] & bits(0, 8) == 0
+}

@@ -1,0 +1,36 @@
+namespace boom
+
+/// How far apart two colours are for an eye with a weak kind of cone.
+priv fn apart(a: [u8], b: [u8], seen: [f64; 9]) -> f64 {
+    let sum = 0.0
+    for row in 0u64..3 {
+        let part = 0.0
+        for i in 0u64..3 { part += seen[row * 3 + i] * (a[i].to_f64() - b[i].to_f64()) }
+        sum += part * part
+    }
+    std.f64.sqrt(sum)
+}
+
+test "help for weak colours sets red and green, or blue and green, further apart, and leaves greys alone" {
+    // Red, green, blue and a grey, as keys and doors have them.
+    let palette: Vec<u8> = [200, 30, 30, 60, 130, 40, 40, 60, 200, 90, 90, 90]
+    for kind in 0u64..3 {
+        let other: u64 = if kind == 2 { 6 } else { 0 }
+        let out = helped(palette, SEEN[kind], kind == 2)
+        let before = apart(palette[other..other + 3], palette[3..6], SEEN[kind])
+        assert apart(out[other..other + 3], out[3..6], SEEN[kind]) > before
+        for i in 9u64..12 { assert (out[i].to_i32() - 90).abs() <= 1 }
+    }
+}
+
+test "the options take a flash away, or most of it" {
+    let c = ui.Colours.new()
+    c.palette = [200, 0]
+    c.steady = [100, 100]
+    let m = ui.Menu.new()
+    assert shown_palette(c, m) == [200, 0]
+    m.set_extra(.Flashes, 1)
+    assert shown_palette(c, m) == [125, 75]
+    m.set_extra(.Flashes, 2)
+    assert shown_palette(c, m) == [100, 100]
+}

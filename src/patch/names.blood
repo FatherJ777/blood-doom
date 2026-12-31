@@ -1,0 +1,251 @@
+namespace patch
+
+// The names that patches use. They are those of BEX, the format of the original Boom, and of DeHackEd.
+
+/// What a frame does, in small letters and without the `A_`.
+priv const ACTIONS: [(str, play.Action); 75] = [
+    ("null", .None), ("light0", .Weapon(.Light0)), ("weaponready", .Weapon(.WeaponReady)),
+    ("lower", .Weapon(.Lower)), ("raise", .Weapon(.Raise)), ("punch", .Weapon(.Punch)),
+    ("refire", .Weapon(.ReFire)), ("firepistol", .Weapon(.FirePistol)), ("light1", .Weapon(.Light1)),
+    ("fireshotgun", .Weapon(.FireShotgun)), ("light2", .Weapon(.Light2)), ("fireshotgun2", .Weapon(.DoubleShot)),
+    ("checkreload", .Weapon(.AmmoCheck)), ("openshotgun2", .Weapon(.Open)), ("loadshotgun2", .Weapon(.Load)),
+    ("closeshotgun2", .Weapon(.Close)), ("firecgun", .Weapon(.FireCGun)), ("gunflash", .Weapon(.GunFlash)),
+    ("firemissile", .Weapon(.FireMissile)), ("saw", .Weapon(.Saw)), ("fireplasma", .Weapon(.FirePlasma)),
+    ("bfgsound", .Weapon(.BfgSound)), ("firebfg", .Weapon(.FireBfg)), ("bfgspray", .Object(.BfgSpray)),
+    ("explode", .Object(.Explode)), ("pain", .Object(.Pain)), ("playerscream", .Object(.Scream)),
+    ("fall", .Object(.Fall)), ("xscream", .Object(.XScream)), ("look", .Object(.Look)), ("chase", .Object(.Chase)),
+    ("facetarget", .Object(.FaceTarget)), ("posattack", .Object(.PosAttack)), ("scream", .Object(.Scream)),
+    ("sposattack", .Object(.SPosAttack)), ("vilechase", .Object(.RaiseOrChase)), ("vilestart", .Object(.Chant)),
+    ("viletarget", .Object(.Flame)), ("vileattack", .Object(.FlameBlast)), ("startfire", .Object(.FlameStart)),
+    ("fire", .Object(.FlameMove)), ("firecrackle", .Object(.FlameCrackle)), ("tracer", .Object(.Steer)),
+    ("skelwhoosh", .Object(.Swing)), ("skelfist", .Object(.Punch)), ("skelmissile", .Object(.HomingMissile)),
+    ("fatraise", .Object(.Growl)), ("fatattack1", .Object(.PairLeft)), ("fatattack2", .Object(.PairRight)),
+    ("fatattack3", .Object(.PairMiddle)), ("bossdeath", .Object(.BossDeath)),
+    ("cposattack", .Object(.ChaingunShot)), ("cposrefire", .Object(.KeepFiring40)),
+    ("troopattack", .Object(.TroopAttack)), ("sargattack", .Object(.SargAttack)),
+    ("headattack", .Object(.HeadAttack)), ("bruisattack", .Object(.BruisAttack)),
+    ("skullattack", .Object(.SkullAttack)), ("metal", .Object(.MetalChase)),
+    ("spidrefire", .Object(.KeepFiring10)), ("babymetal", .Object(.LegsChase)), ("bspiattack", .Object(.Plasma)),
+    ("hoof", .Object(.HoofChase)), ("cyberattack", .Object(.Rocket)), ("painattack", .Object(.SpitSkull)),
+    ("paindie", .Object(.Burst)), ("keendie", .Object(.KeenDies)), ("brainpain", .Object(.BrainHurt)),
+    ("brainscream", .Object(.BrainDies)), ("braindie", .Object(.BrainEnds)), ("brainawake", .Object(.BrainWakes)),
+    ("brainspit", .Object(.SpitCube)), ("spawnsound", .Object(.CubeSound)), ("spawnfly", .Object(.CubeFlies)),
+    ("brainexplode", .Object(.BrainFire)),
+]
+
+/// An action of a newer engine.
+priv struct Newer {
+    priv name: str
+    priv action: play.Action
+    /// Whether its arguments are the two unknown fields of a frame, as in MBF, or its own ones, as in MBF21.
+    priv by_misc: bool = false
+    /// What each argument means: `N` is a number, `F` that of a frame, `T` of a thing and `S` of a sound. Then what the
+    /// first ones are if a patch does not say it.
+    priv args: str = ""
+    priv usual: [i32; 5] = [0; 5]
+}
+
+priv const MOST_ARGS: u64 = 8
+
+priv const NEWER_ACTIONS: [Newer; 43] = [
+    Newer { name: "detonate", action: .Object(.Detonate) }
+    Newer { name: "mushroom", action: .Object(.Mushroom), by_misc: true, args: "NN" }
+    Newer { name: "spawn", action: .Object(.SpawnThing), by_misc: true, args: "TN" }
+    Newer { name: "turn", action: .Object(.TurnBy), by_misc: true, args: "N" }
+    Newer { name: "face", action: .Object(.FaceWay), by_misc: true, args: "N" }
+    Newer { name: "scratch", action: .Object(.Scratch), by_misc: true, args: "NS" }
+    Newer { name: "playsound", action: .Object(.PlaySound), by_misc: true, args: "SN" }
+    Newer { name: "randomjump", action: .Object(.RandomJump), by_misc: true, args: "FN" }
+    Newer { name: "lineeffect", action: .Object(.LineEffect), by_misc: true, args: "NN" }
+    Newer { name: "die", action: .Object(.Die) }
+    Newer { name: "betaskullattack", action: .Object(.BetaSkull) }
+    Newer { name: "stop", action: .Object(.Stop) }
+    Newer { name: "fireoldbfg", action: .Weapon(.OldBfg) }
+    Newer { name: "spawnobject", action: .Object(.SpawnObject), args: "TNNNNNNN" }
+    Newer { name: "monsterprojectile", action: .Object(.MonsterProjectile), args: "TNNNN" }
+    Newer { name: "monsterbulletattack", action: .Object(.MonsterBullets), args: "NNNNN", usual: [0, 0, 1, 3, 5] }
+    Newer { name: "monstermeleeattack", action: .Object(.MonsterMelee), args: "NNSN", usual: [3, 8, 0, 0, 0] }
+    Newer { name: "radiusdamage", action: .Object(.RadiusDamage), args: "NN" }
+    Newer { name: "noisealert", action: .Object(.NoiseAlert) }
+    Newer { name: "healchase", action: .Object(.HealChase), args: "FS" }
+    Newer { name: "seektracer", action: .Object(.SeekTracer), args: "NN" }
+    Newer { name: "findtracer", action: .Object(.FindTracer), args: "NN", usual: [0, 10, 0, 0, 0] }
+    Newer { name: "cleartracer", action: .Object(.ClearTracer) }
+    Newer { name: "jumpifhealthbelow", action: .Object(.JumpHealth), args: "FN" }
+    Newer { name: "jumpiftargetinsight", action: .Object(.JumpTargetSeen), args: "FN" }
+    Newer { name: "jumpiftargetcloser", action: .Object(.JumpTargetCloser), args: "FN" }
+    Newer { name: "jumpiftracerinsight", action: .Object(.JumpTracerSeen), args: "FN" }
+    Newer { name: "jumpiftracercloser", action: .Object(.JumpTracerCloser), args: "FN" }
+    Newer { name: "jumpifflagsset", action: .Object(.JumpFlags), args: "FNN" }
+    Newer { name: "addflags", action: .Object(.AddFlags), args: "NN" }
+    Newer { name: "removeflags", action: .Object(.RemoveFlags), args: "NN" }
+    Newer { name: "weaponprojectile", action: .Weapon(.Projectile), args: "TNNNN" }
+    Newer { name: "weaponbulletattack", action: .Weapon(.Bullets), args: "NNNNN", usual: [0, 0, 1, 5, 3] }
+    Newer { name: "weaponmeleeattack", action: .Weapon(.Melee), args: "NNNSN", usual: [2, 10, 65536, 0, 0] }
+    Newer { name: "weaponsound", action: .Weapon(.PlaySound), args: "SN" }
+    Newer { name: "weaponjump", action: .Weapon(.Jump), args: "FN" }
+    Newer { name: "consumeammo", action: .Weapon(.ConsumeAmmo), args: "N" }
+    Newer { name: "checkammo", action: .Weapon(.CheckAmmo), args: "FN" }
+    Newer { name: "refireto", action: .Weapon(.RefireTo), args: "FN" }
+    Newer { name: "gunflashto", action: .Weapon(.GunFlashTo), args: "FN" }
+    Newer { name: "weaponalert", action: .Weapon(.Alert) }
+    // Two that MBF only had while it was made.
+    Newer { name: "dogattack", action: .Object(.SargAttack) }
+    Newer { name: "dogsight", action: .None }
+]
+
+/// The flags of MBF21, from the lowest bit on: of a thing, and of a weapon.
+priv const NEWER_FLAGS: [str; 19] = [
+    "LOGRAV", "SHORTMRANGE", "DMGIGNORED", "NORADIUSDMG", "FORCERADIUSDMG", "HIGHERMPROB", "RANGEHALF", "NOTHRESHOLD"
+    "LONGMELEE", "BOSS", "MAP07BOSS1", "MAP07BOSS2", "E1M8BOSS", "E2M8BOSS", "E3M8BOSS", "E4M6BOSS", "E4M8BOSS", "RIP"
+    "FULLVOLSOUNDS"
+]
+priv const WEAPON_FLAGS: [str; 6] = ["NOTHRUST", "SILENT", "NOAUTOFIRE", "FLEEMELEE", "AUTOSWITCHFROM", "NOAUTOSWITCHTO"]
+
+/// The names of the original's texts, each with the FNV-1a hash of its words. A patch of DeHackEd tells which text it
+/// changes by quoting it, and the words themselves are not ours to give.
+priv const TEXTS: [(str, u64); 281] = [
+    ("D_DEVSTR", 0x1839663806fecbe2), ("D_CDROM", 0xe52329e472d3599c), ("PRESSKEY", 0x243cc71a12251c06),
+    ("PRESSYN", 0x345257b6a2fde2e0), ("QUITMSG", 0x40fbfa17751e399e), ("LOADNET", 0x495a7e5209cdfccb),
+    ("QLOADNET", 0x48c2e60a50ca2718), ("QSAVESPOT", 0x4182a4a11b6aed2d), ("SAVEDEAD", 0x1ffe4e96c3695816),
+    ("QSPROMPT", 0xeddabde5f1f3a312), ("QLPROMPT", 0xdcf9776c64fb9a52), ("NEWGAME", 0x46091e6ce6386b71),
+    ("NIGHTMARE", 0x63fba8547cb2b535), ("SWSTRING", 0x3202ddd3ee57b6d2), ("MSGOFF", 0xe875565e349a857c),
+    ("MSGON", 0x8903a6c13f175c6a), ("NETEND", 0xf2bc82d361adf849), ("ENDGAME", 0xc711c7f041d8384e),
+    ("DOSY", 0x80ac85991c0b69bd), ("DETAILHI", 0x207b99ecf54a0406), ("DETAILLO", 0xe86eca17da41d622),
+    ("GAMMALVL0", 0xcd5f9fb4d285b3eb), ("GAMMALVL1", 0xd10bb70a6cc02d4f), ("GAMMALVL2", 0xd10bb80a6cc02f02),
+    ("GAMMALVL3", 0xd10bb90a6cc030b5), ("GAMMALVL4", 0xd10bb20a6cc024d0), ("EMPTYSTRING", 0x7022c97d61a20e6e),
+    ("GOTARMOR", 0x09378a9b3f55be5c), ("GOTMEGA", 0xda0a9ac56f50a0df), ("GOTHTHBONUS", 0x839ca54ec64b7724),
+    ("GOTARMBONUS", 0xa791dcfb247c52b9), ("GOTSTIM", 0xc25832141ec4c953), ("GOTMEDINEED", 0xa263634eaf0a6414),
+    ("GOTMEDIKIT", 0x48ba9d40cb6569bc), ("GOTSUPER", 0x95c6aec428351713), ("GOTBLUECARD", 0xc9699646ebe43934),
+    ("GOTYELWCARD", 0xdc53d63cff0b72f4), ("GOTREDCARD", 0x24ab05c48bf00a3b), ("GOTBLUESKUL", 0xe451c37be4dd3381),
+    ("GOTYELWSKUL", 0xc421fef73ac3a7c1), ("GOTREDSKULL", 0x69bb0449ee1e9e92), ("GOTINVUL", 0xb92d63d4c9645f67),
+    ("GOTBERSERK", 0x0bd147503383c0a4), ("GOTINVIS", 0xa6d568c54330f299), ("GOTSUIT", 0xefe0726e0ed1e998),
+    ("GOTMAP", 0xbbadf247750f6aa3), ("GOTVISOR", 0x5849b1e43ff7122a), ("GOTMSPHERE", 0x014fe92cb853c8bd),
+    ("GOTCLIP", 0x7a1d000e7d9caaf1), ("GOTCLIPBOX", 0x2701f8b2fe92b64e), ("GOTROCKET", 0x269460dddb48a33f),
+    ("GOTROCKBOX", 0xeda862ad179c63e6), ("GOTCELL", 0x6071655436a39b8d), ("GOTCELLBOX", 0x8bc77a54c2f8be50),
+    ("GOTSHELLS", 0xfd0448826401caeb), ("GOTSHELLBOX", 0x98ed3b433abfcf24), ("GOTBACKPACK", 0xad842a0ec304b07a),
+    ("GOTBFG9000", 0x2ded9e268a2ffbc4), ("GOTCHAINGUN", 0x2c7c04d620371bb5), ("GOTCHAINSAW", 0xf2d2d65c40128c48),
+    ("GOTLAUNCHER", 0x771357f4ecf17690), ("GOTPLASMA", 0x7247d8fca10995a6), ("GOTSHOTGUN", 0x139b2dc7dc943096),
+    ("GOTSHOTGUN2", 0x48e0c6f27252382f), ("PD_BLUEO", 0xf063d25105115ebf), ("PD_REDO", 0x77787d8ce324f882),
+    ("PD_YELLOWO", 0xa1674d7a43fedfa3), ("PD_BLUEK", 0xd010a07e83916f81), ("PD_REDK", 0x82b0f60f3da601b8),
+    ("PD_YELLOWK", 0xd650fc45580ced1d), ("GGSAVED", 0xbd82ed4b6795d53e), ("HUSTR_MSGU", 0xbc1d8665aac073e5),
+    ("HUSTR_E1M1", 0xb6b0d527888d6370), ("HUSTR_E1M2", 0x136271e33aa697d9), ("HUSTR_E1M3", 0xe7904bab068d9e1d),
+    ("HUSTR_E1M4", 0x2405a6d0ae8a83bc), ("HUSTR_E1M5", 0x642d57656e23456f), ("HUSTR_E1M6", 0xacf494d44b65772e),
+    ("HUSTR_E1M7", 0x84ccadc15bc4c814), ("HUSTR_E1M8", 0x5909105298849f3e), ("HUSTR_E1M9", 0xa3b42fb577987ee5),
+    ("HUSTR_E2M1", 0x60c94ea5f73d0928), ("HUSTR_E2M2", 0xe5a9fad9491d06ba), ("HUSTR_E2M3", 0xdd54b20907135d34),
+    ("HUSTR_E2M4", 0xe0f1561bf95e39e1), ("HUSTR_E2M5", 0x30e82a00bd5165d4), ("HUSTR_E2M6", 0x5ad0c61a9437e87a),
+    ("HUSTR_E2M7", 0xa934bd2b3aacf1eb), ("HUSTR_E2M8", 0x227a38b008c4fab7), ("HUSTR_E2M9", 0x442c32e64b20ce34),
+    ("HUSTR_E3M1", 0x82d4cfc4c01230e7), ("HUSTR_E3M2", 0x7319d6ca65b385c5), ("HUSTR_E3M3", 0xabbf19463f35b892),
+    ("HUSTR_E3M4", 0xafeb1ceab882f5b5), ("HUSTR_E3M5", 0xbb7f4ecdffee4e48), ("HUSTR_E3M6", 0x7646ce897ceb9667),
+    ("HUSTR_E3M7", 0xaa8c442224fcee44), ("HUSTR_E3M8", 0xc50caab55306753a), ("HUSTR_E3M9", 0xdd5611ecaf7ac103),
+    ("HUSTR_E4M1", 0x1f45378e7fbd80fc), ("HUSTR_E4M2", 0xc5b39d53ad7eff96), ("HUSTR_E4M3", 0xb0254b177b4dbb73),
+    ("HUSTR_E4M4", 0xfe4964e450b868a8), ("HUSTR_E4M5", 0xbfdec67f9afc6cee), ("HUSTR_E4M6", 0x861c5bbda2ae84c6),
+    ("HUSTR_E4M7", 0x6cb41dfaed6a7566), ("HUSTR_E4M8", 0x328f626a3c30e32f), ("HUSTR_E4M9", 0x3bb9a400a9717efe),
+    ("HUSTR_1", 0x6df9a0039befdb8b), ("HUSTR_2", 0x9867aeef7102d3f3), ("HUSTR_3", 0x6c1303062cde33ee),
+    ("HUSTR_4", 0xa9d656d704ca05be), ("HUSTR_5", 0x96592294fcb234fe), ("HUSTR_6", 0x11a085218f249a14),
+    ("HUSTR_7", 0x7dbdfc208008824a), ("HUSTR_8", 0xa0f2342f2d89d606), ("HUSTR_9", 0x41e3d38a99df727e),
+    ("HUSTR_10", 0x017c700f2d71aa0c), ("HUSTR_11", 0x82bb8739397b2c96), ("HUSTR_12", 0xee2ea11ede74d2f7),
+    ("HUSTR_13", 0xbc66642606163d31), ("HUSTR_14", 0x7926eb95a6f52163), ("HUSTR_15", 0x4ed466abfcb2bf66),
+    ("HUSTR_16", 0x696dc2c4581e26f0), ("HUSTR_17", 0xaf221ef45f546a74), ("HUSTR_18", 0x96a6b454804e46c8),
+    ("HUSTR_19", 0x505b33d3cc882da2), ("HUSTR_20", 0xccfdbdc1ff55705e), ("HUSTR_21", 0x713fbf05995e1ec5),
+    ("HUSTR_22", 0x14bc2acbb65776a7), ("HUSTR_23", 0x24bd37a24d495542), ("HUSTR_24", 0xb6f864c80667a2cc),
+    ("HUSTR_25", 0x4a09e6182789058a), ("HUSTR_26", 0x24afb2f00cd1dacc), ("HUSTR_27", 0x600f21d0d200f391),
+    ("HUSTR_28", 0x0bf29231ff1d6a73), ("HUSTR_29", 0x3b6bb9a5b0b3eaa9), ("HUSTR_30", 0x9206a32237908b76),
+    ("HUSTR_31", 0x4942319398c22adb), ("HUSTR_32", 0x60b76e576745848b), ("PHUSTR_1", 0x44597609f8f5f8fa),
+    ("PHUSTR_2", 0x7de35ad6ba55eaea), ("PHUSTR_3", 0x84eeef20ca204a0b), ("PHUSTR_4", 0xf15934f372638cc5),
+    ("PHUSTR_5", 0x9230792b30dc5f11), ("PHUSTR_6", 0x52bec551354fb9b7), ("PHUSTR_7", 0xb7487bb941d9e58a),
+    ("PHUSTR_8", 0xfafc7df9ba994192), ("PHUSTR_9", 0x8b8bd4b8b449427b), ("PHUSTR_10", 0x1c4eec4500d870cd),
+    ("PHUSTR_11", 0x43b0b396c713437f), ("PHUSTR_12", 0xfa3ec6b599606c1d), ("PHUSTR_13", 0x2ed406fbf03eb384),
+    ("PHUSTR_14", 0xe0d9fc6542e999c6), ("PHUSTR_15", 0x52cb99ac5b0ddaf2), ("PHUSTR_16", 0x6ea5ebcaec7b6030),
+    ("PHUSTR_17", 0xb505578d5758e0d4), ("PHUSTR_18", 0x666cdae6e52d837a), ("PHUSTR_19", 0x6800f87e9a8f2941),
+    ("PHUSTR_20", 0x88a01919cc20fa70), ("PHUSTR_21", 0xa0b3b8652ff47392), ("PHUSTR_22", 0x510579189cd6db36),
+    ("PHUSTR_23", 0x1948ad67079e31ad), ("PHUSTR_24", 0x9ac6789c3b7992fb), ("PHUSTR_25", 0x22dcd1618095b078),
+    ("PHUSTR_26", 0x5b13a63836e974cc), ("PHUSTR_27", 0x07f60b4842102314), ("PHUSTR_28", 0x922a1482c19f2721),
+    ("PHUSTR_29", 0x8290c9840a3c3032), ("PHUSTR_30", 0x213b58c25ef0fc0f), ("PHUSTR_31", 0x6bc35a97eeccd151),
+    ("PHUSTR_32", 0x95f690db2c1200b5), ("THUSTR_1", 0xa75430f0456c532c), ("THUSTR_2", 0xd035f93309d488d1),
+    ("THUSTR_3", 0x4387ed5c50b0b71e), ("THUSTR_4", 0x45f8bce7257e6d3e), ("THUSTR_5", 0x84d251390c3de383),
+    ("THUSTR_6", 0x691a3bbda74a5772), ("THUSTR_7", 0x41386c88bbb3a2f5), ("THUSTR_8", 0xc56bbad20cd3cd2a),
+    ("THUSTR_9", 0x252bc2c18435374e), ("THUSTR_10", 0xab060c794019d521), ("THUSTR_11", 0x0b2234c006d41ab5),
+    ("THUSTR_12", 0x48359d5b9dc8f629), ("THUSTR_13", 0x003f931a88bd2ddb), ("THUSTR_14", 0xbf990776f2d7a289),
+    ("THUSTR_15", 0x2492bb0dbb2ee0a9), ("THUSTR_16", 0x5220d15035956adf), ("THUSTR_17", 0x1c450f03abad6b6f),
+    ("THUSTR_18", 0x119574b4ebb83666), ("THUSTR_19", 0xbfc1024d0b35b0e2), ("THUSTR_20", 0xfbff4e25b31e21df),
+    ("THUSTR_21", 0x5158b80f02ce2017), ("THUSTR_22", 0x8700272ba24722d0), ("THUSTR_23", 0xebcd7089cdbbcf63),
+    ("THUSTR_24", 0xa6d41396b021d707), ("THUSTR_25", 0x432946492e2156a1), ("THUSTR_26", 0x08fd6bc4888a2e65),
+    ("THUSTR_27", 0xd441d9045948b7b1), ("THUSTR_28", 0x1e54b2d32bbd1ace), ("THUSTR_29", 0x5611cd4a423f89e0),
+    ("THUSTR_30", 0x90ebfa3016e9e20a), ("THUSTR_31", 0xbb1da20190bb84f6), ("THUSTR_32", 0xee74fb5676679e57),
+    ("HUSTR_CHATMACRO1", 0x8b4fd8445fb01d8a), ("HUSTR_CHATMACRO2", 0xf8d523cce93af7d0),
+    ("HUSTR_CHATMACRO3", 0x06da6c2c0ecdbad6), ("HUSTR_CHATMACRO4", 0x644fa5acf31077c1),
+    ("HUSTR_CHATMACRO5", 0x739963daf9ddbf65), ("HUSTR_CHATMACRO6", 0x184069c3b2c6ed6d),
+    ("HUSTR_CHATMACRO7", 0x4f453e56db4b5604), ("HUSTR_CHATMACRO8", 0x3cd191c908e07e7b),
+    ("HUSTR_CHATMACRO9", 0xcb489a1a173ac3f0), ("HUSTR_CHATMACRO0", 0x09205907b5b56cda),
+    ("HUSTR_TALKTOSELF1", 0x23fee1f2de2e2ab8), ("HUSTR_TALKTOSELF2", 0xa458507816d932ec),
+    ("HUSTR_TALKTOSELF3", 0xf6876340fcf33cb1), ("HUSTR_TALKTOSELF4", 0xb0307841ae954c7f),
+    ("HUSTR_TALKTOSELF5", 0x161a7fd12c44d38b), ("HUSTR_MESSAGESENT", 0xc69f97b304f12958),
+    ("HUSTR_PLRGREEN", 0xca01ff970a320576), ("HUSTR_PLRINDIGO", 0x5bc8db80debbe9d9),
+    ("HUSTR_PLRBROWN", 0xd4f3cac94cb60ffd), ("HUSTR_PLRRED", 0xb69160549c4b39d6),
+    ("AMSTR_FOLLOWON", 0x5ff4557601e0c3c4), ("AMSTR_FOLLOWOFF", 0xecd6098530d5f61e),
+    ("AMSTR_GRIDON", 0x42d29c868151f25e), ("AMSTR_GRIDOFF", 0xddb6e08dbe274580),
+    ("AMSTR_MARKEDSPOT", 0xdcaf1217a313febb), ("AMSTR_MARKSCLEARED", 0xfa4615ae24f51776),
+    ("STSTR_MUS", 0xaf00a8d42960a74c), ("STSTR_NOMUS", 0xd132c4d169fd77a6), ("STSTR_DQDON", 0x16ab46a2315de1cf),
+    ("STSTR_DQDOFF", 0xe3059e99e29d1eb3), ("STSTR_KFAADDED", 0x096429189fae8831),
+    ("STSTR_FAADDED", 0xdd8c1742513afc31), ("STSTR_NCON", 0x21f41ac663f5b0e4), ("STSTR_NCOFF", 0xa75ef11bda6409fe),
+    ("STSTR_BEHOLD", 0xa488ba7cfa36c580), ("STSTR_BEHOLDX", 0x00c2ae033bb81664),
+    ("STSTR_CHOPPERS", 0x5334bd16cc1d88c0), ("STSTR_CLEV", 0x2af349f059d07c16), ("E1TEXT", 0xb83c808c71de2652),
+    ("E2TEXT", 0x734d5b4f359480ef), ("E3TEXT", 0x9a43650217f57c16), ("E4TEXT", 0x3e2ca3c4ff481ad3),
+    ("C1TEXT", 0x98b1ac961132d4d2), ("C2TEXT", 0x90a58c542cd5074a), ("C3TEXT", 0xc3edd7cc498cfa88),
+    ("C4TEXT", 0x8c5ae8193660c10a), ("C5TEXT", 0x8be056abfae43c22), ("C6TEXT", 0xba4f28140a3fdaea),
+    ("P1TEXT", 0x7ee9db40adc3bc8c), ("P2TEXT", 0xf3a27d13a3aedea1), ("P3TEXT", 0xa72efb7beed48a89),
+    ("P4TEXT", 0xfefc2d0da62688c5), ("P5TEXT", 0xab8862a2aafd1413), ("P6TEXT", 0x9184ee91b1add0e2),
+    ("T1TEXT", 0x9c01a484acaa70ae), ("T2TEXT", 0x01431a64b4ecb392), ("T3TEXT", 0xa2179e2b49478fc2),
+    ("T4TEXT", 0x58f826c73ffd79f6), ("T5TEXT", 0x806fade86e9fbc78), ("T6TEXT", 0x10a42a5d6188268b),
+    ("CC_ZOMBIE", 0x49ae66ee3ea2f9c1), ("CC_SHOTGUN", 0x72ed55cf9a02410a), ("CC_HEAVY", 0xcb04b03539674534),
+    ("CC_IMP", 0x4138fd19c92e9321), ("CC_DEMON", 0x043c6ed0fdeb1108), ("CC_LOST", 0xef647768ae4bbc72),
+    ("CC_CACO", 0xf99db031e425e752), ("CC_HELL", 0x301cf12ab6f25323), ("CC_BARON", 0x0047f7ac1fa83343),
+    ("CC_ARACH", 0x1023296c8f32d33a), ("CC_PAIN", 0xfe34ad313f6e34d4), ("CC_REVEN", 0x965eacfc4a4e83fa),
+    ("CC_MANCU", 0x6cb3b26f788fb993), ("CC_ARCH", 0x5249836c325e650a), ("CC_SPIDER", 0xc387c26f289f6d99),
+    ("CC_CYBER", 0xa5543d99d0831de8), ("CC_HERO", 0xd40731f00331f8f7),
+]
+
+/// The floors behind the texts between levels, with the names that BEX has for them.
+priv const FLOORS: [(str, str); 10] = [
+    ("BGFLATE1", "FLOOR4_8"), ("BGFLATE2", "SFLR6_1"), ("BGFLATE3", "MFLR8_4"), ("BGFLATE4", "MFLR8_3")
+    ("BGFLAT06", "SLIME16"), ("BGFLAT11", "RROCK14"), ("BGFLAT20", "RROCK07"), ("BGFLAT30", "RROCK17")
+    ("BGFLAT15", "RROCK13"), ("BGFLAT31", "RROCK19")
+]
+
+/// The music, without the `D_`.
+priv const TRACKS: [str; 67] = [
+    "E1M1", "E1M2", "E1M3", "E1M4", "E1M5", "E1M6", "E1M7", "E1M8", "E1M9", "E2M1", "E2M2", "E2M3", "E2M4", "E2M5"
+    "E2M6", "E2M7", "E2M8", "E2M9", "E3M1", "E3M2", "E3M3", "E3M4", "E3M5", "E3M6", "E3M7", "E3M8", "E3M9", "INTER"
+    "INTRO", "BUNNY", "VICTOR", "INTROA", "RUNNIN", "STALKS", "COUNTD", "BETWEE", "DOOM", "THE_DA", "SHAWN", "DDTBLU"
+    "IN_CIT", "DEAD", "STLKS2", "THEDA2", "DOOM2", "DDTBL2", "RUNNI2", "DEAD2", "STLKS3", "ROMERO", "SHAWN2", "MESSAG"
+    "COUNT2", "DDTBL3", "AMPIE", "THEDA3", "ADRIAN", "MESSG2", "ROMER2", "TENSE", "SHAWN3", "OPENIN", "EVIL", "ULTIMA"
+    "READ_M", "DM2TTL", "DM2INT"
+]
+
+/// The flags of a thing by name, from the lowest bit on.
+priv const FLAGS: [str; 32] = [
+    "SPECIAL", "SOLID", "SHOOTABLE", "NOSECTOR", "NOBLOCKMAP", "AMBUSH", "JUSTHIT", "JUSTATTACKED", "SPAWNCEILING"
+    "NOGRAVITY", "DROPOFF", "PICKUP", "NOCLIP", "SLIDE", "FLOAT", "TELEPORT", "MISSILE", "DROPPED", "SHADOW", "NOBLOOD"
+    "CORPSE", "INFLOAT", "COUNTKILL", "COUNTITEM", "SKULLFLY", "NOTDMATCH", "TRANSLATION", "TRANSLATION2", "TOUCHY"
+    "BOUNCES", "FRIEND", "TRANSLUCENT"
+]
+
+/// The original items by their sprites, with their numbers in the editor.
+priv const ITEMS: [(str, i32); 37] = [
+    ("BON1", 2014), ("BON2", 2015), ("SOUL", 2013), ("MEGA", 83), ("BKEY", 5), ("YKEY", 6), ("RKEY", 13), ("BSKU", 40)
+    ("YSKU", 39), ("RSKU", 38), ("STIM", 2011), ("MEDI", 2012), ("PINV", 2022), ("PSTR", 2023), ("PINS", 2024)
+    ("SUIT", 2025), ("PMAP", 2026), ("PVIS", 2045), ("CLIP", 2007), ("AMMO", 2048), ("ROCK", 2010), ("BROK", 2046)
+    ("CELL", 2047), ("CELP", 17), ("SHEL", 2008), ("SBOX", 2049), ("BPAK", 8), ("BFUG", 2006), ("MGUN", 2002)
+    ("CSAW", 2005), ("LAUN", 2003), ("PLAS", 2004), ("SHOT", 2001), ("SGN2", 82), ("ARM1", 2018), ("ARM2", 2019)
+    ("", 0)
+]
+
+/// The typed codes by the names of DeHackEd, with the letters of each.
+priv const CODES: [(str, str); 17] = [
+    ("change music", "idmus"), ("chainsaw", "idchoppers"), ("god mode", "iddqd"), ("ammo & keys", "idkfa")
+    ("ammo", "idfa"), ("no clipping 1", "idspispopd"), ("no clipping 2", "idclip"), ("invincibility", "idbeholdv")
+    ("berserk", "idbeholds"), ("invisibility", "idbeholdi"), ("radiation suit", "idbeholdr")
+    ("auto-map", "idbeholda"), ("lite-amp goggles", "idbeholdl"), ("behold menu", "idbehold"), ("level warp", "idclev")
+    ("player position", "idmypos"), ("map cheat", "iddt")
+]

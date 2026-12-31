@@ -1,0 +1,603 @@
+namespace play
+
+// Shared thinking, a rule that a person can turn on for any level. All monsters that are about to act look at the same
+// frozen moment, on all processors: whether they see their target, and which step they could take. They change nothing, so
+// the result does not depend on how many processors there are. Then they act in the usual order, and most of the work is
+// done. They also know the way around walls and through doors to the player. Without the rule nothing here runs, and the
+// game stays as in v1.9. See "Shared thinking" in `docs/modern.md`.
+
+/// The cells of the grid, in units, and how many of them the way to the player is known for on each side.
+priv const SQUARE: i32 = 64
+priv const KNOWN: i32 = 48
+/// The highest step, the lowest opening, in units, and the special of a door that monsters open.
+priv const CLIMB: i32 = 24
+priv const HEADROOM: i32 = 56
+priv const DOOR: i32 = 1
+/// In `Squares.edges`: nothing is in the way, or a wall. From `GATES` on it is a place in `Squares.gates`.
+priv const PASSES: u32 = 0
+priv const WALLED: u32 = 1
+priv const GATES: u32 = 2
+/// The way is measured again after so many tics even if the player stands still, because doors and lifts move.
+priv const FRESH: i32 = 16
+/// How many monsters a processor takes at a time, and how many objects are looked through.
+priv const HEADS: u64 = 128
+
+/// What the rule needs beside the game. All of it follows from the state of the level.
+pub struct Minds {
+    /// Whether the rule is on.
+    pub on: bool = false
+    priv squares: Squares = Squares {}
+    /// How far each square is from the player, at `centre` and `time`.
+    priv field: Vec<i32> = []
+    priv centre: Option<u64> = .None
+    priv time: i32 = 0
+    /// What the monsters thought at `thought`, and for each object which of these is its own, counted from 1.
+    priv thoughts: Vec<Thought> = []
+    priv own: Vec<u32> = []
+    priv thought: i32 = -1
+    /// The solid objects that have moved or come since then: their numbers from 1 by map block, and what they are.
+    priv heads: Vec<u32> = []
+    priv used: Vec<u32> = []
+    priv moved: Vec<Moved> = []
+}
+
+/// A grid over the level, with what lies between the middles of its squares.
+priv struct Squares {
+    priv map: str = ""
+    priv lines: u64 = 0
+    priv x: i32 = 0
+    priv y: i32 = 0
+    priv width: i32 = 0
+    priv height: i32 = 0
+    /// For each square its edges to the east, northeast, north and northwest.
+    priv edges: Vec<u32> = []
+    /// For each edge that two-sided lines cross: how many, and then their numbers.
+    priv gates: Vec<u32> = []
+}
+
+@derive(Copy)
+priv struct Moved {
+    priv id: MobjId
+    priv x: i32
+    priv y: i32
+    priv radius: i32
+    /// The one before it in the same block, counted from 1.
+    priv before: u32
+}
+
+@derive(Copy, Eq)
+priv enum Plan {
+    /// To act as in v1.9.
+    Usual
+    /// To take a step whose place is free.
+    Go
+    /// To take a step that crosses or opens something.
+    Try
+    /// All ways are blocked.
+    Wait
+    /// To fly or slide on by its own speed, to a place that is free.
+    Drift
+}
+
+@derive(Copy)
+priv struct Thought {
+    priv at: u32
+    /// Whom it has looked at, and whether it sees them.
+    priv looked: Option<MobjId> = .None
+    priv sight: bool = false
+    priv plan: Plan = .Usual
+    /// The way, and how many steps it is good for. For the old way the count goes on.
+    priv way: Direction = .East
+    priv steps: i32 = 0
+    /// Where it stood then, and what it would touch after the step.
+    priv x: i32
+    priv y: i32
+    priv place: Place = Place { sector: SectorId { index: 0 }, floor: 0, ceiling: 0, lowest: 0 }
+}
+
+/// Turns the rule on or off for a game, between two tics.
+pub fn use_shared_thinking(mut g: Game, on: bool) { if g.crowd.minds.on != on { g.crowd.minds = Minds { on } } }
+
+/// Lets the monsters think, before a tic.
+pub fn share_thinking(mut g: Game) needs { std.tasks.Tasks } {
+    if !g.crowd.minds.on || g.paused || g.waits || g.multiplayer { return }
+    for block in g.crowd.minds.used { g.crowd.minds.heads[block.to_u64()] = 0 }
+    g.crowd.minds.used.clear()
+    g.crowd.minds.moved.clear()
+    if g.crowd.minds.heads.len() != g.level.blockmap.blocks.len() { g.crowd.minds.heads = Vec.filled(g.level.blockmap.blocks.len(), 0u32) }
+    measure_way(mut g)
+    let all: view Game = g
+    let groups: Vec<u64> = [i for i in 0..(g.mobjs.len() + HEADS - 1) / HEADS]
+    let found = std.tasks.par_map_dynamic(groups, 1) { group => think_together(all, group * HEADS) }
+    g.crowd.minds.own = Vec.filled(g.mobjs.len(), 0u32)
+    g.crowd.minds.thoughts.clear()
+    for thoughts in found {
+        for thought in thoughts {
+            g.crowd.minds.thoughts.push(thought)
+            g.crowd.minds.own[thought.at.to_u64()] = g.crowd.minds.thoughts.len().to_u32()
+        }
+    }
+    g.crowd.minds.thought = g.level.time
+}
+
+/// Forgets what depends on the moment, after going back in time.
+priv fn forget_thoughts(mut m: Minds) {
+    m.centre = .None
+    m.thought = -1
+}
+
+/// What an object has thought for this tic, if it did.
+@inline
+priv fn thought_of(g: Game, at: u64) -> Option<Thought> {
+    let m: view Minds = g.crowd.minds
+    if !m.on || m.thought != g.level.time || at >= m.own.len() || m.own[at] == 0 { return .None }
+    .Some(m.thoughts[m.own[at].to_u64() - 1])
+}
+
+/// Whether an object sees another one. With the rule on it may have looked before.
+priv fn spots(g: Game, id: MobjId, other: MobjId) -> bool {
+    if thought_of(g, id.index.to_u64()) is .Some(t) && t.looked == .Some(other) { return t.sight }
+    sees(g.level, g.mobjs[id.index.to_u64()], g.mobjs[other.index.to_u64()])
+}
+
+/// Remembers a solid object that has come to a place, which nobody could know when they thought.
+@overflow(wrap)
+priv fn note_moved(mut g: Game, id: MobjId) {
+    if !g.crowd.minds.on || g.crowd.minds.thought != g.level.time { return }
+    let m: view Mobj = g.mobjs[id.index.to_u64()]
+    if !m.flags.solid { return }
+    let moved = Moved { id, x: m.x, y: m.y, radius: m.radius, before: 0 }
+    let map: view Blockmap = g.level.blockmap
+    let column = (moved.x - map.x) >> BLOCK_SHIFT
+    let row = (moved.y - map.y) >> BLOCK_SHIFT
+    if column < 0 || column >= map.width || row < 0 || row >= map.height { return }
+    let block = (row * map.width + column).to_u64()
+    if block >= g.crowd.minds.heads.len() { return }
+    moved.before = g.crowd.minds.heads[block]
+    if moved.before == 0 { g.crowd.minds.used.push(block.to_u32()) }
+    g.crowd.minds.moved.push(moved)
+    g.crowd.minds.heads[block] = g.crowd.minds.moved.len().to_u32()
+}
+
+/// Whether something that has moved since then is in the way of an object at a place.
+@overflow(wrap)
+priv fn is_taken_since(g: Game, id: MobjId, x: i32, y: i32) -> bool {
+    let m: view Minds = g.crowd.minds
+    if m.moved.is_empty() { return false }
+    let radius = g.mobjs[id.index.to_u64()].radius
+    let near = blocks_around(Bounds { top: y + radius, bottom: y - radius, left: x - radius, right: x + radius }, g.level.blockmap, REACH)
+    for column in near.left..=near.right {
+        for row in near.bottom..=near.top {
+            loop (next = m.heads[(row * g.level.blockmap.width + column).to_u64()]) {
+                if next == 0 { break }
+                let o = m.moved[next.to_u64() - 1]
+                let reach = o.radius + radius
+                if o.id != id && math.magnitude(o.x - x) < reach && math.magnitude(o.y - y) < reach { return true }
+                continue(o.before)
+            }
+        }
+    }
+    false
+}
+
+/// Lets a monster do what it has thought of. Returns false if it has to find its way as in v1.9.
+@overflow(wrap)
+priv fn follow_thought(mut g: Game, id: MobjId) -> bool {
+    let at = id.index.to_u64()
+    let .Some(t) = thought_of(g, at) else { return false }
+    if t.x != g.mobjs[at].x || t.y != g.mobjs[at].y { return false }
+    match t.plan {
+        .Usual | .Drift => return false
+        .Wait => {
+            // It may shoot instead.
+            g.mobjs[at].move_count = 0
+            return true
+        }
+        _ => {}
+    }
+    g.mobjs[at].move_dir = .Some(t.way)
+    g.mobjs[at].move_count = t.steps
+    if t.plan == .Try { return take_step(mut g, id) }
+    let speed = speed_of(g, g.mobjs[at].kind)
+    let x = t.x + speed * STEP_X[t.way.index()]
+    let y = t.y + speed * STEP_Y[t.way.index()]
+    if is_taken_since(g, id, x, y) {
+        // Somebody was faster. The next thought finds another way.
+        g.mobjs[at].move_count = 0
+        return true
+    }
+    unlink(mut g, id)
+    g.mobjs[at].floor = t.place.floor
+    g.mobjs[at].ceiling = t.place.ceiling
+    g.mobjs[at].x = x
+    g.mobjs[at].y = y
+    g.mobjs[at].sector = t.place.sector
+    link(mut g, id)
+    g.mobjs[at].flags.in_float = false
+    if !g.mobjs[at].flags.float { g.mobjs[at].z = t.place.floor }
+    true
+}
+
+/// What `test_place` would find for a move by an object's own speed, if that is known and still true.
+@overflow(wrap)
+priv fn known_place(mut g: Game, id: MobjId, x: i32, y: i32) -> Option<Place> {
+    let at = id.index.to_u64()
+    let .Some(t) = thought_of(g, at) else { return .None }
+    let m: view Mobj = g.mobjs[at]
+    if t.plan != .Drift || t.x != m.x || t.y != m.y || x != t.x + m.momx || y != t.y + m.momy { return .None }
+    if is_taken_since(g, id, x, y) { return .None }
+    g.last_tested = id
+    g.last_floor = t.place.floor
+    g.last_ceiling = t.place.ceiling
+    g.last_specials.clear()
+    g.last_specials_spent = false
+    g.lowest_ceiling = .None
+    .Some(t.place)
+}
+
+/// What some of the objects think, from number `first` on.
+priv fn think_together(g: Game, first: u64) -> Vec<Thought> {
+    let out: Vec<Thought> = []
+    for at in first..std.num.min(first + HEADS, g.mobjs.len()) {
+        let m: view Mobj = g.mobjs[at]
+        if (m.momx != 0 || m.momy != 0) && !m.removed && m.player is .None {
+            if drift(g, at) is .Some(thought) { out.push(thought) }
+            continue
+        }
+        if m.tics != 1 || m.removed || m.health <= 0 || m.player is .Some(_) { continue }
+        let .Some(state) = m.state else { continue }
+        let .Some(next) = g.tables.state(state).next else { continue }
+        match g.tables.state(next).action {
+            .Object(.Look) => out.push(watch(g, at))
+            .Object(.Chase) | .Object(.HoofChase) | .Object(.MetalChase) | .Object(.LegsChase) => out.push(hunt(g, at))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where something flies or slides to, if its way is free. Longer moves are made in two parts.
+@overflow(wrap)
+priv fn drift(g: Game, at: u64) -> Option<Thought> {
+    let m: view Mobj = g.mobjs[at]
+    let most = MOST_MOMENTUM / 2
+    if m.flags.skull_fly || m.flags.no_clip || math.magnitude(m.momx) > most || math.magnitude(m.momy) > most { return .None }
+    let (plan, place) = weigh_place(g, at, m.x + m.momx, m.y + m.momy)
+    if plan == .Go { .Some(Thought { at: at.to_u32(), x: m.x, y: m.y, plan: .Drift, place }) } else { .None }
+}
+
+/// One that stands and waits looks at whoever it would notice.
+priv fn watch(g: Game, at: u64) -> Thought {
+    let m: view Mobj = g.mobjs[at]
+    let out = Thought { at: at.to_u32(), x: m.x, y: m.y }
+    let noise = g.level.sectors[m.sector.index.to_u64()].noise
+    if noise is .Some(source) && g.mobjs[source.index.to_u64()].flags.shootable && !m.flags.ambush { return out }
+    if g.players[g.viewpoint].mobj is .Some(body) {
+        out.looked = .Some(body)
+        out.sight = sees(g.level, m, g.mobjs[body.index.to_u64()])
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn hunt(g: Game, at: u64) -> Thought {
+    let m: view Mobj = g.mobjs[at]
+    let out = Thought { at: at.to_u32(), x: m.x, y: m.y }
+    let .Some(target) = m.target else { return out }
+    let prey: view Mobj = g.mobjs[target.index.to_u64()]
+    if !prey.flags.shootable { return out }
+    let info = g.tables.kind(m.kind)
+    let speed = speed_of(g, m.kind)
+    let is_near = distance_between(m, prey) < g.tables.more(m.kind).reach - CLAWS_IN + g.tables.kind(prey.kind).radius
+    if info.melee is .Some(_) && is_near || info.missile is .Some(_) && (g.fast || m.move_count == 0) {
+        out.looked = .Some(target)
+        out.sight = sees(g.level, m, prey)
+    }
+    // It is about to bite.
+    if out.sight && is_near && info.melee is .Some(_) { return out }
+    // Shots that fly on as monsters, and those in the air that have to rise or sink, keep to v1.9.
+    if m.flags.skull_fly || m.flags.no_clip || info.speed == 0 { return out }
+
+    // The way that it goes already is good for some more steps.
+    if m.move_count > 0 && !m.flags.just_attacked && m.move_dir is .Some(way) {
+        let (plan, place) = weigh_step(g, at, way, speed)
+        if plan == .Usual { return out }
+        if plan != .Wait {
+            out.plan = plan
+            out.way = way
+            out.steps = m.move_count - 1
+            out.place = place
+            return out
+        }
+    }
+
+    let s: view Squares = g.crowd.minds.squares
+    let field: view Vec<i32> = g.crowd.minds.field
+    let here = s.square_at(m.x, m.y)
+    let knows = g.players[g.viewpoint].mobj == .Some(target) && here is .Some(square) && field[square] < NOWHERE
+    // Small differences between them, which change after a while, so that they spread out.
+    let whim = (at.to_u32() * 0x9e3779b1) ^ (g.level.time.to_u32() >> 6) * 0x85ebca6b
+    let scores: [i32; 8] = [0; 8]
+    for i in 0u64..8 {
+        let x = m.x + SQUARE * STEP_X[i]
+        let y = m.y + SQUARE * STEP_Y[i]
+        let score = math.distance((prey.x >> 16) - (x >> 16), (prey.y >> 16) - (y >> 16))
+        if knows && here is .Some(square) {
+            let to = s.beside(square, i)
+            if to is .Some(other) && field[other] < NOWHERE && s.is_open(g.level, square, i) {
+                // Close by the straight way decides, farther away the way on foot.
+                score = score / 4 + field[other] * SQUARE / STRAIGHT_WAY
+            } else { score += 4000 }
+        }
+        if m.move_dir is .Some(old) {
+            let turn = (i + 8 - old.index()) % 8
+            score += std.num.min(turn, 8 - turn).to_i32() * 8
+            if turn == 4 { score += 200 }
+        }
+        scores[i] = score + (whim >> (i * 3).to_u32() & 7).to_i32() * 6
+    }
+    let steps = ((whim >> 24) & 7).to_i32()
+    for _ in 0u64..8 {
+        let best: u64 = 0
+        for i in 1u64..8 { if scores[i] < scores[best] { best = i } }
+        scores[best] = i32.MAX
+        let way: Direction = std.arena.Ordinal.of(best)
+        let (plan, place) = weigh_step(g, at, way, speed)
+        if plan == .Usual { return out }
+        if plan == .Wait { continue }
+        out.plan = plan
+        out.way = way
+        out.steps = steps
+        out.place = place
+        return out
+    }
+    out.plan = .Wait
+    out
+}
+
+/// What a step in a direction would lead to.
+@overflow(wrap)
+priv fn weigh_step(g: Game, at: u64, way: Direction, speed: i32) -> (Plan, Place) {
+    weigh_place(g, at, g.mobjs[at].x + speed * STEP_X[way.index()], g.mobjs[at].y + speed * STEP_Y[way.index()])
+}
+
+/// What a move to a place would lead to, by the rules of `try_move` and `test_place`, without doing anything.
+@overflow(wrap)
+priv fn weigh_place(g: Game, at: u64, x: i32, y: i32) -> (Plan, Place) {
+    let m: view Mobj = g.mobjs[at]
+    let barred = if m.flags.missile { 0 } else { IMPASSABLE | PLAYERS_ONLY }
+    let box = box_around(m, x, y)
+    let sector = sector_at(g.level, x, y)
+    let ground: view Sector = g.level.sectors[sector.index.to_u64()]
+    let place = Place { sector, floor: ground.floor, ceiling: ground.ceiling, lowest: ground.floor }
+    // The lines come first here, because they lie closer together in memory.
+    let map: view Blockmap = g.level.blockmap
+    let special = false
+    let moves = ground.mover is .Some(_) || ground.over is .Some(_)
+    let touched = blocks_around(box, map, 0)
+    for column in touched.left..=touched.right {
+        for row in touched.bottom..=touched.top {
+            for id in map.blocks[(row * map.width + column).to_u64()] {
+                let line: view Line = g.level.lines[id.index.to_u64()]
+                if !touches(g.level, line, box) { continue }
+                let .Some(behind) = line.back_sector else { return (.Wait, place) }
+                if line.flags & barred != 0 { return (.Wait, place) }
+                let front: view Sector = g.level.sectors[line.front_sector.index.to_u64()]
+                let back: view Sector = g.level.sectors[behind.index.to_u64()]
+                place.ceiling = std.num.min(place.ceiling, std.num.min(front.ceiling, back.ceiling))
+                place.floor = std.num.max(place.floor, std.num.max(front.floor, back.floor))
+                place.lowest = std.num.min(place.lowest, std.num.min(front.floor, back.floor))
+                if line.special != 0 { special = true }
+                if front.mover is .Some(_) || back.mover is .Some(_) || front.over is .Some(_) || back.over is .Some(_) { moves = true }
+            }
+        }
+    }
+    let near = blocks_around(box, map, REACH)
+    for column in near.left..=near.right {
+        for row in near.bottom..=near.top {
+            loop (next: Option<MobjId> = map.mobjs[(row * map.width + column).to_u64()]) {
+                let .Some(id) = next else { break }
+                let o: view Mobj = g.mobjs[id.index.to_u64()]
+                let reach = o.radius + m.radius
+                if math.magnitude(o.x - x) < reach && math.magnitude(o.y - y) < reach && id.index.to_u64() != at
+                    && (o.flags.solid || m.flags.missile && (o.flags.shootable || o.flags.special)) {
+                    return (.Wait, place)
+                }
+                continue(o.block_next)
+            }
+        }
+    }
+    let fits = place.ceiling - place.floor >= m.height
+    let reaches = fits && place.ceiling - m.z >= m.height && place.floor - m.z <= MOST_STEP
+    // One in the air first rises or sinks to the opening.
+    if !reaches && fits && m.flags.float { return (.Usual, place) }
+    if special || moves { return (.Try, place) }
+    if !reaches || !m.flags.dropoff && !m.flags.float && place.floor - place.lowest > MOST_STEP { return (.Wait, place) }
+    (.Go, place)
+}
+
+/// The square of a point, if it is in the grid.
+@overflow(wrap)
+priv fn Squares.square_at(s: Squares, x: i32, y: i32) -> Option<u64> {
+    let column = ((x >> 16) - s.x) >> 6
+    let row = ((y >> 16) - s.y) >> 6
+    if column < 0 || column >= s.width || row < 0 || row >= s.height { return .None }
+    .Some((row * s.width + column).to_u64())
+}
+
+/// The square beside one, in the order of `Direction`.
+@inline
+priv fn Squares.beside(s: Squares, square: u64, way: u64) -> Option<u64> {
+    let column = square.to_i32() % s.width + sign(STEP_X[way])
+    let row = square.to_i32() / s.width + sign(STEP_Y[way])
+    if column < 0 || column >= s.width || row < 0 || row >= s.height { return .None }
+    .Some((row * s.width + column).to_u64())
+}
+
+/// Whether a monster gets from a square to the one beside it, which has to be there. The way back is the same.
+priv fn Squares.is_open(s: Squares, l: Level, square: u64, way: u64) -> bool {
+    let from = square
+    if way >= 4 { if s.beside(square, way) is .Some(other) { from = other } }
+    let edge = s.edges[from * 4 + way % 4]
+    if edge < GATES { return edge == PASSES }
+    let at = (edge - GATES).to_u64()
+    for i in at + 1..=at + s.gates[at].to_u64() {
+        if !lets_through(l, l.lines[s.gates[i].to_u64()]) { return false }
+    }
+    true
+}
+
+/// Whether a monster gets over a line now, or opens it.
+priv fn lets_through(l: Level, line: Line) -> bool {
+    let .Some(behind) = line.back_sector else { return false }
+    if line.flags & (IMPASSABLE | PLAYERS_ONLY) != 0 { return false }
+    let front: view Sector = l.sectors[line.front_sector.index.to_u64()]
+    let back: view Sector = l.sectors[behind.index.to_u64()]
+    if math.magnitude((front.floor >> 16) - (back.floor >> 16)) > CLIMB { return false }
+    line.special == DOOR || (std.num.min(front.ceiling, back.ceiling) >> 16) - (std.num.max(front.floor, back.floor) >> 16) >= HEADROOM
+}
+
+/// The squares that the way starts from: those around a point whose middle can be reached from there.
+priv fn first_squares(l: Level, s: Squares, x: i32, y: i32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let map: view Blockmap = l.blockmap
+    let (column, row) = (((x >> 16) - s.x) >> 6, ((y >> 16) - s.y) >> 6)
+    for to_column in std.num.max(column - 1, 0)..=std.num.min(column + 1, s.width - 1) {
+        for to_row in std.num.max(row - 1, 0)..=std.num.min(row + 1, s.height - 1) {
+            let (end_x, end_y) = (s.x + to_column * SQUARE + SQUARE / 2, s.y + to_row * SQUARE + SQUARE / 2)
+            let free = true
+            for across in std.num.max(column - 1, 0) / 2..=std.num.min(column + 1, s.width - 1) / 2 {
+                for up in std.num.max(row - 1, 0) / 2..=std.num.min(row + 1, s.height - 1) / 2 {
+                    for id in map.blocks[(up * map.width + across).to_u64()] {
+                        let line: view Line = l.lines[id.index.to_u64()]
+                        if free && crosses_way(l, line, x >> 16, y >> 16, end_x, end_y) && !lets_through(l, line) { free = false }
+                    }
+                }
+            }
+            if free { out.push((to_row * s.width + to_column).to_u64()) }
+        }
+    }
+    out
+}
+
+/// Measures the way to the player from the squares around them, if it could have changed.
+priv fn measure_way(mut g: Game) needs { std.tasks.Tasks } {
+    let l: view Level = g.level
+    if g.crowd.minds.squares.map != l.name || g.crowd.minds.squares.lines != l.lines.len() {
+        let squares = squares_of(l)
+        g.crowd.minds.field = Vec.filled(squares.edges.len() / 4, NOWHERE)
+        g.crowd.minds.squares = move squares
+        g.crowd.minds.centre = .None
+    }
+    let .Some(body) = g.players[g.viewpoint].mobj else { return }
+    let m: view Mobj = g.mobjs[body.index.to_u64()]
+    let centre = g.crowd.minds.squares.square_at(m.x, m.y)
+    if centre == g.crowd.minds.centre && g.level.time % FRESH != 0 { return }
+    g.crowd.minds.centre = centre
+    let field = std.mem.take(mut g.crowd.minds.field)
+    let (x, y) = (m.x, m.y)
+    way_on_foot(g.level, g.crowd.minds.squares, first_squares(g.level, g.crowd.minds.squares, x, y), mut field)
+    g.crowd.minds.field = move field
+}
+
+/// How far the squares are from one on foot, as `walking_field` counts, up to `KNOWN` straight squares away.
+priv fn way_on_foot(l: Level, s: Squares, starts: Vec<u64>, mut field: Vec<i32>) {
+    for far in mut field { far = NOWHERE }
+    let lists: Vec<Vec<u32>> = [[] for _ in 0u64..8]
+    for start in starts {
+        field[start] = 0
+        lists[0].push(start.to_u32())
+    }
+    let waiting = starts.len()
+    let far: i32 = 0
+    while waiting > 0 && far <= KNOWN * STRAIGHT_WAY {
+        let now = std.mem.take(mut lists[(far % 8).to_u64()])
+        for square in now {
+            waiting -= 1
+            let at = square.to_u64()
+            if field[at] != far { continue }
+            for way in 0u64..8 {
+                let .Some(to) = s.beside(at, way) else { continue }
+                let there = far + if way % 2 == 0 { STRAIGHT_WAY } else { SLANT_WAY }
+                if there >= field[to] || !s.is_open(l, at, way) { continue }
+                field[to] = there
+                lists[(there % 8).to_u64()].push(to.to_u32())
+                waiting += 1
+            }
+        }
+        far += 1
+    }
+}
+
+/// Lays the grid over a level. It only depends on where the lines are.
+priv fn squares_of(l: Level) -> Squares needs { std.tasks.Tasks } {
+    let map: view Blockmap = l.blockmap
+    let out = Squares { map: l.name.clone(), lines: l.lines.len(), x: map.x >> 16, y: map.y >> 16, width: map.width * 2, height: map.height * 2 }
+    let empty: view Squares = out
+    let rows: Vec<i32> = [row for row in 0..out.height]
+    let made = std.tasks.par_map_dynamic(rows, 4) { row => row_of_squares(l, empty, row) }
+    let edges: Vec<u32> = []
+    let gates: Vec<u32> = []
+    for (some, lines) in made {
+        let first = gates.len().to_u32()
+        for edge in some { edges.push(if edge < GATES { edge } else { edge + first }) }
+        for line in lines { gates.push(line) }
+    }
+    out.edges = move edges
+    out.gates = move gates
+    out
+}
+
+priv fn row_of_squares(l: Level, s: Squares, row: i32) -> (Vec<u32>, Vec<u32>) {
+    let edges: Vec<u32> = []
+    let gates: Vec<u32> = []
+    let map: view Blockmap = l.blockmap
+    for column in 0..s.width {
+        for way in 0u64..4 {
+            let to_column = column + sign(STEP_X[way])
+            let to_row = row + sign(STEP_Y[way])
+            if to_column < 0 || to_column >= s.width || to_row >= s.height {
+                edges.push(WALLED)
+                continue
+            }
+            let (x, y) = (s.x + column * SQUARE + SQUARE / 2, s.y + row * SQUARE + SQUARE / 2)
+            let (end_x, end_y) = (s.x + to_column * SQUARE + SQUARE / 2, s.y + to_row * SQUARE + SQUARE / 2)
+            let crossed: Vec<u32> = []
+            let walled = false
+            for across in std.num.min(column, to_column) / 2..=std.num.max(column, to_column) / 2 {
+                for up in row / 2..=to_row / 2 {
+                    let block = (up * map.width + across).to_u64()
+                    if block >= map.blocks.len() { continue }
+                    for id in map.blocks[block] {
+                        let line: view Line = l.lines[id.index.to_u64()]
+                        if walled || crossed.contains(id.index) || !crosses_way(l, line, x, y, end_x, end_y) { continue }
+                        if line.back_sector is .None || line.flags & (IMPASSABLE | PLAYERS_ONLY) != 0 { walled = true } else { crossed.push(id.index) }
+                    }
+                }
+            }
+            if walled { edges.push(WALLED) } else if crossed.is_empty() { edges.push(PASSES) } else {
+                edges.push(GATES + gates.len().to_u32())
+                gates.push(crossed.len().to_u32())
+                for line in crossed { gates.push(line) }
+            }
+        }
+    }
+    (edges, gates)
+}
+
+/// Whether a line and the way between two points meet, in units. Touching counts.
+priv fn crosses_way(l: Level, line: Line, x: i32, y: i32, end_x: i32, end_y: i32) -> bool {
+    let vector = line_vector(l, line)
+    let (ax, ay) = ((vector.x >> 16).to_i64(), (vector.y >> 16).to_i64())
+    let (dx, dy) = ((vector.dx >> 16).to_i64(), (vector.dy >> 16).to_i64())
+    let (px, py) = (x.to_i64(), y.to_i64())
+    let (wx, wy) = (end_x.to_i64() - px, end_y.to_i64() - py)
+    let one = dx * (py - ay) - dy * (px - ax)
+    let other = dx * (end_y.to_i64() - ay) - dy * (end_x.to_i64() - ax)
+    let start = wx * (ay - py) - wy * (ax - px)
+    let end = wx * (ay + dy - py) - wy * (ax + dx - px)
+    let apart = one > 0 && other > 0 || one < 0 && other < 0 || start > 0 && end > 0 || start < 0 && end < 0
+    // On one straight line they only meet if their boxes do.
+    !apart && (one != 0 || other != 0 || std.num.max(ax, ax + dx) >= std.num.min(px, px + wx) && std.num.min(ax, ax + dx) <= std.num.max(px, px + wx)
+        && std.num.max(ay, ay + dy) >= std.num.min(py, py + wy) && std.num.min(ay, ay + dy) <= std.num.max(py, py + wy))
+}

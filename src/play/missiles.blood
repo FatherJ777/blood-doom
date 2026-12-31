@@ -1,0 +1,174 @@
+namespace play
+
+// The rules are those of "Projectiles" in docs/behaviour/weapons.md, and of "Missiles" in
+// docs/behaviour/monsters.md.
+
+/// From one ray of the BFG to the next, 2.25 degrees.
+priv const SPRAY_TURN: u32 = 26843545
+
+/// Fires a missile at what the player's body aims at, or straight ahead.
+@overflow(wrap)
+priv fn fire_missile(mut g: Game, shooter: MobjId, kind: Kind) -> MobjId {
+    let from = shooter.index.to_u64()
+    let aimed = aim_around(mut g, shooter)
+    let angle = if aimed is .Some(found) { found.angle } else { g.mobjs[from].angle }
+    let slope = if aimed is .Some(found) { found.slope } else { 0 }
+    let id = add_missile(mut g, shooter, kind)
+    launch(mut g, id, angle, math.multiply(speed_of(g, kind), slope))
+    id
+}
+
+/// Fires a monster's missile. It flies as many units above the target's feet as it starts above those of
+/// the monster. Without a target it flies to the middle of the map.
+@overflow(wrap)
+priv fn throw_missile(mut g: Game, shooter: MobjId, target: Option<MobjId>, kind: Kind) -> MobjId {
+    let x: i32 = 0
+    let y: i32 = 0
+    let z: i32 = 0
+    let hides = false
+    if target is .Some(prey) {
+        let t: view Mobj = g.mobjs[prey.index.to_u64()]
+        x = t.x
+        y = t.y
+        z = t.z
+        hides = t.flags.shadow
+    }
+    throw_missile_to(mut g, shooter, x, y, z, hides, kind)
+}
+
+/// The same with a place for a target.
+@overflow(wrap)
+priv fn throw_missile_to(mut g: Game, shooter: MobjId, x: i32, y: i32, z: i32, hides: bool, kind: Kind) -> MobjId {
+    let id = add_missile(mut g, shooter, kind)
+    let from = shooter.index.to_u64()
+    let angle = math.angle(g.mobjs[from].x, g.mobjs[from].y, x, y)
+    if hides { angle += spread(mut g).to_u32() << 20 }
+    let away = math.distance(x - g.mobjs[from].x, y - g.mobjs[from].y)
+    let flight = flight_time(away, speed_of(g, kind))
+    launch(mut g, id, angle, (z - g.mobjs[from].z) / flight)
+    id
+}
+
+/// The tics that a missile needs, at least 1. Only a mod makes one that stands still.
+priv fn flight_time(away: i32, speed: i32) -> i32 { if speed <= 0 { 1 } else { std.num.max(away / speed, 1) } }
+
+/// Gives a missile another direction, but not another climb.
+@overflow(wrap)
+priv fn turn_missile(mut g: Game, id: MobjId, turn: u32) {
+    let at = id.index.to_u64()
+    g.mobjs[at].angle += turn
+    fly_ahead(mut g.mobjs[at], speed_of(g, g.mobjs[at].kind))
+}
+
+priv fn fly_ahead(mut m: Mobj, speed: i32) {
+    m.momx = math.multiply(speed, math.cosine(table_index(m.angle)))
+    m.momy = math.multiply(speed, math.SINE[table_index(m.angle)])
+}
+
+@overflow(wrap)
+priv fn add_missile(mut g: Game, shooter: MobjId, kind: Kind) -> MobjId {
+    let from = shooter.index.to_u64()
+    let id = spawn_mobj(mut g, g.mobjs[from].x, g.mobjs[from].y, kind)
+    let at = id.index.to_u64()
+    g.mobjs[at].z = g.mobjs[from].z + 32 * UNIT
+    if g.tables.kind(kind).see_sound is .Some(sound) { start_sound(mut g, sound, .Mobj(id)) }
+    g.mobjs[at].target = .Some(shooter)
+    id
+}
+
+@overflow(wrap)
+priv fn launch(mut g: Game, id: MobjId, angle: u32, momz: i32) {
+    let at = id.index.to_u64()
+    let speed = speed_of(g, g.mobjs[at].kind)
+    g.mobjs[at].angle = angle
+    fly_ahead(mut g.mobjs[at], speed)
+    g.mobjs[at].momz = momz
+    vary_tics(mut g, id)
+
+    // Half a step, through anything. Only the place itself is tested.
+    g.mobjs[at].x += g.mobjs[at].momx >> 1
+    g.mobjs[at].y += g.mobjs[at].momy >> 1
+    g.mobjs[at].z += g.mobjs[at].momz >> 1
+    let x = g.mobjs[at].x
+    let y = g.mobjs[at].y
+    if !try_move(mut g, id, x, y).free { explode(mut g, id) }
+}
+
+/// Whether an object at a tested place stops a missile, which then has hurt it.
+@overflow(wrap)
+priv fn stops_missile(mut g: Game, id: MobjId, other: MobjId) -> bool {
+    let missile: view Mobj = g.mobjs[id.index.to_u64()]
+    let o: view Mobj = g.mobjs[other.index.to_u64()]
+    if missile.z > o.z + o.height || missile.z + missile.height < o.z { return false }
+    let shooter = g.mobjs[id.index.to_u64()].target
+    if shooter == .Some(other) { return false }
+    // Monsters of one kind do not hurt each other this way.
+    if o.kind != .Player && !g.tables.amounts.infighting && shooter is .Some(from) && are_alike(g, g.mobjs[from.index.to_u64()].kind, o.kind) { return true }
+    if !o.flags.shootable { return o.flags.solid }
+    let most = g.tables.kind(missile.kind).damage
+    if missile.has(RIPS) {
+        rip_through(mut g, id, other, shooter, most)
+        return false
+    }
+    let points = (random(mut g) % 8 + 1) * most
+    damage_mobj(mut g, other, .Some(id), shooter, points)
+    true
+}
+
+/// Barons and hell knights count as one kind.
+priv fn are_alike(g: Game, a: Kind, b: Kind) -> bool {
+    let (one, other) = (g.tables.more(a).missile_group, g.tables.more(b).missile_group)
+    if one < 0 || other < 0 { return false }
+    a == b || one != 0 && one == other
+}
+
+/// What a missile does to whom it flies through.
+@overflow(wrap)
+priv fn rip_through(mut g: Game, id: MobjId, other: MobjId, shooter: Option<MobjId>, most: i32) {
+    let at = id.index.to_u64()
+    let points = ((random(mut g) & 3) + 2) * most
+    if !g.mobjs[other.index.to_u64()].flags.no_blood {
+        let (x, y, z) = (g.mobjs[at].x, g.mobjs[at].y, g.mobjs[at].z)
+        spawn_blood(mut g, x, y, z, points)
+    }
+    if g.tables.more(g.mobjs[at].kind).rip_sound is .Some(sound) { start_sound(mut g, sound, .Mobj(id)) }
+    damage_mobj(mut g, other, .Some(id), shooter, points)
+}
+
+/// Ends the flight of a missile that something has stopped. It vanishes in front of a sky.
+priv fn stop_missile(mut g: Game, id: MobjId) {
+    if g.lowest_ceiling is .Some(line) && is_sky_behind(g.level, line, g.mobjs[id.index.to_u64()].z) {
+        remove_mobj(mut g, id)
+    } else {
+        explode(mut g, id)
+    }
+}
+
+priv fn explode(mut g: Game, id: MobjId) {
+    let at = id.index.to_u64()
+    let info = g.tables.kind(g.mobjs[at].kind)
+    g.mobjs[at].momx = 0
+    g.mobjs[at].momy = 0
+    g.mobjs[at].momz = 0
+    set_mobj_state(mut g, id, info.death)
+    vary_tics(mut g, id)
+    g.mobjs[at].flags.missile = false
+    if info.death_sound is .Some(sound) { start_sound(mut g, sound, .Mobj(id)) }
+}
+
+/// What an exploding ball of the BFG does: 40 rays, from its shooter and along its flight, hurt whatever they
+/// find.
+@overflow(wrap)
+priv fn spray(mut g: Game, id: MobjId) {
+    let .Some(shooter) = g.mobjs[id.index.to_u64()].target else { return }
+    let first = g.mobjs[id.index.to_u64()].angle - HALF_TURN / 4
+    for i in 0u32..40 {
+        let .Some(found) = aim(mut g, shooter, first + i * SPRAY_TURN, AIM_RANGE) else { continue }
+        let to = found.target.index.to_u64()
+        let flash = spawn_mobj(mut g, g.mobjs[to].x, g.mobjs[to].y, .Extrabfg)
+        g.mobjs[flash.index.to_u64()].z = g.mobjs[to].z + (g.mobjs[to].height >> 2)
+        let points: i32 = 0
+        for _ in 0..15 { points += (random(mut g) & 7) + 1 }
+        damage_mobj(mut g, found.target, .Some(shooter), .Some(shooter), points)
+    }
+}

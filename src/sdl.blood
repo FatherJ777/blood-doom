@@ -1,0 +1,865 @@
+namespace sdl
+
+pub extern service Sdl {
+    fn init(flags: u32) -> i32 = "SDL_Init";
+    fn quit() -> () = "SDL_Quit";
+    fn error() -> std.ffi.CStr = "SDL_GetError";
+    fn driver() -> std.ffi.CStr = "SDL_GetCurrentVideoDriver";
+    fn create_window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Option<std.ffi.MutPtr<u8>> = "SDL_CreateWindow";
+    fn create_renderer(window: std.ffi.MutPtr<u8>, index: i32, flags: u32) -> Option<std.ffi.MutPtr<u8>> = "SDL_CreateRenderer";
+    fn destroy_window(window: std.ffi.MutPtr<u8>) -> () = "SDL_DestroyWindow";
+    fn gl_wish(name: i32, value: i32) -> i32 = "SDL_GL_SetAttribute";
+    fn gl_context(window: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "SDL_GL_CreateContext";
+    fn gl_drop(context: std.ffi.MutPtr<u8>) -> () = "SDL_GL_DeleteContext";
+    fn gl_address(name: std.ffi.CStr) -> u64 = "SDL_GL_GetProcAddress";
+    fn gl_sync(on: i32) -> i32 = "SDL_GL_SetSwapInterval";
+    fn gl_size(window: std.ffi.MutPtr<u8>, @ptr mut w: [i32], @ptr mut h: [i32]) -> () = "SDL_GL_GetDrawableSize";
+    fn gl_show(window: std.ffi.MutPtr<u8>) -> () = "SDL_GL_SwapWindow";
+    fn destroy_renderer(renderer: std.ffi.MutPtr<u8>) -> () = "SDL_DestroyRenderer";
+    fn create_texture(renderer: std.ffi.MutPtr<u8>, format: u32, access: i32, w: i32, h: i32) -> Option<std.ffi.MutPtr<u8>> = "SDL_CreateTexture";
+    fn update_texture(texture: std.ffi.MutPtr<u8>, rect: Option<std.ffi.Ptr<u8>>, @ptr pixels: [u32], pitch: i32) -> i32 = "SDL_UpdateTexture";
+    fn lock_texture(texture: std.ffi.MutPtr<u8>, area: Option<std.ffi.Ptr<u8>>, @ptr mut pixels: [u64], @ptr mut pitch: [i32]) -> i32 = "SDL_LockTexture";
+    fn unlock_texture(texture: std.ffi.MutPtr<u8>) -> () = "SDL_UnlockTexture";
+    /// The place is x, y, width and height.
+    fn copy(renderer: std.ffi.MutPtr<u8>, texture: std.ffi.MutPtr<u8>, from: Option<std.ffi.Ptr<u8>>, @ptr to: [i32]) -> i32 = "SDL_RenderCopy";
+    fn clear(renderer: std.ffi.MutPtr<u8>) -> i32 = "SDL_RenderClear";
+    fn set_target(renderer: std.ffi.MutPtr<u8>, texture: Option<std.ffi.MutPtr<u8>>) -> i32 = "SDL_SetRenderTarget";
+    fn scale_mode(texture: std.ffi.MutPtr<u8>, mode: i32) -> i32 = "SDL_SetTextureScaleMode";
+    fn destroy_texture(texture: std.ffi.MutPtr<u8>) -> () = "SDL_DestroyTexture";
+    fn output_size(renderer: std.ffi.MutPtr<u8>, @ptr mut w: [i32], @ptr mut h: [i32]) -> i32 = "SDL_GetRendererOutputSize";
+    fn window_flags(window: std.ffi.MutPtr<u8>) -> u32 = "SDL_GetWindowFlags";
+    fn set_fullscreen(window: std.ffi.MutPtr<u8>, flags: u32) -> i32 = "SDL_SetWindowFullscreen";
+    fn display_of(window: std.ffi.MutPtr<u8>) -> i32 = "SDL_GetWindowDisplayIndex";
+    fn display_mode(display: i32, @ptr mut mode: [u64]) -> i32 = "SDL_GetCurrentDisplayMode";
+    fn set_sync(renderer: std.ffi.MutPtr<u8>, on: i32) -> i32 = "SDL_RenderSetVSync";
+    fn set_hint(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "SDL_SetHint";
+    fn counter() -> u64 = "SDL_GetPerformanceCounter";
+    fn frequency() -> u64 = "SDL_GetPerformanceFrequency";
+    fn pump() -> () = "SDL_PumpEvents";
+    fn peep(@ptr mut events: [u64], count: i32, action: i32, first: u32, last: u32) -> i32 = "SDL_PeepEvents";
+    fn flush(renderer: std.ffi.MutPtr<u8>) -> i32 = "SDL_RenderFlush";
+    fn present(renderer: std.ffi.MutPtr<u8>) -> () = "SDL_RenderPresent";
+    fn poll_event(@ptr mut event: [u64]) -> i32 = "SDL_PollEvent";
+    fn capture_mouse(on: i32) -> i32 = "SDL_SetRelativeMouseMode";
+    fn show_cursor(on: i32) -> i32 = "SDL_ShowCursor";
+    fn open_pad(index: i32) -> Option<std.ffi.MutPtr<u8>> = "SDL_GameControllerOpen";
+    fn close_pad(pad: std.ffi.MutPtr<u8>) -> () = "SDL_GameControllerClose";
+    fn is_attached(pad: std.ffi.MutPtr<u8>) -> i32 = "SDL_GameControllerGetAttached";
+    fn axis(pad: std.ffi.MutPtr<u8>, number: i32) -> i16 = "SDL_GameControllerGetAxis";
+    fn pad_type(pad: std.ffi.MutPtr<u8>) -> i32 = "SDL_GameControllerGetType";
+    fn rumble(pad: std.ffi.MutPtr<u8>, low: u16, high: u16, milliseconds: u32) -> i32 = "SDL_GameControllerRumble";
+    fn send_effect(pad: std.ffi.MutPtr<u8>, @ptr data: [u8], size: i32) -> i32 = "SDL_GameControllerSendEffect";
+    fn message_box(flags: u32, title: std.ffi.CStr, text: std.ffi.CStr, window: Option<std.ffi.MutPtr<u8>>) -> i32 = "SDL_ShowSimpleMessageBox";
+    fn open_url(url: std.ffi.CStr) -> i32 = "SDL_OpenURL";
+    /// The text at an address, for the names of files that somebody drops: how long it is, a copy, and letting go of it.
+    fn text_length(text: u64) -> u64 = "SDL_strlen";
+    fn copy_text(@ptr mut to: [u8], text: u64, size: u64) -> u64 = "SDL_strlcpy";
+    fn free(address: u64) -> () = "SDL_free";
+    fn window_size(window: std.ffi.MutPtr<u8>, @ptr mut w: [i32], @ptr mut h: [i32]) -> () = "SDL_GetWindowSize";
+    fn delay(milliseconds: u32) -> () = "SDL_Delay";
+    fn open_audio(device: Option<std.ffi.Ptr<u8>>, capture: i32, @ptr wanted: [u64], obtained: Option<std.ffi.MutPtr<u8>>, changes: i32) -> u32 = "SDL_OpenAudioDevice";
+    fn pause_audio(device: u32, on: i32) -> () = "SDL_PauseAudioDevice";
+    fn queue_audio(device: u32, @ptr data: [u8], length: u32) -> i32 = "SDL_QueueAudio";
+    /// Bytes that the device has not taken yet.
+    fn queued_audio(device: u32) -> u32 = "SDL_GetQueuedAudioSize";
+    fn global_mouse(x: Option<std.ffi.MutPtr<u8>>, y: Option<std.ffi.MutPtr<u8>>) -> u32 = "SDL_GetGlobalMouseState";
+    fn raise(window: std.ffi.MutPtr<u8>) -> () = "SDL_RaiseWindow";
+    fn minimize(window: std.ffi.MutPtr<u8>) -> () = "SDL_MinimizeWindow";
+    fn set_mode(window: std.ffi.MutPtr<u8>, @ptr mode: [u64]) -> i32 = "SDL_SetWindowDisplayMode";
+    fn desktop_mode(display: i32, @ptr mut mode: [u64]) -> i32 = "SDL_GetDesktopDisplayMode";
+    fn window_info(window: std.ffi.MutPtr<u8>, @ptr mut info: [u64]) -> i32 = "SDL_GetWindowWMInfo";
+    fn window_place(window: std.ffi.MutPtr<u8>, @ptr mut x: [i32], @ptr mut y: [i32]) -> () = "SDL_GetWindowPosition";
+    /// These are of Windows itself, and only called there.
+    fn key_state(key: i32) -> i16 = "GetAsyncKeyState";
+    fn cursor(@ptr mut at: [i32]) -> i32 = "GetCursorPos";
+    fn window_style(window: u64, which: i32) -> i32 = "GetWindowLongA";
+    fn place_window(window: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn lock_front(what: u32) -> i32 = "LockSetForegroundWindow";
+    fn front_window() -> u64 = "GetForegroundWindow";
+    fn window_rect(window: u64, @ptr mut rect: [i32]) -> i32 = "GetWindowRect";
+    fn is_visible(window: u64) -> i32 = "IsWindowVisible";
+    fn owner(window: u64, @ptr mut process: [u32]) -> u32 = "GetWindowThreadProcessId";
+    fn open_process(rights: u32, inherits: i32, process: u32) -> u64 = "OpenProcess";
+    fn process_name(process: u64, flags: u32, @ptr mut name: [u8], @ptr mut length: [u32]) -> i32 = "QueryFullProcessImageNameA";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn local_time(@ptr mut time: [u16]) -> () = "GetLocalTime";
+}
+
+/// Copies memory, which several processors can do at the same time.
+pub shareable extern service Copier {
+    fn copy(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "SDL_memcpy";
+    /// How soon this thread gets a processor when other programs want them all: 2 is before those with the usual priority.
+    fn set_priority(level: i32) -> i32 = "SDL_SetThreadPriority";
+}
+
+priv const INIT_AUDIO: u32 = 0x10
+priv const INIT_VIDEO: u32 = 0x20
+priv const CENTERED: i32 = 0x2fff0000
+priv const ARGB8888: u32 = 0x16362004
+priv const QUIT: u32 = 0x100
+priv const WINDOW: u32 = 0x200
+priv const KEY_DOWN: u32 = 0x300
+priv const KEY_UP: u32 = 0x301
+priv const MOTION: u32 = 0x400
+priv const BUTTON_DOWN: u32 = 0x401
+priv const BUTTON_UP: u32 = 0x402
+priv const WHEEL: u32 = 0x403
+priv const PAD_AXIS: u32 = 0x650
+priv const PAD_DOWN: u32 = 0x651
+priv const PAD_UP: u32 = 0x652
+priv const PAD_ADDED: u32 = 0x653
+priv const PAD_REMOVED: u32 = 0x654
+priv const DROP_FILE: u32 = 0x1000
+priv const DROP_DONE: u32 = 0x1003
+priv const INIT_PADS: u32 = 0x2000
+/// What can happen to a window.
+priv const FOCUS_GAINED: u64 = 12
+priv const FOCUS_LOST: u64 = 13
+
+pub struct Error { pub message: str }
+
+/// SDL_WINDOW_FULLSCREEN_DESKTOP, a window without a border over the whole screen, and SDL_WINDOW_FULLSCREEN, which has
+/// the screen for itself. The first has the bit of the second too.
+priv const BORDERLESS: u32 = 0x1001
+priv const EXCLUSIVE: u32 = 0x1
+/// A web page has only one full screen.
+priv const HAS_EXCLUSIVE: bool = std.os.target_os() != 3u8
+
+/// How the window lies on the screen, in the order of the setting.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Mode {
+    Borderless
+    Framed
+    Exclusive
+}
+
+/// The mode of a number in the settings.
+pub fn mode_of(number: i32) -> Mode { if number == 1 { .Framed } else if number == 2 { .Exclusive } else { .Borderless } }
+
+priv const RESIZABLE: u32 = 0x20
+priv const MINIMIZED: u32 = 0x40
+priv const ON_WINDOWS: bool = std.os.target_os() == 2u8
+priv const HIDDEN: u32 = 0x8
+priv const FOR_OPENGL: u32 = 0x2
+/// SDL_WINDOW_ALLOW_HIGHDPI: all pixels of a display that the Mac or Wayland enlarges. Windows has a hint for that.
+priv const REAL_PIXELS: u32 = if std.os.target_os() == 2u8 { 0 } else { 0x2000 }
+/// SDL_RENDERER_ACCELERATED and SDL_RENDERER_PRESENTVSYNC.
+priv const WITH_REFRESH: u32 = 6
+/// The most that the picture is enlarged before it is fitted to the screen.
+priv const MOST_ENLARGED: i32 = 12
+
+/// The one window.
+pub struct Window {
+    priv window: std.ffi.MutPtr<u8>
+    /// What shows the pictures that the processor paints.
+    priv renderer: Option<std.ffi.MutPtr<u8>> = .None
+    /// Or OpenGL, with which the graphics card paints them itself.
+    priv context: Option<std.ffi.MutPtr<u8>> = .None
+    pub gl: Option<Gl> = .None
+    priv hidden: bool = false
+    /// The picture, and the same enlarged by a whole number, so that fitting it to the screen keeps all pixels alike.
+    priv texture: Option<std.ffi.MutPtr<u8>> = .None
+    priv width: i32 = 0
+    priv height: i32 = 0
+    priv large: Option<std.ffi.MutPtr<u8>> = .None
+    priv enlarged: i32 = 0
+    /// The picture when it has more pixels than its place.
+    priv small: Small = no_small()
+    /// Instead of the window's own size, if it is not 0.
+    priv forced: (i32, i32)
+    /// When the last picture was shown, in microseconds, and how many came without waiting for the monitor.
+    priv shown: u64 = 0
+    priv hasty: u64 = 0
+    /// The most pictures per second, 0 for those of the monitor or -1 for no limit, and until when the last one lasts.
+    priv limit: i32 = 0
+    priv until: u64 = 0
+    /// Microseconds spent on giving pictures to the graphics card, and on drawing them there, without the wait for the monitor.
+    pub copying: u64 = 0
+    pub drawing: u64 = 0
+    /// The most of them for a change between the monitor's pace and another one.
+    pub switching: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Quit
+    /// The code is the key's place on the keyboard, whatever the layout. A held key goes down again and again.
+    Key { code: u32, down: bool, repeated: bool }
+    /// 1 left, 2 middle, 3 right.
+    /// Where it was in the window counts only while the mouse is free.
+    Button { number: u8, down: bool, at: (i32, i32) }
+    /// How far the mouse has moved to the right and down, and where it is now.
+    Motion { x: i32, y: i32, at: (i32, i32) }
+    Focus { gained: bool }
+    /// Steps of the mouse wheel, up or down.
+    Wheel { up: i32 }
+    /// The number of a button in the order of SDL, whatever is printed on it.
+    PadButton { number: u8, down: bool }
+    /// A controller has come, by its place in the list, or one has gone.
+    PadAdded { index: i32 }
+    PadRemoved
+    /// Somebody dropped a file on the window. `take_text` gives its name. After the last one of them comes `DropDone`.
+    Dropped { address: u64 }
+    DropDone
+    Other
+}
+
+/// Opens the window. A hidden one is for tests: it uses the graphics card like any other, but never shows. With `card`
+/// the graphics card shall paint, which `Window.gl` then tells. If it cannot, the window is as without.
+pub fn open(mode: Mode, forced: (i32, i32), hidden: bool = false, card: bool = false) -> Window needs { Sdl, Calls } fails { Error } {
+    // SDL_Quit also frees the window, but not its renderer.
+    errdefer Sdl.quit()
+    // Real pixels, also if Windows enlarges everything else.
+    Sdl.set_hint(c"SDL_WINDOWS_DPI_AWARENESS", c"permonitorv2")
+    // Buttons and sticks also come in while another window has the focus. The game decides whether they count.
+    Sdl.set_hint(c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1")
+    if ON_WINDOWS {
+        // The game itself decides when to make room for another program, see attention.blood.
+        Sdl.set_hint(c"SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", c"0")
+        // `come_back` is only for the start and against a window that nobody asked for, and without this Windows mostly refuses it.
+        Sdl.set_hint(c"SDL_FORCE_RAISEWINDOW", c"1")
+    }
+    if Sdl.init(INIT_VIDEO) != 0 { fail error("no display") }
+    // SDL falls back to this driver, which shows nothing, if there is no display.
+    if (Sdl.driver().to_str() ?? "") == "offscreen" { fail Error { message: "no display" } }
+    make_window(mode, forced, hidden, card)?
+}
+
+/// Makes a window of the kind that is asked for, or one for the processor's pictures if the other does not work.
+priv fn make_window(mode: Mode, forced: (i32, i32), hidden: bool, card: bool) -> Window needs { Sdl, Calls } fails { Error } {
+    let (w, h): (i32, i32) = if hidden && forced.0 != 0 { forced } else if HAS_EXCLUSIVE && mode == .Exclusive && !hidden { desktop_size() } else { (960, 720) }
+    let flags = RESIZABLE | REAL_PIXELS | (if hidden { HIDDEN } else { flags_of(mode) })
+    if card {
+        // OpenGL 3.3 without what is older, and on a Mac the newest that it has.
+        for (name, value) in [(17i32, 3i32), (18, 3), (21, 1), (20, 2), (5, 1), (6, 0)] { let _ = Sdl.gl_wish(name, value) }
+        if Sdl.create_window(c"Blood Doom", CENTERED, CENTERED, w, h, flags | FOR_OPENGL) is .Some(window) {
+            if Sdl.gl_context(window) is .Some(context) {
+                if find_gl() is .Some(gl) {
+                    let _ = Sdl.gl_sync(1)
+                    return Window { window, context: .Some(context), gl: .Some(gl), forced, hidden }
+                }
+                Sdl.gl_drop(context)
+            }
+            Sdl.destroy_window(window)
+        }
+    }
+    let .Some(window) = Sdl.create_window(c"Blood Doom", CENTERED, CENTERED, w, h, flags) else { fail error("no window") }
+    let made = Sdl.create_renderer(window, -1, WITH_REFRESH)
+    if made is .None { made = Sdl.create_renderer(window, -1, 0) }
+    let .Some(renderer) = made else { fail error("no renderer") }
+    Window { window, renderer: .Some(renderer), forced, hidden }
+}
+
+/// Lets the graphics card paint from now on, or the processor. A window can only do one of them, so there is a new one.
+pub fn Window.change(mut window: Window, card: bool) needs { Sdl, Calls } fails { Error } {
+    let mode = window.mode()
+    window.let_go()
+    let new = make_window(mode, window.forced, window.hidden, card)?
+    new.copying = window.copying
+    new.drawing = window.drawing
+    new.switching = window.switching
+    // `follow` sets the pace of the new one.
+    window = move new
+}
+
+/// Frees the window and what belongs to it.
+priv fn Window.let_go(mut window: Window) needs { Sdl } {
+    if window.renderer is .Some(renderer) { Sdl.destroy_renderer(renderer) }
+    if window.context is .Some(context) { Sdl.gl_drop(context) }
+    window.renderer = .None
+    window.context = .None
+    window.gl = .None
+    window.texture = .None
+    window.large = .None
+    Sdl.destroy_window(window.window)
+}
+
+/// Makes the window ready for another game, which shows its first picture later. Until then the last one stays. All that
+/// OpenGL has kept for the game before goes, and with it what the graphics card remembers. Without OpenGL nothing changes.
+pub fn Window.start_again(mut window: Window) needs { Sdl, Calls } fails { Error } {
+    let .Some(old) = window.context else { return }
+    Sdl.gl_drop(old)
+    window.context = Sdl.gl_context(window.window)
+    window.gl = if window.context is .Some(_) { find_gl() } else { .None }
+    if window.gl is .None {
+        window.change(false)?
+        return
+    }
+    let _ = Sdl.gl_sync(if window.limit == 0 { 1 } else { 0 })
+}
+
+/// Forgets the keys, buttons and movements that have come in, such as those of somebody who waits for a game to load.
+pub fn forget_input() needs { Sdl } {
+    Sdl.pump()
+    let events: [u64; 448] = [0; 448]
+    for (first, last) in [(KEY_DOWN, WHEEL), (PAD_AXIS, PAD_UP)] {
+        // SDL_GETEVENT, which takes them out of the queue.
+        while Sdl.peep(mut events, 64, 2, first, last) > 0 {}
+    }
+}
+
+/// The microseconds that `come_first` waits for all threads.
+priv const MOST_WAIT: u64 = 50000
+
+/// Lets the threads that draw go before those of other programs. All of them have to finish their part of a picture, so one
+/// that waits for a busy processor holds it up, on Windows for 15 milliseconds or more. They sleep between two pictures,
+/// so the others still get theirs.
+pub fn come_first() needs { Sdl, Copier, std.tasks.Tasks } {
+    // Elsewhere it needs a right that programs do not have.
+    if std.os.target_os() != 2u8 { return }
+    let _ = Copier.set_priority(2)
+    let threads = std.tasks.Tasks.width()
+    let here = std.sync.Atomic.new<u64>(0)
+    let end = std.perf.now_ns() + MOST_WAIT * 1000
+    std.tasks.for_n_unordered(threads, threads) { _ =>
+        let _ = Copier.set_priority(2)
+        let _ = std.sync.Atomic.fetch_add<u64>(here, 1, .AcqRel)
+        // Each thread takes one of these, and not two.
+        while std.sync.Atomic.load<u64>(here, .Acquire) < threads && std.perf.now_ns() < end {}
+    }
+}
+
+/// Shows a text in a window of the system, and waits until somebody closes it.
+pub fn tell(title: str, text: str) needs { Sdl } {
+    provide { std.mem.Arena } {
+        let .Ok(name) = try std.ffi.CStr.from_str(title) else { return }
+        let .Ok(words) = try std.ffi.CStr.from_str(text) else { return }
+        // SDL_MESSAGEBOX_ERROR
+        let _ = Sdl.message_box(0x10, name, words, .None)
+    }
+}
+
+/// Shows a folder in the program that the system has for that.
+pub fn open_folder(place: str) needs { Sdl } {
+    provide { std.mem.Arena } {
+        let .Ok(name) = try std.ffi.CStr.from_str(place) else { return }
+        let _ = Sdl.open_url(name)
+    }
+}
+
+pub fn close(window: Window) needs { Sdl } {
+    if window.renderer is .Some(renderer) { Sdl.destroy_renderer(renderer) }
+    if window.context is .Some(context) { Sdl.gl_drop(context) }
+    Sdl.quit()
+}
+
+/// The pixels that the window has: across and down.
+pub fn Window.size(window: Window) -> (i32, i32) needs { Sdl } {
+    if window.forced.0 != 0 { return window.forced }
+    let w: [i32; 1] = [0]
+    let h: [i32; 1] = [0]
+    if window.renderer is .Some(renderer) { let _ = Sdl.output_size(renderer, mut w, mut h) } else { Sdl.gl_size(window.window, mut w, mut h) }
+    if w[0] < 1 || h[0] < 1 { return (960, 720) }
+    (w[0], h[0])
+}
+
+/// The pixel at a place of the mouse. Where the system enlarges windows, it counts the mouse in larger steps.
+pub fn Window.pixel(window: Window, at: (i32, i32)) -> (i32, i32) needs { Sdl } {
+    let w: [i32; 1] = [0]
+    let h: [i32; 1] = [0]
+    Sdl.window_size(window.window, mut w, mut h)
+    let (across, down) = window.size()
+    if window.forced.0 != 0 || w[0] < 1 || h[0] < 1 { return at }
+    (scaled(at.0, across, w[0]), scaled(at.1, down, h[0]))
+}
+
+priv fn scaled(at: i32, pixels: i32, steps: i32) -> i32 { (at.to_i64() * pixels.to_i64() / steps.to_i64()).to_i32() }
+
+/// Shows a picture, whose rows start `stride` after each other, in the given place of the window: x, y, width and height.
+/// One with more pixels than the place is averaged first.
+pub fn Window.show(mut window: Window, pixels: Vec<u32>, width: u64, height: u64, stride: u64, place: [i32; 4]) needs { Sdl, Copier, std.tasks.Tasks } fails { Error } {
+    let (w, h) = (std.num.max(place[2], 1).to_u64(), std.num.max(place[3], 1).to_u64())
+    if width < w || height <= h {
+        window.put(pixels, width, height, stride, place, now())?
+        return
+    }
+    let began = now()
+    let small = std.mem.replace(mut window.small, no_small())
+    shrink(mut small, pixels, width, height, stride, (w, h))
+    let shown = try window.put(small.pixels, w, h, w, place, began)
+    window.small = move small
+    shown?
+}
+
+/// Gives a picture to the graphics card and shows it. The work on it `began` at that time.
+priv fn Window.put(mut window: Window, pixels: Vec<u32>, width: u64, height: u64, stride: u64, place: [i32; 4], began: u64) needs { Sdl, Copier, std.tasks.Tasks } fails { Error } {
+    let .Some(renderer) = window.renderer else { fail Error { message: "no renderer" } }
+    let (w, h) = (width.to_i32(), height.to_i32())
+    let times = std.num.clamp((place[3] + h - 1) / h, 1, MOST_ENLARGED)
+    if window.width != w || window.height != h || window.enlarged != times {
+        if window.texture is .Some(old) { Sdl.destroy_texture(old) }
+        if window.large is .Some(old) { Sdl.destroy_texture(old) }
+        window.texture = Sdl.create_texture(renderer, ARGB8888, 1, w, h)
+        window.large = if times > 1 { Sdl.create_texture(renderer, ARGB8888, 2, w * times, h * times) } else { .None }
+        if window.large is .Some(new) { Sdl.scale_mode(new, 1) }
+        window.width = w
+        window.height = h
+        window.enlarged = times
+    }
+    let .Some(texture) = window.texture else { fail error("no texture") }
+    if !fill(texture, pixels, width, height, stride) && Sdl.update_texture(texture, .None, pixels, stride.to_i32() * 4) != 0 { fail error("no picture") }
+    window.copying += now() - began
+    let source = texture
+    if window.large is .Some(large) && Sdl.set_target(renderer, .Some(large)) == 0 {
+        Sdl.copy(renderer, texture, .None, [0, 0, w * times, h * times])
+        Sdl.set_target(renderer, .None)
+        source = large
+    }
+    Sdl.clear(renderer)
+    if Sdl.copy(renderer, source, .None, place) != 0 { fail error("no picture") }
+    Sdl.flush(renderer)
+    window.drawing += now() - began
+    Sdl.present(renderer)
+    window.keep_pace()
+}
+
+/// Shows what OpenGL has painted on the window. The work on it `began` at that time.
+pub fn Window.show_painted(mut window: Window, began: u64) needs { Sdl, Calls } {
+    let .Some(gl) = window.gl else { return }
+    window.drawing += now() - began
+    Sdl.gl_show(window.window)
+    // Otherwise the driver collects pictures, and the game shows what was a while ago.
+    if window.limit == 0 { gl.finish() }
+    window.keep_pace()
+}
+
+/// Waits as long as the pace of the pictures asks for, after one was shown.
+priv fn Window.keep_pace(mut window: Window) needs { Sdl } {
+    if window.limit > 0 {
+        window.hold(window.limit)
+    } else if window.limit == 0 && window.forced.0 == 0 {
+        // The monitor sets the pace. This only holds back a window that never waits for it, such as a minimized one: a
+        // delay on top of the monitor's own would miss pictures.
+        let refresh = window.refresh()
+        window.hasty = if now() - window.shown < 750000 / refresh.to_u64() { window.hasty + 1 } else { 0 }
+        if window.hasty > 20 { window.hold(refresh) }
+    }
+    window.shown = now()
+}
+
+/// Sets how many pictures per second there are at most: 0 for those of the monitor, -1 for as many as possible.
+pub fn Window.follow(mut window: Window, limit: i32) needs { Sdl } {
+    if window.limit == limit { return }
+    if (window.limit == 0) != (limit == 0) {
+        let began = now()
+        let on = if limit == 0 { 1i32 } else { 0 }
+        let _ = if window.renderer is .Some(renderer) { Sdl.set_sync(renderer, on) } else { Sdl.gl_sync(on) }
+        window.switching = std.num.max(window.switching, now() - began)
+    }
+    window.limit = limit
+    window.hasty = 0
+}
+
+/// Waits until the last picture had its share of a second. One that came late shortens the next, so that the rate
+/// stays, but no more than one.
+priv fn Window.hold(mut window: Window, rate: i32) needs { Sdl } {
+    let time = now()
+    window.until = next_end(window.until, time, 1000000 / rate.to_u64())
+    // A sleep can last a millisecond or two longer than it should.
+    while time + 2000 < window.until {
+        Sdl.delay(1)
+        time = now()
+    }
+    while time < window.until { time = now() }
+}
+
+/// When a picture ends that takes `period`, if the one before it ended at `until`. All in microseconds.
+priv fn next_end(until: u64, time: u64, period: u64) -> u64 { if until + period * 2 < time { time } else { until + period } }
+
+/// Rows that one processor copies at a time.
+priv const PART: u64 = 48
+/// More processors at once only wait for the memory.
+priv const COPIERS: u64 = 8
+
+/// Writes a picture straight into the memory of a texture. For a large monitor one processor alone would need longer
+/// than the time between two pictures. Whether that worked.
+priv fn fill(texture: std.ffi.MutPtr<u8>, pixels: Vec<u32>, width: u64, height: u64, stride: u64) -> bool needs { Sdl, Copier, std.tasks.Tasks } {
+    let start: [u64; 1] = [0]
+    let pitch: [i32; 1] = [0]
+    if Sdl.lock_texture(texture, .None, mut start, mut pitch) != 0 { return false }
+    let (to, step) = (start[0], pitch[0].to_u64())
+    std.tasks.for_n_unordered((height + PART - 1) / PART, COPIERS) { part =>
+        for row in part * PART..std.num.min((part + 1) * PART, height) {
+            let _ = Copier.copy(to + row * step, pixels[row * stride..row * stride + width], width * 4)
+        }
+    }
+    Sdl.unlock_texture(texture)
+    true
+}
+
+/// Microseconds since some time in the past.
+pub fn now() -> u64 needs { Sdl } {
+    let count = Sdl.counter()
+    let each = Sdl.frequency()
+    count / each * 1000000 + count % each * 1000000 / each
+}
+
+/// How many pictures the monitor shows in a second.
+pub fn Window.refresh(window: Window) -> i32 needs { Sdl } {
+    // The 24 bytes of an SDL_DisplayMode, with the rate in byte 12.
+    let mode: [u64; 3] = [0; 3]
+    if Sdl.display_mode(std.num.max(Sdl.display_of(window.window), 0), mut mode) != 0 { return 60 }
+    let rate = (mode[1] >> 32).to_i32()
+    if rate > 0 { rate } else { 60 }
+}
+
+priv fn flags_of(mode: Mode) -> u32 {
+    match mode {
+        .Borderless => BORDERLESS
+        .Framed => 0
+        .Exclusive => EXCLUSIVE
+    }
+}
+
+/// The size of the first screen. An exclusive window sets the screen to its own size, which must not change it.
+priv fn desktop_size() -> (i32, i32) needs { Sdl } {
+    let mode: [u64; 3] = [0; 3]
+    if Sdl.desktop_mode(0, mut mode) != 0 { return (960, 720) }
+    // The format, and then the width and height of an SDL_DisplayMode.
+    ((mode[0] >> 32).to_i32(), (mode[1] & 0xffffffff).to_i32())
+}
+
+/// How the window lies on the screen now.
+pub fn Window.mode(window: Window) -> Mode needs { Sdl } {
+    let flags = Sdl.window_flags(window.window)
+    if flags & BORDERLESS == BORDERLESS { .Borderless } else if flags & EXCLUSIVE != 0 { .Exclusive } else { .Framed }
+}
+
+/// Changes to another mode. If the screen refuses the exclusive one, it is borderless.
+pub fn Window.set_mode(window: Window, mode: Mode) needs { Sdl } {
+    let old = window.mode()
+    if old == mode || window.hidden { return }
+    // From one full screen to the other nothing changes its size, and then the renderer of SDL would not see it.
+    if old != .Framed { let _ = Sdl.set_fullscreen(window.window, 0) }
+    if mode == .Framed { return }
+    if HAS_EXCLUSIVE && mode == .Exclusive {
+        let screen: [u64; 3] = [0; 3]
+        if Sdl.desktop_mode(std.num.max(Sdl.display_of(window.window), 0), mut screen) == 0 && Sdl.set_mode(window.window, screen) == 0 && Sdl.set_fullscreen(window.window, EXCLUSIVE) == 0 { return }
+    }
+    let _ = Sdl.set_fullscreen(window.window, BORDERLESS)
+}
+
+/// Makes room on the screen for another program.
+pub fn Window.minimize(window: Window) needs { Sdl } { Sdl.minimize(window.window) }
+
+/// The window as Windows knows it, or 0.
+priv fn Window.handle(window: Window) -> u64 needs { Sdl } {
+    // An SDL_SysWMinfo: the version of SDL that the game knows, the kind of system, and then the window.
+    let info: [u64; 16] = [0; 16]
+    info[0] = 2
+    if !ON_WINDOWS || Sdl.window_info(window.window, mut info) == 0 { 0 } else { info[1] }
+}
+
+/// SWP_NOSIZE, SWP_NOMOVE and SWP_NOACTIVATE: only the order of the windows changes, and not who has the focus. That is
+/// why this does not use SDL_SetWindowAlwaysOnTop.
+priv const ONLY_ORDER: u32 = 0x13
+
+/// GWL_EXSTYLE and WS_EX_TOPMOST.
+priv fn is_topmost(window: u64) -> bool needs { Sdl } { Sdl.window_style(window, -20) & 8 != 0 }
+
+/// Keeps the window above those of other programs, also of one that opens without being asked. Whether it is there.
+pub fn Window.stay_on_top(window: Window) -> bool needs { Sdl } {
+    let own = window.handle()
+    if own == 0 { return false }
+    // HWND_TOPMOST
+    is_topmost(own) || Sdl.place_window(own, 0xffffffffffffffff, 0, 0, 0, 0, ONLY_ORDER) != 0
+}
+
+/// Ends that.
+pub fn Window.give_way(window: Window) needs { Sdl } {
+    let own = window.handle()
+    if own == 0 { return }
+    // HWND_NOTOPMOST
+    let _ = Sdl.place_window(own, 0xfffffffffffffffe, 0, 0, 0, 0, ONLY_ORDER)
+}
+
+/// Goes below the window in front.
+pub fn Window.go_below(window: Window) needs { Sdl } {
+    let own = window.handle()
+    if own == 0 { return }
+    let front = Sdl.front_window()
+    if front != 0 && front != own && !is_topmost(front) { let _ = Sdl.place_window(own, front, 0, 0, 0, 0, ONLY_ORDER) }
+}
+
+/// What Windows tells about the keyboard and mouse while another window has the focus.
+@derive(Copy)
+pub struct Hands {
+    /// Whether a button of the mouse is down, or a key that changes between windows.
+    pub acts: bool
+    /// Where the pointer is.
+    pub at: (i32, i32)
+}
+
+/// Looks at the keyboard and mouse. Other systems do not tell. The time of the last input, which Windows has too, is no
+/// use: on some computers it goes on while only the controller is used.
+pub fn look_at_hands() -> Option<Hands> needs { Sdl } {
+    if !ON_WINDOWS { return .None }
+    let at: [i32; 2] = [0; 2]
+    let _ = Sdl.cursor(mut at)
+    let acts = Sdl.global_mouse(.None, .None) != 0
+    // Alt, Ctrl and both Windows keys.
+    for key in [0x12i32, 0x11, 0x5b, 0x5c] { if Sdl.key_state(key) < 0 { acts = true } }
+    .Some(Hands { acts, at: (at[0], at[1]) })
+}
+
+/// Asks Windows to keep other programs from coming to the front by themselves, or lets them again. Alt, a click and
+/// everything else that somebody does still works, and ends it. Whether Windows agreed.
+pub fn hold_front(on: bool) -> bool needs { Sdl } {
+    // LSFW_LOCK and LSFW_UNLOCK.
+    ON_WINDOWS && Sdl.lock_front(if on { 1 } else { 2 }) != 0
+}
+
+/// Makes a new window black and brings it to the front.
+pub fn Window.arrive(mut window: Window) needs { Sdl, Calls } {
+    if window.renderer is .Some(renderer) {
+        Sdl.clear(renderer)
+        Sdl.present(renderer)
+    }
+    if window.gl is .Some(gl) {
+        gl.clear()
+        Sdl.gl_show(window.window)
+    }
+    window.come_back()
+    // Windows hears here that the window is alive.
+    Sdl.pump()
+}
+
+/// Asks the system for the focus. It may refuse.
+pub fn Window.come_back(window: Window) needs { Sdl } { Sdl.raise(window.window) }
+
+/// Whether nobody can see the picture, because the window is minimized or the one in front is over all of it.
+/// One that stays above the others is only hidden when it is minimized.
+pub fn Window.is_covered(window: Window, on_top: bool) -> bool needs { Sdl } {
+    if Sdl.window_flags(window.window) & MINIMIZED != 0 { return true }
+    if !ON_WINDOWS || on_top { return false }
+    let rect: [i32; 4] = [0; 4]
+    let front = Sdl.front_window()
+    // A program can also take the focus with a window that never shows.
+    if front == 0 || Sdl.is_visible(front) == 0 || Sdl.window_rect(front, mut rect) == 0 { return false }
+    let x: [i32; 1] = [0]
+    let y: [i32; 1] = [0]
+    let w: [i32; 1] = [0]
+    let h: [i32; 1] = [0]
+    Sdl.window_place(window.window, mut x, mut y)
+    Sdl.window_size(window.window, mut w, mut h)
+    hides(rect, [x[0], y[0], x[0] + w[0], y[0] + h[0]])
+}
+
+/// Whether one area has all of another. Both are left, top, right and bottom.
+priv fn hides(front: [i32; 4], own: [i32; 4]) -> bool {
+    front[0] <= own[0] && front[1] <= own[1] && front[2] >= own[2] && front[3] >= own[3]
+}
+
+/// The file name of the program whose window is in front, and the time of the day. Nothing if the system does not tell.
+pub fn front_program() -> Option<(str, str)> needs { Sdl } {
+    if !ON_WINDOWS { return .None }
+    let time: [u16; 8] = [0; 8]
+    Sdl.local_time(mut time)
+    let clock = "${time[0]}-${two(time[1])}-${two(time[3])} ${two(time[4])}:${two(time[5])}:${two(time[6])}"
+    let process: [u32; 1] = [0]
+    let _ = Sdl.owner(Sdl.front_window(), mut process)
+    // PROCESS_QUERY_LIMITED_INFORMATION
+    let handle = if process[0] == 0 { 0 } else { Sdl.open_process(0x1000, 0, process[0]) }
+    if handle == 0 { return .Some(("an unknown program", clock)) }
+    let name: Vec<u8> = Vec.filled(1024, 0u8)
+    let length: [u32; 1] = [1024]
+    let told = Sdl.process_name(handle, 0, mut name, mut length) != 0
+    let _ = Sdl.close_handle(handle)
+    let path = if told { str.from_utf8(name[..std.num.min(length[0].to_u64(), 1024)].to_vec()) catch { _ => "" } } else { "" }
+    let parts = path.split("\\")
+    let file = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    .Some((if file == "" { "an unknown program" } else { file }, clock))
+}
+
+priv fn two(n: u16) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// How far the mouse has moved to the right in the events that nobody has taken yet. They stay there.
+pub fn mouse_ahead() -> i32 needs { Sdl } {
+    Sdl.pump()
+    // Some mice move 8000 times per second, which is 229 times in a tic.
+    let events: [u64; 3584] = [0; 3584]
+    let count = Sdl.peep(mut events, 512, 1, MOTION, MOTION)
+    let x: i32 = 0
+    for i in 0..std.num.max(count, 0).to_u64() { x += (events[i * 7 + 3] >> 32).to_i32() }
+    x
+}
+
+/// The one game controller that counts, if there is one.
+pub struct Pad { priv device: Option<std.ffi.MutPtr<u8>> = .None }
+
+/// Looks for controllers from now on. Those that are there come as events. Without them the game plays all the same.
+pub fn find_pads() -> Pad needs { Sdl } {
+    // Without these the controllers of the PlayStation 4 and 5 shake only on a cable, not over Bluetooth.
+    Sdl.set_hint(c"SDL_JOYSTICK_HIDAPI_PS4_RUMBLE", c"1")
+    Sdl.set_hint(c"SDL_JOYSTICK_HIDAPI_PS5_RUMBLE", c"1")
+    let _ = Sdl.init(INIT_PADS)
+    Pad {}
+}
+
+pub fn Pad.is_there(pad: Pad) -> bool { pad.device is .Some(_) }
+
+/// Whether its buttons have the names of a PlayStation 3, 4 or 5.
+pub fn Pad.is_playstation(pad: Pad) -> bool needs { Sdl } {
+    if pad.device is .Some(device) { let kind = Sdl.pad_type(device); kind == 3 || kind == 4 || kind == 7 } else { false }
+}
+
+/// Takes a controller that has come, unless there is one already.
+pub fn Pad.add(mut pad: Pad, index: i32) needs { Sdl } {
+    if pad.device is .None { pad.device = Sdl.open_pad(index) }
+}
+
+/// Lets go of the controller if it has gone. Whether it has.
+pub fn Pad.drop_lost(mut pad: Pad) -> bool needs { Sdl } {
+    let .Some(device) = pad.device else { return false }
+    if Sdl.is_attached(device) != 0 { return false }
+    Sdl.close_pad(device)
+    pad.device = .None
+    true
+}
+
+/// Where a stick or trigger is: -32768 to 32767, to the right and down, or from 0 on for a trigger.
+pub fn Pad.axis(pad: Pad, number: i32) -> i32 needs { Sdl } {
+    if pad.device is .Some(device) { Sdl.axis(device, number).to_i32() } else { 0 }
+}
+
+/// Shakes the controller, if it can.
+pub fn Pad.rumble(pad: Pad, heavy: u16, light: u16, milliseconds: u32) needs { Sdl } {
+    if pad.device is .Some(device) { let _ = Sdl.rumble(device, heavy, light, milliseconds) }
+}
+
+/// Whether its triggers can push back, as those of a PlayStation 5 controller do.
+pub fn Pad.is_adaptive(pad: Pad) -> bool needs { Sdl } {
+    if pad.device is .Some(device) { Sdl.pad_type(device) == 7 } else { false }
+}
+
+/// Tells its triggers what to do from now on. They keep it even after the program ends, so somebody has to let them loose.
+pub fn Pad.set_triggers(pad: Pad, left: [u8; 11], right: [u8; 11]) needs { Sdl } {
+    let .Some(device) = pad.device else { return }
+    // `DS5EffectsState_t` of SDL. The first byte tells that only the triggers change.
+    let state: [u8; 47] = [0; 47]
+    state[0] = 12
+    for i in 0u64..11 {
+        state[10 + i] = right[i]
+        state[21 + i] = left[i]
+    }
+    let _ = Sdl.send_effect(device, state, 47)
+}
+
+/// Lets go of the controller when the program ends. SDL first waits a moment for what it was told last.
+pub fn Pad.close(mut pad: Pad) needs { Sdl } {
+    if std.mem.take(mut pad.device) is .Some(device) { Sdl.close_pad(device) }
+}
+
+/// Where the sound goes. `close` ends it at once, whatever still waits.
+@derive(Copy)
+pub struct Speaker { priv device: u32 }
+
+/// 44,100 pairs per second of signed 16-bit numbers with the low byte first. SDL converts them if the
+/// device wants something else. It takes 512 pairs at a time, which last 11.6 milliseconds.
+pub fn open_speaker() -> Speaker needs { Sdl } fails { Error } {
+    if Sdl.init(INIT_AUDIO) != 0 { fail error("no sound") }
+    // The 32 bytes of an SDL_AudioSpec: rate, format, channels, pairs, and no callback.
+    let device = Sdl.open_audio(.None, 0, [44100 | 0x8010 << 32 | 2 << 48, 512, 0, 0], .None, 0)
+    if device == 0 { fail error("no sound") }
+    Sdl.pause_audio(device, 0)
+    Speaker { device }
+}
+
+/// With so many tics in the queue, the next one is left out.
+priv const TOO_LONG: u64 = 4
+/// How many of the 1,260 pairs of a tic a queue that is too long loses, and one that is too short gains. This bends the
+/// pitch by 8 cents, which music hides, and brings a tic back in 6 seconds. A queue that is almost empty gains more.
+priv const NUDGE: u64 = 6
+priv const PUSH: u64 = 20
+
+/// What of a tic goes into the queue, in which so many bytes wait. From one and a half tics on it is a little less, and
+/// below half a tic a little more. Then all pairs move closer together or farther apart.
+priv fn fitting(waiting: u64, pairs: [u8]) -> Vec<u8> {
+    let size = pairs.len()
+    if waiting >= size * TOO_LONG { return [] }
+    let count = size / 4
+    let wanted = if waiting * 8 < size {
+        count + PUSH
+    } else if waiting * 2 < size {
+        count + NUDGE
+    } else if waiting * 2 >= size * 3 {
+        count - NUDGE
+    } else {
+        return pairs.to_vec()
+    }
+    let out = std.bytes.Bytes.with_capacity(wanted * 4)
+    for i in 0..wanted {
+        // The first and the last pair stay, so that tics fit together.
+        let place = i * (count - 1) * 65536 / (wanted - 1)
+        let at = place / 65536 * 4
+        let part = (place % 65536).to_i64()
+        for side in [at, at + 2] {
+            let now = std.bytes.load_i16_le(pairs, side).to_i64()
+            let next = if side + 4 < size { std.bytes.load_i16_le(pairs, side + 4).to_i64() } else { now }
+            out.push_u16_le((now + (next - now) * part / 65536).to_u16())
+        }
+    }
+    out.into_vec()
+}
+
+/// Queues the sound of the tics that just ran, or of the newest two. One tic more waits in the queue, so
+/// that it lasts until the next call, and a sound starts that much after its tic.
+pub fn Speaker.play(speaker: Speaker, tics: Vec<std.bytes.Bytes>) needs { Sdl } {
+    for pairs in tics[std.num.max(tics.len(), 2) - 2..] {
+        let size = pairs.len()
+        let waiting = Sdl.queued_audio(speaker.device).to_u64()
+        // At the start, or after a delay. Two tics at once are enough by themselves.
+        if waiting == 0 && tics.len() == 1 { Sdl.queue_audio(speaker.device, Vec.filled(size, 0u8), size.to_u32()) }
+        let queued = fitting(waiting, pairs)
+        Sdl.queue_audio(speaker.device, queued, queued.len().to_u32())
+    }
+}
+
+/// The next event that has already come in.
+pub fn poll() -> Option<Event> needs { Sdl } {
+    // SDL_Event has 56 bytes and needs the alignment of a u64.
+    let event: [u64; 7] = [0; 7]
+    if Sdl.poll_event(mut event) == 0 { .None } else { .Some(read(event)) }
+}
+
+/// The text of an event, which is freed then. Nothing if it is no text.
+pub fn take_text(address: u64) -> str needs { Sdl } {
+    if address == 0 { return "" }
+    let size = Sdl.text_length(address)
+    let bytes: Vec<u8> = Vec.filled(size + 1, 0u8)
+    let _ = Sdl.copy_text(mut bytes, address, size + 1)
+    Sdl.free(address)
+    str.from_utf8(bytes[..size].to_vec()) catch { _ => "" }
+}
+
+/// Takes an SDL_Event apart. The numbers are places in its bytes.
+priv fn read(event: [u64; 7]) -> Event {
+    // Byte 12 is what happened to a window.
+    let detail = event[1] >> 32 & 0xff
+    match event[0].to_u32() {
+        QUIT => .Quit
+        WINDOW if detail == FOCUS_GAINED || detail == FOCUS_LOST => .Focus { gained: detail == FOCUS_GAINED }
+        // Byte 16.
+        KEY_DOWN => .Key { code: event[2].to_u32(), down: true, repeated: event[1] >> 40 & 0xff != 0 }
+        KEY_UP => .Key { code: event[2].to_u32(), down: false, repeated: false }
+        BUTTON_DOWN => .Button { number: event[2].to_u8(), down: true, at: ((event[2] >> 32).to_i32(), event[3].to_i32()) }
+        BUTTON_UP => .Button { number: event[2].to_u8(), down: false, at: ((event[2] >> 32).to_i32(), event[3].to_i32()) }
+        // Byte 20, byte 12 and byte 8.
+        WHEEL => .Wheel { up: (event[2] >> 32).to_i32() }
+        PAD_DOWN => .PadButton { number: (event[1] >> 32).to_u8(), down: true }
+        PAD_UP => .PadButton { number: (event[1] >> 32).to_u8(), down: false }
+        PAD_ADDED => .PadAdded { index: event[1].to_i32() }
+        PAD_REMOVED => .PadRemoved
+        // Byte 8.
+        DROP_FILE => .Dropped { address: event[1] }
+        DROP_DONE => .DropDone
+        // Bytes 28 and 32.
+        MOTION => .Motion { x: (event[3] >> 32).to_i32(), y: event[4].to_i32(), at: ((event[2] >> 32).to_i32(), event[3].to_i32()) }
+        _ => .Other
+    }
+}
+
+priv fn error(what: str) -> Error needs { Sdl } {
+    let reason = Sdl.error().to_str() catch { std.Malformed { .. } => "unknown" }
+    Error { message: "$what: $reason" }
+}

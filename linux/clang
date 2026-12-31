@@ -1,0 +1,13 @@
+#!/bin/bash
+# Clang for Linux builds: Zig links, against the C library of 2018, so that older systems can run the program.
+# Only build.sh uses this.
+link=; arch=x86_64
+for x in "$@"; do case $x in @*) link=1;; --target=aarch64*|--target=arm64*) arch=aarch64;; esac; done
+[ $link ] || exec /usr/bin/clang "$@"
+a=()
+for x in "$@"; do case $x in
+  # Zig knows these by itself, or does not know them.
+  --target=*|-fuse-ld=*|--ld-path=*|-mcpu=*|-march=*|-Wl,--no-dependent-libraries|-Wl,--icf=*|-Wl,-z,*pack-relative-relocs|-Wl,--push-state|-Wl,--pop-state|-Wl,--as-needed) ;;
+  *) a+=("$x");;
+esac; done
+exec "$ZIG" cc -target $arch-linux-gnu.2.28 "${a[@]}" -L"$SDL_DIR/$arch"

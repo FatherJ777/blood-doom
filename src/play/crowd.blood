@@ -1,0 +1,256 @@
+namespace play
+
+// What a mode with thousands of monsters needs beside the rules of v1.9. While `Crowd.on` is false nothing here runs,
+// and the game stays as it is.
+
+@derive(Copy)
+pub struct Death {
+    pub id: MobjId
+    pub by_player: bool
+}
+
+pub struct Crowd {
+    pub on: bool = false
+    /// How many times as much the players' hits hurt.
+    pub power: i32 = 1
+    /// A monster's hit hurts another one only so many times less, or a wave would end itself.
+    pub peace: i32 = 1
+    /// How much monsters can take, in thousandths of the usual, and how fast they walk and attack, in percent.
+    pub tough: i64 = 1000
+    pub haste: i32 = 100
+    /// How much the player would have lost without `Player.god`.
+    pub hurt: i64 = 0
+    /// Where each monster wants to go next, by its slot. Empty if they decide one after the other, as in v1.9.
+    pub ways: Vec<Option<Direction>> = []
+    /// For `think_at_once`: the floors of a grid over the arena, how far each of its cells is from the player on foot,
+    /// and from which cell that was measured.
+    pub floors: Vec<i32> = []
+    pub field: Vec<i32> = []
+    pub centre: Option<u64> = .None
+    /// The monsters that have died since somebody last emptied the list.
+    pub deaths: Vec<Death> = []
+    /// What monsters have left behind, from the oldest on.
+    pub dropped: Vec<MobjId> = []
+    /// The corpses, from the oldest on.
+    pub corpses: Vec<MobjId> = []
+    /// Slots of objects that are gone, which nothing points to any more. New objects take them first.
+    pub spare: Vec<MobjId> = []
+    /// What the rule of shared thinking needs, which works without the rest.
+    pub minds: Minds = Minds {}
+    /// Slots that were free in the last look. They become spare if they still are in the next one.
+    pub resting: Vec<bool> = []
+}
+
+/// More than this many corpses, or things that monsters have dropped, do not stay.
+priv const MOST_CORPSES: u64 = 1200
+priv const MOST_DROPPED: u64 = 150
+/// No monster gets more health than this, which leaves room for all sums with it.
+priv const MOST_HEALTH: i64 = 1_000_000_000
+/// So often the slots are looked through, in tics.
+priv const SWEEP: i32 = 35
+
+/// Takes away the oldest corpses and things, and finds slots that can be used again. Between two tics.
+pub fn tidy_crowd(mut g: Game) {
+    while g.crowd.corpses.len() > MOST_CORPSES || g.crowd.dropped.len() > MOST_DROPPED {
+        let old: Vec<MobjId> = []
+        let corpses = g.crowd.corpses.len()
+        if corpses > MOST_CORPSES {
+            old = g.crowd.corpses[..corpses - MOST_CORPSES].to_vec()
+            g.crowd.corpses = g.crowd.corpses[corpses - MOST_CORPSES..].to_vec()
+            for id in old {
+                let m: view Mobj = g.mobjs[id.index.to_u64()]
+                if !m.removed && m.flags.corpse && m.flags.count_kill && m.tics == -1 { remove_mobj(mut g, id) }
+            }
+        }
+        let things = g.crowd.dropped.len()
+        if things > MOST_DROPPED {
+            old = g.crowd.dropped[..things - MOST_DROPPED].to_vec()
+            g.crowd.dropped = g.crowd.dropped[things - MOST_DROPPED..].to_vec()
+            for id in old {
+                let m: view Mobj = g.mobjs[id.index.to_u64()]
+                if !m.removed && m.flags.dropped && m.flags.special { remove_mobj(mut g, id) }
+            }
+        }
+    }
+    if g.level.time % SWEEP == 0 { find_spare(mut g) }
+}
+
+/// The health that a monster comes with, or is raised with.
+priv fn full_health(g: Game, kind: Kind) -> i32 { harden(g.tables.kind(kind).health, 1000, g.crowd.tough) }
+
+priv fn harden(health: i32, from: i64, to: i64) -> i32 { std.num.clamp(health.to_i64() * to / from, 1, MOST_HEALTH).to_i32() }
+
+/// Changes how much monsters can take and how fast they are, also for those that are there already.
+pub fn harden_crowd(mut g: Game, tough: i64, haste: i32) {
+    let before = g.crowd.tough
+    g.crowd.tough = tough
+    g.crowd.haste = haste
+    if tough == before { return }
+    for id in living(g) {
+        let at = id.index.to_u64()
+        g.mobjs[at].health = harden(g.mobjs[at].health, before, tough)
+    }
+}
+
+/// How long a state of a monster in haste lasts. What does not come out even is a tic more for some and not for others,
+/// so that all together are as fast as they should be.
+priv fn hurried(g: Game, id: MobjId, tics: i32) -> i32 {
+    if tics <= 1 { return tics }
+    let haste = g.crowd.haste.to_i64()
+    let part = (g.level.time.to_i64() * 7919 + id.index.to_i64() * 104729) % haste
+    std.num.max((tics.to_i64() * 100 + part) / haste, 1).to_i32()
+}
+
+priv fn find_spare(mut g: Game) {
+    let count = g.mobjs.len()
+    let free: Vec<bool> = Vec.filled(count, false)
+    for i in 0..count { free[i] = g.mobjs[i].removed }
+    // Whoever is pointed to keeps the slot.
+    for i in 0..count {
+        if g.mobjs[i].removed { continue }
+        keep(mut free, g.mobjs[i].target)
+        keep(mut free, g.mobjs[i].tracer)
+    }
+    for i in 0..g.level.sectors.len() { keep(mut free, g.level.sectors[i].noise) }
+    for i in 0u64..4 {
+        keep(mut free, g.players[i].mobj)
+        keep(mut free, g.players[i].attacker)
+    }
+    for id in g.level.bodies { keep(mut free, .Some(id)) }
+    for id in g.level.cube_targets { keep(mut free, .Some(id)) }
+    for thinker in g.order { if thinker is .Mobj(id) { keep(mut free, .Some(id)) } }
+    keep(mut free, .Some(g.last_tested))
+    g.crowd.spare.clear()
+    let resting = std.mem.take(mut g.crowd.resting)
+    for i in 0..count {
+        if !free[i] || i >= resting.len() || !resting[i] { continue }
+        g.crowd.spare.push(MobjId { index: i.to_u32() })
+        // So far away that no picture shows the next one on its way from here.
+        g.mobjs[i].x = std.i32.MIN
+        g.mobjs[i].y = std.i32.MIN
+    }
+    g.crowd.resting = move free
+}
+
+priv fn keep(mut free: Vec<bool>, id: Option<MobjId>) {
+    if id is .Some(one) && one.index.to_u64() < free.len() { free[one.index.to_u64()] = false }
+}
+
+/// Puts a monster at a place where it has room, awake and after the first player.
+@overflow(wrap)
+pub fn add_monster(mut g: Game, x: i32, y: i32, kind: Kind) -> Option<MobjId> {
+    let .Some(prey) = g.players[0].mobj else { return .None }
+    if !has_room(g, x, y, g.tables.kind(kind).radius) { return .None }
+    let id = spawn_mobj(mut g, x, y, kind)
+    let at = id.index.to_u64()
+    g.mobjs[at].angle = math.angle(x, y, g.mobjs[prey.index.to_u64()].x, g.mobjs[prey.index.to_u64()].y)
+    g.mobjs[at].target = .Some(prey)
+    set_mobj_state(mut g, id, g.tables.kind(kind).see)
+    // They do not all step at the same time.
+    g.mobjs[at].tics = 1 + random(mut g) % 8
+    g.level.kills += 1
+    .Some(id)
+}
+
+/// The green or blue flash of an arrival, with its sound.
+pub fn add_fog(mut g: Game, x: i32, y: i32) {
+    let fog = spawn_mobj(mut g, x, y, .Tfog)
+    start_sound(mut g, .Telept, .Mobj(fog))
+}
+
+/// Whether nothing solid is in the way of something new.
+@overflow(wrap)
+priv fn has_room(g: Game, x: i32, y: i32, radius: i32) -> bool {
+    let map: view Blockmap = g.level.blockmap
+    let reach = radius + REACH
+    for row in (y - reach - map.y) >> BLOCK_SHIFT..=(y + reach - map.y) >> BLOCK_SHIFT {
+        for column in (x - reach - map.x) >> BLOCK_SHIFT..=(x + reach - map.x) >> BLOCK_SHIFT {
+            if column < 0 || column >= map.width || row < 0 || row >= map.height { return false }
+            loop (next: Option<MobjId> = map.mobjs[(row * map.width + column).to_u64()]) {
+                let .Some(id) = next else { break }
+                let m: view Mobj = g.mobjs[id.index.to_u64()]
+                let apart = m.radius + radius
+                if m.flags.solid && math.magnitude(m.x - x) < apart && math.magnitude(m.y - y) < apart { return false }
+                continue(m.block_next)
+            }
+        }
+    }
+    true
+}
+
+/// What a number in a map stands for.
+pub fn kind_of(number: i32) -> Option<Kind> {
+    for i in 0..KINDS.len() { if KINDS[i].number == .Some(number) { return .Some(Numbered.of(i)) } }
+    .None
+}
+
+/// Takes a thing to pick up away again, if it still lies there.
+pub fn take_supply(mut g: Game, id: MobjId, number: i32, x: i32, y: i32) {
+    let m: view Mobj = g.mobjs[id.index.to_u64()]
+    if m.removed || KINDS[m.kind.index()].number != .Some(number) || m.x != x || m.y != y { return }
+    remove_mobj(mut g, id)
+}
+
+/// All monsters that live, in the order in which they act.
+pub fn living(g: Game) -> Vec<MobjId> {
+    let out: Vec<MobjId> = []
+    for thinker in g.order {
+        let .Mobj(id) = thinker else { continue }
+        let m: view Mobj = g.mobjs[id.index.to_u64()]
+        if m.flags.count_kill && m.health > 0 && !m.removed { out.push(id) }
+    }
+    out
+}
+
+/// Takes all monsters away.
+pub fn dismiss_crowd(mut g: Game) { for id in living(g) { remove_mobj(mut g, id) } }
+
+/// Gives the first player what fits a later start: weapons, a backpack, full ammunition and armor.
+pub fn equip_player(mut g: Game, weapons: [Weapon]) {
+    let had = g.players[0].backpack
+    for weapon in weapons { g.players[0].weapons[weapon.index()] = true }
+    if !had {
+        for i in 0u64..4 { g.players[0].max_ammo[i] *= 2 }
+        g.players[0].backpack = true
+    }
+    for i in 0u64..4 { g.players[0].ammo[i] = g.players[0].max_ammo[i] }
+    if g.players[0].armor < 200 {
+        g.players[0].armor = 200
+        g.players[0].armor_class = 2
+    }
+}
+
+/// Puts the first player somewhere else in a level that is still empty, with another way to look.
+pub fn place_player(mut g: Game, x: i32, y: i32, angle: u32) {
+    let .Some(id) = g.players[0].mobj else { return }
+    if !try_move(mut g, id, x, y).free { return }
+    g.mobjs[id.index.to_u64()].z = g.mobjs[id.index.to_u64()].floor
+    g.mobjs[id.index.to_u64()].angle = angle
+}
+
+/// Sends monsters that have lost their prey after the first player again. Returns how many monsters live.
+pub fn rouse_crowd(mut g: Game) -> u64 {
+    let count: u64 = 0
+    let prey = g.players[0].mobj
+    let idle: Vec<MobjId> = []
+    for thinker in g.order {
+        let .Mobj(id) = thinker else { continue }
+        let m: view Mobj = g.mobjs[id.index.to_u64()]
+        if !m.flags.count_kill || m.health <= 0 || m.removed { continue }
+        count += 1
+        if m.target is .None && m.player is .None { idle.push(id) }
+    }
+    if prey is .None { return count }
+    for id in idle {
+        let at = id.index.to_u64()
+        g.mobjs[at].target = prey
+        set_mobj_state(mut g, id, g.tables.kind(g.mobjs[at].kind).see)
+    }
+    count
+}
+
+/// The first four letters of the picture that something first has.
+pub fn looks_as(kind: Kind) -> u32 {
+    let .Some(state) = KINDS[kind.index()].spawn else { return 0 }
+    std.bytes.load_u32_le(STATES[state.index()].sprite, 0)
+}
